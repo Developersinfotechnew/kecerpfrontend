@@ -562,7 +562,7 @@ export default function EpcRfqPage() {
             cols={4}
             items={[
               { label: 'RFQs', value: String(rfqCount) },
-              { label: 'Awaiting offers', value: String(awaitingCount), tone: awaitingCount > 0 ? 'warn' : 'ok' },
+              { label: 'Awaiting offers', value: String(awaitingCount), tone: awaitingCount > 0 ? 'warn' : 'good' },
               { label: 'Offers received', value: String(offersCount) },
               { label: 'Quote lines', value: String(quotes.length) },
             ]}
