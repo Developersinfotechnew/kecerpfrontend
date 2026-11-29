@@ -1374,7 +1374,7 @@ function RfqTab({
         },
       };
       if (rfqForm === 'new') await records.create('rfq_registers', body);
-      else await records.update('rfq_registers', rfqForm.id, body);
+      else if (rfqForm) await records.update('rfq_registers', rfqForm.id, body);
       setRfqForm(null);
     } finally {
       setRfqBusy(false);
