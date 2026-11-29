@@ -615,7 +615,7 @@ export default function EpcBoqIndentPage() {
           onCancel={() => setBoqForm(null)}
           onSubmit={async (body) => {
             if (boqForm === 'new') await records.create(BOQ_KEY, body);
-            else await records.update(BOQ_KEY, boqForm.id, body);
+            else if (boqForm) await records.update(BOQ_KEY, boqForm.id, body);
             setBoqForm(null);
             await load();
           }}
@@ -1410,7 +1410,7 @@ function RfqTab({
         },
       };
       if (quoteForm === 'new') await records.create('rfq_quotes', body);
-      else await records.update('rfq_quotes', quoteForm.id, body);
+      else if (quoteForm) await records.update('rfq_quotes', quoteForm.id, body);
       setQuoteForm(null);
     } finally {
       setQuoteBusy(false);
