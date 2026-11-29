@@ -560,7 +560,7 @@ export default function EpcBoqIndentPage() {
               onCreateRfq={(indent) => {
                 const lines = linesOf(indent);
                 const boqRef = lines.length > 0 ? lines[0].boqRef : '';
-                const desc = boqRef ? boq.find((b) => b.ref === boqRef)?.data.description ?? '' : '';
+                const desc = boqRef ? String(boq.find((b) => b.ref === boqRef)?.data.description ?? '') : '';
                 setRfqBoqRef(boqRef);
                 setRfqItem(desc || String(indent.data.prNo ?? indent.ref));
                 setRfqPrRef(String(indent.data.prNo ?? ''));
