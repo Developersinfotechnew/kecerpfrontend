@@ -367,7 +367,7 @@ export function compute(roots: PTask[], startDate: string): ComputeResult {
         finishEff = new Date(p0.getTime() + (esMin + dur - 1) * DAY);
       }
       const span = Math.max(1, Math.round((finishEff.getTime() - new Date(p0.getTime() + esEff * DAY).getTime()) / DAY) + 1);
-      const dur = Math.max(span, 1);
+      dur = Math.max(span, 1);
       const w = ids.reduce((a, id) => a + (byId.get(id)?.dur ?? 0), 0);
       const pct = w ? Math.round(ids.reduce((a, id) => a + (byId.get(id)?.dur ?? 0) * (byId.get(id)?.pct ?? 0), 0) / w) : 0;
       // The summary's Late Finish comes from its most constrained child (the
