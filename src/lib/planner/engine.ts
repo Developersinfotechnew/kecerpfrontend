@@ -357,6 +357,7 @@ export function compute(roots: PTask[], startDate: string): ComputeResult {
       const esMin = Math.min(...ids.map((id) => es.get(id) ?? 0));
       let esEff = esMin;
       let finishEff: Date;
+      let dur = 1;
       if (t.pe) {
         const peDay = Math.round((new Date(`${t.pe}T00:00:00`).getTime() - p0.getTime()) / DAY);
         finishEff = new Date(p0.getTime() + peDay * DAY);
