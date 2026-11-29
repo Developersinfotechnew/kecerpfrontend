@@ -8,7 +8,7 @@
  * In Progress = 50, Pending = 0); Remarks is kept on the task.
  */
 import { PTask, newTask } from './engine';
-import { excelSerialToISO } from '../xlsx-parse';
+import { excelSerialToISO, tryParseDate } from '../xlsx-parse';
 
 export interface ImportResult {
   roots: PTask[];
@@ -52,12 +52,8 @@ const parseStartOffset = (raw: string): { off: number; note: string | null } => 
 };
 
 /** Header cell → role. Loose matching: the client sheet renames columns often. */
-function roleOf(header: string): 'num' | 'name' | 'dur' | 'dep' | 'status' | 'rem' | 'off' | null {
-  // (role set is the import's; "end month" is not read — finish is computed)
+function roleOf(header: string): 'num' | 'name' | 'dur' | 'dep' | 'status' | 'rem' | 'off' | 'planend' | null {
   const h = header.toLowerCase();
-  // "Start Month (approx.)" staggers the schedule — the client's own way of
-  // saying when each phase starts; mapped to a day offset (Finish is computed
-  // from offset + duration, so no separate end column is read).
   if (/start/.test(h) && /month/.test(h)) return 'off';
   if (/sr|task|no\.?\s*$/.test(h) && !/descript/.test(h)) return 'num';
   if (/activity|descript|work\s?scope|^name$|phase/.test(h)) return 'name';
@@ -65,6 +61,7 @@ function roleOf(header: string): 'num' | 'name' | 'dur' | 'dep' | 'status' | 're
   if (/depend|predecess|pred/.test(h)) return 'dep';
   if (/status/.test(h)) return 'status';
   if (/remark|note/.test(h)) return 'rem';
+  if (/plan\s*end/.test(h)) return 'planend';
   return null;
 }
 
@@ -114,10 +111,12 @@ export function importScheduleGrid(grid: string[][]): ImportResult {
   const byNum = new Map<string, PTask>();
   const roots: PTask[] = [];
 
-  const addNode = (num: string, name: string, dur: number, depRaw: string, status: string, rem: string, off: number): void => {
+  const addNode = (num: string, name: string, dur: number, depRaw: string, status: string, rem: string, off: number, peRaw: string): void => {
     const node = newTask(name, dur, statusToPct(status));
     node.rem = rem;
     if (off > 0) node.off = off;
+    const peDate = tryParseDate(peRaw);
+    if (peDate) node.pe = peDate.toISOString().slice(0, 10);
     byNum.set(num, node);
     const parentNum = num.includes('.') ? num.slice(0, num.lastIndexOf('.')) : null;
     if (parentNum) {
@@ -165,7 +164,7 @@ export function importScheduleGrid(grid: string[][]): ImportResult {
     const offRes = parseStartOffset(startCol);
     if (offRes.note) skipped.push(`Row ${num}: ${offRes.note}`);
 
-    addNode(cleanNum(num), name, dur, cell(row, col('dep')), cell(row, col('status')), cell(row, col('rem')), offRes.off);
+    addNode(cleanNum(num), name, dur, cell(row, col('dep')), cell(row, col('status')), cell(row, col('rem')), offRes.off, cell(row, col('planend')));
     if (isPhaseNum) phases += 1;
     else tasks += 1;
   }

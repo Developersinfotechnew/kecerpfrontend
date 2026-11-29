@@ -47,6 +47,12 @@ export interface PTask {
    * importer converts that to days. 0/undefined = start as CPM dictates.
    */
   off?: number;
+  /**
+   * Explicit plan-end date (imported "Plan end" column, ISO yyyy-mm-dd).
+   * When set, the engine uses this date as the task's finish boundary instead
+   * of computing it from off + dur — so the imported dates are honoured.
+   */
+  pe?: string;
   /** Child tasks. Empty = leaf; non-empty = summary/phase. */
   kids: PTask[];
   /** Back-pointer, maintained by the tree helpers. null for top-level. */
@@ -275,7 +281,14 @@ export function compute(roots: PTask[], startDate: string): ComputeResult {
   };
   leaves.forEach((l) => calcEs(l.id));
 
-  const end = Math.max(1, ...leaves.map((l) => (es.get(l.id) ?? 0) + l.dur));
+  const end = Math.max(1, ...leaves.map((l) => {
+    const base = (es.get(l.id) ?? 0) + (byId.get(l.id)?.dur ?? 1);
+    if (l.pe) {
+      const peDay = Math.round((new Date(`${l.pe}T00:00:00`).getTime() - p0.getTime()) / DAY);
+      return Math.max(base, peDay + 1);
+    }
+    return base;
+  }));
 
   // 5. Backward pass: latest finish from the successor graph.
   const succOf = new Map<number, Set<number>>();
@@ -342,7 +355,17 @@ export function compute(roots: PTask[], startDate: string): ComputeResult {
     if (t.kids.length) {
       const ids = t.kids.flatMap(lvOf);
       const esMin = Math.min(...ids.map((id) => es.get(id) ?? 0));
-      const span = Math.max(...ids.map((id) => (es.get(id) ?? 0) + (byId.get(id)?.dur ?? 0))) - esMin;
+      let esEff = esMin;
+      let finishEff: Date;
+      if (t.pe) {
+        const peDay = Math.round((new Date(`${t.pe}T00:00:00`).getTime() - p0.getTime()) / DAY);
+        finishEff = new Date(p0.getTime() + peDay * DAY);
+        const rawEs = peDay - (byId.get(ids[0])?.dur ?? 1) + 1;
+        if (rawEs > esEff) esEff = rawEs;
+      } else {
+        finishEff = new Date(p0.getTime() + (esMin + dur - 1) * DAY);
+      }
+      const span = Math.max(1, Math.round((finishEff.getTime() - new Date(p0.getTime() + esEff * DAY).getTime()) / DAY) + 1);
       const dur = Math.max(span, 1);
       const w = ids.reduce((a, id) => a + (byId.get(id)?.dur ?? 0), 0);
       const pct = w ? Math.round(ids.reduce((a, id) => a + (byId.get(id)?.dur ?? 0) * (byId.get(id)?.pct ?? 0), 0) / w) : 0;
@@ -354,20 +377,27 @@ export function compute(roots: PTask[], startDate: string): ComputeResult {
       const pair = ids.map(leafFloat).reduce((a, b) => ({ float: Math.min(a.float, b.float), slack: Math.min(a.slack, b.slack) }), { float: Infinity, slack: Infinity });
       c.set(t.id, {
         wbs: t.wbs!, depth: t.depth!, lv: ids,
-        es: esMin, lf: lfMax, float: pair.float, slack: pair.slack, crit: false, dur, pct,
-        start: new Date(p0.getTime() + esMin * DAY),
-        finish: new Date(p0.getTime() + (esMin + dur - 1) * DAY),
+        es: esEff, lf: lfMax, float: pair.float, slack: pair.slack, crit: false, dur, pct,
+        start: new Date(p0.getTime() + esEff * DAY),
+        finish: finishEff,
         isPhase: true,
       });
     } else {
       const e = es.get(t.id) ?? 0;
+      const earlyFinishDay = e + (byId.get(t.id)?.dur ?? 1) - 1;
+      let finishDay = earlyFinishDay;
+      if (t.pe) {
+        finishDay = Math.round((new Date(`${t.pe}T00:00:00`).getTime() - p0.getTime()) / DAY);
+        if (finishDay < earlyFinishDay) finishDay = earlyFinishDay;
+      }
       const ff = leafFloat(t.id);
       c.set(t.id, {
         wbs: t.wbs!, depth: t.depth!, lv: [t.id],
         es: e, lf: lf.get(t.id) ?? end, float: ff.float, slack: ff.slack, crit: crit.has(t.id),
-        dur: t.dur, pct: t.pct,
+        dur: finishDay - e + 1,
+        pct: t.pct,
         start: new Date(p0.getTime() + e * DAY),
-        finish: new Date(p0.getTime() + (e + t.dur - 1) * DAY),
+        finish: new Date(p0.getTime() + finishDay * DAY),
         isPhase: false,
       });
     }

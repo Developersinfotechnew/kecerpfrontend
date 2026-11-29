@@ -199,6 +199,7 @@ export interface ProcurementMis {
   scopeLabel: string;
   openPrsByStage: Array<{ stage: string; count: number }>;
   rfqAwaitingOffers: number;
+  offersReceived: number;
   poPendingApproval: number;
   delayedItems: number;
   delayedOldestDays: number;

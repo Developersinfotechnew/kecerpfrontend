@@ -160,6 +160,10 @@ function parseSheetXml(xml: string, shared: string[]): XlsxCsvGrid {
       let value = '';
       if (type === 'inlineStr') {
         value = Array.from(c.querySelector('is')?.querySelectorAll('t') ?? []).map((t) => t.textContent ?? '').join('');
+      } else if (type === 'd') {
+        // Date/time cell: <v> holds ISO 8601 datetime; take just the date part.
+        const raw = c.querySelector('v')?.textContent ?? '';
+        value = raw ? raw.slice(0, 10) : '';
       } else {
         const vEl = c.querySelector('v');
         value = vEl?.textContent ?? '';
@@ -239,4 +243,30 @@ export function excelSerialToISO(serial: number): string {
 export function looksLikeZip(buf: ArrayBuffer): boolean {
   const v = new Uint8Array(buf, 0, 2);
   return v[0] === 0x50 && v[1] === 0x4b;
+}
+
+/**
+ * Parse an ISO date string (yyyy-mm-dd) or an Excel serial number into a Date.
+ * Returns null if unparseable.
+ */
+export function tryParseDate(raw: string): Date | null {
+  const t = raw.trim();
+  if (!t) return null;
+  // ISO date: "2027-09-07" or "2027-09-07T00:00:00"
+  const m = t.match(/^(\d{4}-\d{2}-\d{2})/);
+  if (m) return new Date(m[1] + 'T00:00:00');
+  // Excel serial (e.g. "46266")
+  const n = Number(t);
+  if (!Number.isNaN(n) && n > 30000) return new Date(Date.UTC(1899, 11, 30) + Math.round(n) * 86400000);
+  return null;
+}
+
+/**
+ * Days between two ISO/date-serial strings. Returns 0 if either is unparseable.
+ */
+export function dateSpanDays(startRaw: string, endRaw: string): number {
+  const s = tryParseDate(startRaw);
+  const e = tryParseDate(endRaw);
+  if (s && e) return Math.max(1, Math.round((e.getTime() - s.getTime()) / 86400000));
+  return 0;
 }

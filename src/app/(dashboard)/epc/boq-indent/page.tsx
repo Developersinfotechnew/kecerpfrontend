@@ -44,7 +44,7 @@ export default function EpcBoqIndentPage() {
   const { can } = useSession();
   const mayCreate = can('boq:create');
 
-  const [tab, setTab] = useState<'ov' | 'boq' | 'pr' | 'pt'>('ov');
+  const [tab, setTab] = useState<'ov' | 'boq' | 'pr' | 'rfq' | 'pt'>('ov');
   const [boqType, setBoqType] = useState<RecordType | null>(null);
   const [boq, setBoq] = useState<RecordRow[]>([]);
   const [indents, setIndents] = useState<RecordRow[]>([]);
@@ -62,6 +62,43 @@ export default function EpcBoqIndentPage() {
 
   // The indent / PR dialog.
   const [dlg, setDlg] = useState<RecordRow | 'new' | null>(null);
+
+  // RFQ tab state.
+  const [rfqs, setRfqs] = useState<RecordRow[]>([]);
+  const [quotes, setQuotes] = useState<RecordRow[]>([]);
+  const [rfqLoading, setRfqLoading] = useState(true);
+  const [rfqError, setRfqError] = useState<string | null>(null);
+
+  /* lifted RFQ form state — shared so BoqTab and PrTab can pre-fill the RFQ modal */
+  const [rfqForm, setRfqForm] = useState<RecordRow | 'new' | null>(null);
+  const [rfqItem, setRfqItem] = useState('');
+  const [rfqPrRef, setRfqPrRef] = useState('');
+  const [rfqBoqRef, setRfqBoqRef] = useState('');
+  const [rfqDueDate, setRfqDueDate] = useState('');
+  const [rfqVendorsInvited, setRfqVendorsInvited] = useState('0');
+  const [rfqRemarks, setRfqRemarks] = useState('');
+  const [rfqStatus, setRfqStatus] = useState('Not yet issued');
+  const [rfqBusy, setRfqBusy] = useState(false);
+
+  /* lifted Quote form state */
+  const [quoteForm, setQuoteForm] = useState<RecordRow | 'new' | null>(null);
+  const [qRfqRef, setQRfqRef] = useState('');
+  const [qBoqRef, setQBoqRef] = useState('');
+  const [qBoqDesc, setQBoqDesc] = useState('');
+  const [qBoqUnit, setQBoqUnit] = useState('');
+  const [qBoqQty, setQBoqQty] = useState('0');
+  const [qVendor, setQVendor] = useState('');
+  const [qQuoteDate, setQQuoteDate] = useState('');
+  const [qValidThrough, setQValidThrough] = useState('');
+  const [qUnitRate, setQUnitRate] = useState('');
+  const [qQtyOffered, setQQtyOffered] = useState('0');
+  const [qTotalAmount, setQTotalAmount] = useState('');
+  const [qDeliveryDays, setQDeliveryDays] = useState('');
+  const [qPaymentTerms, setQPaymentTerms] = useState('');
+  const [qRemarks, setQRemarks] = useState('');
+  const [qStatus, setQStatus] = useState('Received');
+  const [qRank, setQRank] = useState('');
+  const [quoteBusy, setQuoteBusy] = useState(false);
 
   /**
    * Reloads both registers and reports whether the indent list itself read.
@@ -110,6 +147,32 @@ export default function EpcBoqIndentPage() {
   useEffect(() => {
     void load();
   }, [load]);
+
+  /* RFQ tab loads independently so a missing register does not blank the desk. */
+  useEffect(() => {
+    if (tab !== 'rfq') return;
+    let cancelled = false;
+    (async () => {
+      setRfqLoading(true);
+      setRfqError(null);
+      const failed: string[] = [];
+      try {
+        const r = await records.list('rfq_registers', { limit: 500 });
+        if (!cancelled) setRfqs(r.items);
+      } catch (err) {
+        failed.push(`RFQ: ${err instanceof Error ? err.message : 'could not load'}`);
+      }
+      try {
+        const q = await records.list('rfq_quotes', { limit: 500 });
+        if (!cancelled) setQuotes(q.items);
+      } catch (err) {
+        failed.push(`Quotes: ${err instanceof Error ? err.message : 'could not load'}`);
+      }
+      if (failed.length > 0 && !cancelled) setRfqError(failed.join(' · '));
+      if (!cancelled) setRfqLoading(false);
+    })();
+    return () => { cancelled = true; };
+  }, [tab]);
 
   /**
    * After a write: reload, then say what actually happened.
@@ -234,6 +297,19 @@ export default function EpcBoqIndentPage() {
       await load();
     } catch (err) {
       toast(err instanceof Error ? err.message : 'Status update failed', 'warn');
+    }
+  }
+
+  /* CR-6: write the awarded vendor's rate into the BOQ register. */
+  async function updateBoqRateFromAward(boqRef: string, unitRate: number): Promise<void> {
+    const row = boq.find((b) => b.ref === boqRef);
+    if (!row) return;
+    try {
+      await records.update(BOQ_KEY, row.id, { data: { rate: String(Math.round(unitRate)) } });
+      await load();
+      toast(`BOQ rate updated to ₹${unitRate.toLocaleString('en-IN')} for ${boqRef}.`, 'ok', 8000);
+    } catch {
+      toast('Could not update BOQ rate from award.', 'warn', 8000);
     }
   }
 
@@ -392,6 +468,7 @@ export default function EpcBoqIndentPage() {
             ['ov', 'Overview'],
             ['boq', 'BOQ'],
             ['pr', 'Indents / PR'],
+            ['rfq', 'RFQ'],
             ['pt', 'Print and export'],
           ] as const
         ).map(([k, label]) => (
@@ -440,6 +517,8 @@ export default function EpcBoqIndentPage() {
               onGo={(t) => setTab(t)}
               onNew={() => setDlg('new')}
               mayNew={mayCreate}
+              rfqs={rfqs}
+              onGoRfq={() => setTab('rfq')}
             />
           ) : null}
 
@@ -453,6 +532,18 @@ export default function EpcBoqIndentPage() {
               onEdit={(r) => setBoqForm(r)}
               onImport={() => setImportOpen(true)}
               onDelete={(r) => void removeBoq(r)}
+              quotes={quotes}
+              onCreateRfq={(b) => {
+                setRfqBoqRef(b.ref);
+                setRfqItem(String(b.data.description ?? ''));
+                setRfqStatus('Not yet issued');
+                setRfqPrRef('');
+                setRfqDueDate('');
+                setRfqVendorsInvited('0');
+                setRfqRemarks('');
+                setRfqForm('new');
+                setTab('rfq');
+              }}
             />
           ) : null}
 
@@ -466,7 +557,25 @@ export default function EpcBoqIndentPage() {
               onPrint={(r) => openPrintFromPr(r)}
               onStatus={(r, s) => void setStatus(r, s)}
               onDelete={(r) => void removeIndent(r)}
+              onCreateRfq={(indent) => {
+                const lines = linesOf(indent);
+                const boqRef = lines.length > 0 ? lines[0].boqRef : '';
+                const desc = boqRef ? boq.find((b) => b.ref === boqRef)?.data.description ?? '' : '';
+                setRfqBoqRef(boqRef);
+                setRfqItem(desc || String(indent.data.prNo ?? indent.ref));
+                setRfqPrRef(String(indent.data.prNo ?? ''));
+                setRfqStatus('Not yet issued');
+                setRfqDueDate('');
+                setRfqVendorsInvited('0');
+                setRfqRemarks('');
+                setRfqForm('new');
+                setTab('rfq');
+              }}
             />
+          ) : null}
+
+          {tab === 'rfq' ? (
+            <RfqTab boq={boq} rfqs={rfqs} quotes={quotes} loading={rfqLoading} error={rfqError} onError={setError} onAwarded={updateBoqRateFromAward} rfqForm={rfqForm} setRfqForm={setRfqForm} rfqItem={rfqItem} setRfqItem={setRfqItem} rfqPrRef={rfqPrRef} setRfqPrRef={setRfqPrRef} rfqBoqRef={rfqBoqRef} setRfqBoqRef={setRfqBoqRef} rfqDueDate={rfqDueDate} setRfqDueDate={setRfqDueDate} rfqVendorsInvited={rfqVendorsInvited} setRfqVendorsInvited={setRfqVendorsInvited} rfqRemarks={rfqRemarks} setRfqRemarks={setRfqRemarks} rfqStatus={rfqStatus} setRfqStatus={setRfqStatus} rfqBusy={rfqBusy} setRfqBusy={setRfqBusy} quoteForm={quoteForm} setQuoteForm={setQuoteForm} qRfqRef={qRfqRef} setQRfqRef={setQRfqRef} qBoqRef={qBoqRef} setQBoqRef={setQBoqRef} qBoqDesc={qBoqDesc} setQBoqDesc={setQBoqDesc} qBoqUnit={qBoqUnit} setQBoqUnit={setQBoqUnit} qBoqQty={qBoqQty} setQBoqQty={setQBoqQty} qVendor={qVendor} setQVendor={setQVendor} qQuoteDate={qQuoteDate} setQQuoteDate={setQQuoteDate} qValidThrough={qValidThrough} setQValidThrough={setQValidThrough} qUnitRate={qUnitRate} setQUnitRate={setQUnitRate} qQtyOffered={qQtyOffered} setQQtyOffered={setQQtyOffered} qTotalAmount={qTotalAmount} setQTotalAmount={setQTotalAmount} qDeliveryDays={qDeliveryDays} setQDeliveryDays={setQDeliveryDays} qPaymentTerms={qPaymentTerms} setQPaymentTerms={setQPaymentTerms} qRemarks={qRemarks} setQRemarks={setQRemarks} qStatus={qStatus} setQStatus={setQStatus} qRank={qRank} setQRank={setQRank} quoteBusy={quoteBusy} setQuoteBusy={setQuoteBusy} />
           ) : null}
 
           {tab === 'pt' ? (
@@ -568,6 +677,8 @@ function Overview({
   onGo,
   onNew,
   mayNew,
+  rfqs,
+  onGoRfq,
 }: {
   boq: RecordRow[];
   indents: RecordRow[];
@@ -579,7 +690,20 @@ function Overview({
   onGo: (t: 'boq' | 'pr') => void;
   onNew: () => void;
   mayNew: boolean;
+  rfqs: RecordRow[];
+  onGoRfq: () => void;
 }) {
+  const openRfqs = useMemo(
+    () => rfqs.filter((r) => {
+      const s = String(r.data.status ?? '');
+      return s !== 'Awarded' && s !== 'Closed';
+    }),
+    [rfqs],
+  );
+  const recentRfqs = useMemo(
+    () => [...rfqs].sort((a, b) => String(b.ref).localeCompare(String(a.ref))).slice(0, 5),
+    [rfqs],
+  );
   // Items indented above their BOQ quantity — the desk's key red flag.
   // A lump-sum line (amount-only import) caps at its single unit, so it is
   // part of the check: indenting it twice reads as over-indented.
@@ -607,38 +731,31 @@ function Overview({
             tone: boqValue - indentedValue < 0 ? 'bad' : undefined,
           },
           {
-            label: 'Indents awaiting action',
-            value: String(awaiting),
-            tone: awaiting > 0 ? 'warn' : 'good',
+            label: 'Open RFQs',
+            value: String(openRfqs.length),
+            note: 'not awarded or closed',
+            tone: openRfqs.length > 0 ? 'warn' : 'good',
           },
         ]}
       />
 
-      <div className="mt-[18px]" />
+      <div className="mt-[18px]"></div>
 
       <Grid cols={2}>
-        <Panel title="Recent indents">
-          {indents.length === 0 ? (
-            // The overview shortcut must create, not merely move tabs: when
-            // the role may raise indents it opens the dialog here; a
-            // read-only role still lands on the PR tab.
-            <Empty
-              text="No indents raised yet."
-              action={mayNew ? 'New indent' : 'Open Indents / PR'}
-              onAction={() => (mayNew ? onNew() : onGo('pr'))}
-            />
+        <Panel title="Recent RFQs">
+          {recentRfqs.length === 0 ? (
+            <Empty text="No RFQs yet." />
           ) : (
             <div className="flex flex-col gap-0.5">
-              {indents.slice(0, 5).map((p) => {
-                const s = String(p.data.status ?? '');
+              {recentRfqs.map((r) => {
+                const s = String(r.data.status ?? '');
                 return (
-                  <div key={p.id} className="flex flex-wrap items-center gap-2 py-1.5 text-[13px]">
-                    <span className="num text-[12px]" style={{ color: 'var(--muted)' }}>{p.ref}</span>
-                    <span className="font-medium">{String(p.data.prNo ?? '')}</span>
-                    <span className="text-[12px]" style={{ color: 'var(--muted)' }}>{fmtDay(p.data.date)}</span>
-                    <Chip tone={STATUS_TONE[s] ?? 'mute'}>{s || 'Draft'}</Chip>
+                  <div key={r.id} className="flex flex-wrap items-center gap-2 py-1.5 text-[13px]">
+                    <span className="num text-[12px]" style={{ color: 'var(--muted)' }}>{r.ref}</span>
+                    <span className="font-medium">{String(r.data.item ?? '')}</span>
+                    <Chip tone={s === 'Closed' || s === 'PO placed' ? 'ok' : s === 'Awaiting offers' ? 'warn' : 'mute'}>{s || '—'}</Chip>
                     <span className="num ml-auto text-[12px]" style={{ color: 'var(--muted)' }}>
-                      {linesOf(p).length} lines · ₹{inr(indentValue(p))}
+                      {String(r.data.vendorsInvited ?? 0)} vendors
                     </span>
                   </div>
                 );
@@ -677,7 +794,7 @@ function Overview({
           turns the cap and the price on at once. */}
       {noQty.length > 0 ? (
         <>
-          <div className="mt-[18px]" />
+          <div className="mt-[18px]"></div>
           <Panel title="Lines that cannot be indented yet">
             <p className="m-0 text-[12.5px]" style={{ color: 'var(--muted)' }}>
               These lines have no BOQ quantity and no amount, so there is no unit to indent
@@ -709,6 +826,8 @@ function BoqTab({
   onEdit,
   onImport,
   onDelete,
+  quotes,
+  onCreateRfq,
 }: {
   boq: RecordRow[];
   indented: Map<string, number>;
@@ -718,6 +837,8 @@ function BoqTab({
   onEdit: (r: RecordRow) => void;
   onImport: () => void;
   onDelete: (r: RecordRow) => void;
+  quotes: RecordRow[];
+  onCreateRfq: (b: RecordRow) => void;
 }) {
   const [filter, setFilter] = useState('');
   const rows = useMemo(() => {
@@ -727,6 +848,21 @@ function BoqTab({
       [b.ref, b.data.description, b.data.trade].some((v) => String(v ?? '').toLowerCase().includes(q)),
     );
   }, [boq, filter]);
+
+  /* CR-6: lowest quote rate per BOQ ref across all accepted/accepted+received quotes. */
+  const bestQuoteByRef = useMemo(() => {
+    const m = new Map<string, number>();
+    for (const q of quotes) {
+      const ref = String(q.data.boqRef ?? '').trim();
+      if (!ref) continue;
+      const s = String(q.data.status ?? '');
+      const rate = Number(q.data.unitRate) || 0;
+      if (rate <= 0) continue;
+      const cur = m.get(ref);
+      if (cur === undefined || rate < cur) m.set(ref, rate);
+    }
+    return m;
+  }, [quotes]);
 
   // The filtered total, so a search reads like a sub-ledger. Each line's
   // money comes from the shared price rule, so an amount-only imported line
@@ -764,37 +900,40 @@ function BoqTab({
             { key: 'amt', label: 'Amount', align: 'right' },
             { key: 'ind', label: 'Indented', align: 'right' },
             { key: 'bal', label: 'Balance', align: 'right' },
+            { key: 'bq', label: 'Best quote', align: 'right' },
             { key: 'a', label: '' },
           ]}
           rows={
             rows.length === 0
               ? [[boq.length ? 'No items match the search.' : 'No items yet. Use Import Excel or Add item.']]
               : rows.map((b) => {
-                  const q = Number(b.data.quantity) || 0;
-                  // A lump-sum line (amount, no qty) carries one indentable
-                  // unit, so its Indented/Balance count that unit rather than
-                  // showing "—" forever. Objection 4: the desk must answer
-                  // "how much of this line is left" for every priced line.
-                  const units = lineUnits(b);
-                  const lump = units > 0 && q <= 0;
-                  const rate = rowRate(b);
-                  const ind = indented.get(b.ref) ?? 0;
-                  const bal = units - ind;
-                  return [
-                    <span key="ref" className="num text-[12px]" style={{ color: 'var(--muted)' }}>{b.ref}</span>,
-                    String(b.data.description ?? ''),
-                    String(b.data.unit ?? ''),
-                    <span key="qty" className="num" title={lump ? 'Lump-sum line: no BOQ qty, so it carries one unit priced at the whole amount.' : units <= 0 ? 'No amount and no BOQ qty: nothing to price or cap against.' : undefined}>{q > 0 ? qtyf(q) : lump ? 'lump sum' : '—'}</span>,
-                    <span key="rate" className="num">₹{inr(rate)}</span>,
-                    <span key="amt" className="num">₹{inr(lineAmount(b))}</span>,
-                    <span key="ind" className="num">{units > 0 ? qtyf(ind) : '—'}</span>,
-                    <span key="bal" className="num" style={units > 0 && bal < 0 ? { color: 'var(--danger)' } : undefined}>{units > 0 ? qtyf(bal) : '—'}</span>,
-                    <span key="a" className="flex items-center justify-end gap-2 whitespace-nowrap">
-                      <Button variant="primary" className="min-w-[60px] justify-center" onClick={() => onEdit(b)}>Edit</Button>
-                      <Button variant="small" onClick={() => onDelete(b)}>Delete</Button>
-                    </span>,
-                  ];
-                })
+                const q = Number(b.data.quantity) || 0;
+                // A lump-sum line (amount, no qty) carries one indentable
+                // unit, so its Indented/Balance count that unit rather than
+                // showing "—" forever. Objection 4: the desk must answer
+                // "how much of this line is left" for every priced line.
+                const units = lineUnits(b);
+                const lump = units > 0 && q <= 0;
+                const rate = rowRate(b);
+                const ind = indented.get(b.ref) ?? 0;
+                const bal = units - ind;
+                return [
+                  <span key="ref" className="num text-[12px]" style={{ color: 'var(--muted)' }}>{b.ref}</span>,
+                  String(b.data.description ?? ''),
+                  String(b.data.unit ?? ''),
+                  <span key="qty" className="num" title={lump ? 'Lump-sum line: no BOQ qty, so it carries one unit priced at the whole amount.' : units <= 0 ? 'No amount and no BOQ qty: nothing to price or cap against.' : undefined}>{q > 0 ? qtyf(q) : lump ? 'lump sum' : '—'}</span>,
+                  <span key="rate" className="num">₹{inr(rate)}</span>,
+                  <span key="amt" className="num">₹{inr(lineAmount(b))}</span>,
+                  <span key="ind" className="num">{units > 0 ? qtyf(ind) : '—'}</span>,
+                  <span key="bal" className="num" style={units > 0 && bal < 0 ? { color: 'var(--danger)' } : undefined}>{units > 0 ? qtyf(bal) : '—'}</span>,
+                  <span key="bq" className="num" style={(() => { const bq = bestQuoteByRef.get(b.ref); return bq !== undefined && rate > 0 && bq <= rate ? { color: 'var(--success, #16a34a)', fontWeight: 600 } : bq !== undefined && rate > 0 ? { color: 'var(--warn)' } : undefined; })()}>{(() => { const bq = bestQuoteByRef.get(b.ref); if (bq === undefined) return '—'; const pct = rate > 0 ? Math.round((bq / rate) * 100) : 100; return `₹${inr(bq)} (${pct}%)`; })()}</span>,
+                  <span key="a" className="flex items-center justify-end gap-2 whitespace-nowrap">
+                    <Button variant="small" onClick={() => onCreateRfq(b)}>RFQ</Button>
+                    <Button variant="primary" className="min-w-[60px] justify-center" onClick={() => onEdit(b)}>Edit</Button>
+                    <Button variant="small" onClick={() => onDelete(b)}>Delete</Button>
+                  </span>,
+                ];
+              })
           }
           empty="No items yet."
         />
@@ -825,6 +964,7 @@ function PrTab({
   onPrint,
   onStatus,
   onDelete,
+  onCreateRfq,
 }: {
   indents: RecordRow[];
   indentValue: (p: RecordRow) => number;
@@ -834,6 +974,7 @@ function PrTab({
   onPrint: (r: RecordRow) => void;
   onStatus: (r: RecordRow, s: string) => void;
   onDelete: (r: RecordRow) => void;
+  onCreateRfq: (indent: RecordRow) => void;
 }) {
   return (
     <Panel
@@ -859,36 +1000,37 @@ function PrTab({
             indents.length === 0
               ? [['No indents yet. Use New indent to raise one from the BOQ.']]
               : indents.map((p) => {
-                  const s = String(p.data.status ?? 'Draft');
-                  return [
-                    <span key="pr" className="num text-[12px]" style={{ color: 'var(--muted)' }}>{p.ref}</span>,
-                    String(p.data.prNo ?? ''),
-                    fmtDay(p.data.date),
-                    String(p.data.raisedBy ?? ''),
-                    <Chip key="prio" tone={PRIORITY_TONE[String(p.data.priority ?? 'Normal')] ?? 'mute'}>
-                      {String(p.data.priority ?? 'Normal')}
-                    </Chip>,
-                    <span key="lines" className="num">{linesOf(p).length}</span>,
-                    <span key="val" className="num">₹{inr(indentValue(p))}</span>,
-                    <select
-                      key="status"
-                      value={s}
-                      onChange={(e) => onStatus(p, e.target.value)}
-                      aria-label={`Status for ${p.ref}`}
-                      className="rounded px-2 py-1 text-[12px]"
-                      style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }}
-                    >
-                      {STATUS_WORDS.map((w) => (
-                        <option key={w} value={w}>{w}</option>
-                      ))}
-                    </select>,
-                    <span key="a" className="flex items-center justify-end gap-2 whitespace-nowrap">
-                      <Button variant="primary" className="min-w-[60px] justify-center" onClick={() => onEdit(p)}>Edit</Button>
-                      <Button variant="small" onClick={() => onPrint(p)}>Print</Button>
-                      <Button variant="small" onClick={() => onDelete(p)}>Delete</Button>
-                    </span>,
-                  ];
-                })
+                const s = String(p.data.status ?? 'Draft');
+                return [
+                  <span key="pr" className="num text-[12px]" style={{ color: 'var(--muted)' }}>{p.ref}</span>,
+                  String(p.data.prNo ?? ''),
+                  fmtDay(p.data.date),
+                  String(p.data.raisedBy ?? ''),
+                  <Chip key="prio" tone={PRIORITY_TONE[String(p.data.priority ?? 'Normal')] ?? 'mute'}>
+                    {String(p.data.priority ?? 'Normal')}
+                  </Chip>,
+                  <span key="lines" className="num">{linesOf(p).length}</span>,
+                  <span key="val" className="num">₹{inr(indentValue(p))}</span>,
+                  <select
+                    key="status"
+                    value={s}
+                    onChange={(e) => onStatus(p, e.target.value)}
+                    aria-label={`Status for ${p.ref}`}
+                    className="rounded px-2 py-1 text-[12px]"
+                    style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }}
+                  >
+                    {STATUS_WORDS.map((w) => (
+                      <option key={w} value={w}>{w}</option>
+                    ))}
+                  </select>,
+                  <span key="a" className="flex items-center justify-end gap-2 whitespace-nowrap">
+                    <Button variant="small" onClick={() => onCreateRfq(p)}>RFQ</Button>
+                    <Button variant="primary" className="min-w-[60px] justify-center" onClick={() => onEdit(p)}>Edit</Button>
+                    <Button variant="small" onClick={() => onPrint(p)}>Print</Button>
+                    <Button variant="small" onClick={() => onDelete(p)}>Delete</Button>
+                  </span>,
+                ];
+              })
           }
           empty="No indents yet."
         />
@@ -1022,6 +1164,746 @@ function Empty({ text, action, onAction }: { text: string; action?: string; onAc
           <Button variant="primary" onClick={onAction}>{action}</Button>
         </div>
       ) : null}
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/*  RFQ tab (part of the BOQ Indent Desk)                              */
+/* ------------------------------------------------------------------ */
+
+const QUOTE_STATUS_TONE: Record<string, 'ok' | 'info' | 'warn' | 'bad' | 'mute'> = {
+  Received: 'info',
+  'Under evaluation': 'warn',
+  Accepted: 'ok',
+  Rejected: 'bad',
+};
+
+function RfqTab({
+  boq,
+  rfqs,
+  quotes,
+  loading,
+  error,
+  onError,
+  onAwarded,
+  rfqForm,
+  setRfqForm,
+  rfqItem,
+  setRfqItem,
+  rfqPrRef,
+  setRfqPrRef,
+  rfqBoqRef,
+  setRfqBoqRef,
+  rfqDueDate,
+  setRfqDueDate,
+  rfqVendorsInvited,
+  setRfqVendorsInvited,
+  rfqRemarks,
+  setRfqRemarks,
+  rfqStatus,
+  setRfqStatus,
+  rfqBusy,
+  setRfqBusy,
+  quoteForm,
+  setQuoteForm,
+  qRfqRef,
+  setQRfqRef,
+  qBoqRef,
+  setQBoqRef,
+  qBoqDesc,
+  setQBoqDesc,
+  qBoqUnit,
+  setQBoqUnit,
+  qBoqQty,
+  setQBoqQty,
+  qVendor,
+  setQVendor,
+  qQuoteDate,
+  setQQuoteDate,
+  qValidThrough,
+  setQValidThrough,
+  qUnitRate,
+  setQUnitRate,
+  qQtyOffered,
+  setQQtyOffered,
+  qTotalAmount,
+  setQTotalAmount,
+  qDeliveryDays,
+  setQDeliveryDays,
+  qPaymentTerms,
+  setQPaymentTerms,
+  qRemarks,
+  setQRemarks,
+  qStatus,
+  setQStatus,
+  qRank,
+  setQRank,
+  quoteBusy,
+  setQuoteBusy,
+}: {
+  boq: RecordRow[];
+  rfqs: RecordRow[];
+  quotes: RecordRow[];
+  loading: boolean;
+  error: string | null;
+  onError: (m: string | null) => void;
+  onAwarded?: (boqRef: string, unitRate: number) => Promise<void>;
+  rfqForm: RecordRow | 'new' | null;
+  setRfqForm: (v: RecordRow | 'new' | null) => void;
+  rfqItem: string;
+  setRfqItem: (v: string) => void;
+  rfqPrRef: string;
+  setRfqPrRef: (v: string) => void;
+  rfqBoqRef: string;
+  setRfqBoqRef: (v: string) => void;
+  rfqDueDate: string;
+  setRfqDueDate: (v: string) => void;
+  rfqVendorsInvited: string;
+  setRfqVendorsInvited: (v: string) => void;
+  rfqRemarks: string;
+  setRfqRemarks: (v: string) => void;
+  rfqStatus: string;
+  setRfqStatus: (v: string) => void;
+  rfqBusy: boolean;
+  setRfqBusy: (v: boolean) => void;
+  quoteForm: RecordRow | 'new' | null;
+  setQuoteForm: (v: RecordRow | 'new' | null) => void;
+  qRfqRef: string;
+  setQRfqRef: (v: string) => void;
+  qBoqRef: string;
+  setQBoqRef: (v: string) => void;
+  qBoqDesc: string;
+  setQBoqDesc: (v: string) => void;
+  qBoqUnit: string;
+  setQBoqUnit: (v: string) => void;
+  qBoqQty: string;
+  setQBoqQty: (v: string) => void;
+  qVendor: string;
+  setQVendor: (v: string) => void;
+  qQuoteDate: string;
+  setQQuoteDate: (v: string) => void;
+  qValidThrough: string;
+  setQValidThrough: (v: string) => void;
+  qUnitRate: string;
+  setQUnitRate: (v: string) => void;
+  qQtyOffered: string;
+  setQQtyOffered: (v: string) => void;
+  qTotalAmount: string;
+  setQTotalAmount: (v: string) => void;
+  qDeliveryDays: string;
+  setQDeliveryDays: (v: string) => void;
+  qPaymentTerms: string;
+  setQPaymentTerms: (v: string) => void;
+  qRemarks: string;
+  setQRemarks: (v: string) => void;
+  qStatus: string;
+  setQStatus: (v: string) => void;
+  qRank: string;
+  setQRank: (v: string) => void;
+  quoteBusy: boolean;
+  setQuoteBusy: (v: boolean) => void;
+}) {
+  const boqByRef = useMemo(() => {
+    const m = new Map<string, RecordRow>();
+    for (const b of boq) m.set(String(b.ref), b);
+    return m;
+  }, [boq]);
+
+  const quoteGroups: { boqRef: string; quotes: RecordRow[] }[] = useMemo(() => {
+    const byRef = new Map<string, RecordRow[]>();
+    for (const q of quotes) {
+      const ref = String(q.data.boqRef ?? '').trim();
+      if (!ref) continue;
+      const arr = byRef.get(ref) ?? [];
+      arr.push(q);
+      byRef.set(ref, arr);
+    }
+    return Array.from(byRef.entries())
+      .map(([boqRef, qs]) => ({ boqRef, quotes: qs }))
+      .sort((a, b) => a.boqRef.localeCompare(b.boqRef));
+  }, [quotes]);
+
+  const lowestRateByBoq = useMemo(() => {
+    const m = new Map<string, number>();
+    for (const g of quoteGroups) {
+      let lo = Infinity;
+      for (const q of g.quotes) {
+        const r = Number(q.data.unitRate ?? 0);
+        if (r > 0 && r < lo) lo = r;
+      }
+      if (lo < Infinity) m.set(g.boqRef, lo);
+    }
+    return m;
+  }, [quoteGroups]);
+
+  const lowestTotalByBoq = useMemo(() => {
+    const m = new Map<string, number>();
+    for (const g of quoteGroups) {
+      let lo = Infinity;
+      for (const q of g.quotes) {
+        const t = Number(q.data.totalAmount ?? 0);
+        if (t > 0 && t < lo) lo = t;
+      }
+      if (lo < Infinity) m.set(g.boqRef, lo);
+    }
+    return m;
+  }, [quoteGroups]);
+
+  const awardedByBoq = useMemo(() => {
+    const m = new Map<string, number>();
+    for (const g of quoteGroups) {
+      const accepted = g.quotes.find((q) => String(q.data.status ?? '') === 'Accepted');
+      if (accepted) m.set(g.boqRef, Number(accepted.data.totalAmount ?? 0));
+    }
+    return m;
+  }, [quoteGroups]);
+
+  async function saveRfq(): Promise<void> {
+    setRfqBusy(true);
+    try {
+      const body = {
+        data: {
+          item: rfqItem,
+          prRef: rfqPrRef,
+          boqRef: rfqBoqRef,
+          dueDate: rfqDueDate || undefined,
+          vendorsInvited: Number(rfqVendorsInvited) || 0,
+          remarks: rfqRemarks,
+          status: rfqStatus,
+        },
+      };
+      if (rfqForm === 'new') await records.create('rfq_registers', body);
+      else await records.update('rfq_registers', rfqForm.id, body);
+      setRfqForm(null);
+    } finally {
+      setRfqBusy(false);
+    }
+  }
+
+  async function saveQuote(): Promise<void> {
+    setQuoteBusy(true);
+    try {
+      const missing = [qRfqRef, qBoqRef, qVendor, qUnitRate].filter((v) => !String(v).trim());
+      if (missing.length) {
+        onError('Fill RFQ reference, BOQ reference, Vendor, and Unit rate before saving.');
+        return;
+      }
+      const body = {
+        data: {
+          rfqRef: qRfqRef,
+          boqRef: qBoqRef,
+          boqItemDesc: qBoqDesc,
+          boqUnit: qBoqUnit,
+          boqQty: Number(qBoqQty) || 0,
+          vendor: qVendor,
+          quoteDate: qQuoteDate || undefined,
+          validThrough: qValidThrough || undefined,
+          unitRate: Number(qUnitRate) || 0,
+          quantity: Number(qQtyOffered) || 0,
+          totalAmount: Number(qTotalAmount) || 0,
+          deliveryDays: Number(qDeliveryDays) || 0,
+          paymentTerms: qPaymentTerms,
+          remarks: qRemarks,
+          status: qStatus,
+          rank: Number(qRank) || 0,
+        },
+      };
+      if (quoteForm === 'new') await records.create('rfq_quotes', body);
+      else await records.update('rfq_quotes', quoteForm.id, body);
+      setQuoteForm(null);
+    } finally {
+      setQuoteBusy(false);
+    }
+  }
+
+  function openNewRfq() {
+    setRfqItem('');
+    setRfqPrRef('');
+    setRfqBoqRef('');
+    setRfqDueDate('');
+    setRfqVendorsInvited('0');
+    setRfqRemarks('');
+    setRfqStatus('Not yet issued');
+    setRfqForm('new');
+  }
+
+  function openRfq(r: RecordRow) {
+    setRfqItem(String(r.data.item ?? ''));
+    setRfqPrRef(String(r.data.prRef ?? ''));
+    setRfqBoqRef(String(r.data.boqRef ?? ''));
+    setRfqDueDate(String(r.data.dueDate ?? ''));
+    setRfqVendorsInvited(String(r.data.vendorsInvited ?? '0'));
+    setRfqRemarks(String(r.data.remarks ?? ''));
+    setRfqStatus(String(r.data.status ?? ''));
+    setRfqForm(r);
+  }
+
+  function openNewQuote() {
+    setQRfqRef('');
+    setQBoqRef('');
+    setQBoqDesc('');
+    setQBoqUnit('');
+    setQBoqQty('0');
+    setQVendor('');
+    setQQuoteDate('');
+    setQValidThrough('');
+    setQUnitRate('');
+    setQQtyOffered('0');
+    setQTotalAmount('');
+    setQDeliveryDays('');
+    setQPaymentTerms('');
+    setQRemarks('');
+    setQStatus('Received');
+    setQRank('');
+    setQuoteForm('new');
+  }
+
+  function openQuote(q: RecordRow) {
+    setQRfqRef(String(q.data.rfqRef ?? ''));
+    setQBoqRef(String(q.data.boqRef ?? ''));
+    setQBoqDesc(String(q.data.boqItemDesc ?? ''));
+    setQBoqUnit(String(q.data.boqUnit ?? ''));
+    setQBoqQty(String(q.data.boqQty ?? '0'));
+    setQVendor(String(q.data.vendor ?? ''));
+    setQQuoteDate(String(q.data.quoteDate ?? ''));
+    setQValidThrough(String(q.data.validThrough ?? ''));
+    setQUnitRate(String(q.data.unitRate ?? ''));
+    setQQtyOffered(String(q.data.quantity ?? '0'));
+    setQTotalAmount(String(q.data.totalAmount ?? ''));
+    setQDeliveryDays(String(q.data.deliveryDays ?? ''));
+    setQPaymentTerms(String(q.data.paymentTerms ?? ''));
+    setQRemarks(String(q.data.remarks ?? ''));
+    setQStatus(String(q.data.status ?? ''));
+    setQRank(String(q.data.rank ?? ''));
+    setQuoteForm(q);
+  }
+
+  async function awardQuote(q: RecordRow, onAwarded?: (boqRef: string, unitRate: number) => void): Promise<void> {
+    const boqRef = String(q.data.boqRef ?? '');
+    const group = quoteGroups.find((g) => g.boqRef === boqRef);
+    if (!group) return;
+    if (!window.confirm(`Award ${String(q.data.vendor ?? 'this vendor')} for ${boqRef}? Other quotes for this item will be rejected.`)) return;
+    await Promise.all(
+      group.quotes.map((r) =>
+        records.update('rfq_quotes', r.id, { data: { status: r.id === q.id ? 'Accepted' : 'Rejected' } }),
+      ),
+    );
+    // Set the RFQ status to Awarded.
+    const rfqRef = String(q.data.rfqRef ?? '');
+    const rfqRow = rfqs.find((r) => r.ref === rfqRef);
+    if (rfqRow) {
+      await records.update('rfq_registers', rfqRow.id, { data: { status: 'Awarded' } });
+    }
+    if (onAwarded) await onAwarded(boqRef, Number(q.data.unitRate ?? 0));
+  }
+
+  async function awardLowest(g: typeof quoteGroups[number], onAwarded?: (boqRef: string, unitRate: number) => void): Promise<void> {
+    if (!window.confirm(`Award lowest quote for ${g.boqRef}? Other quotes for this item will be rejected.`)) return;
+    const lo = lowestRateByBoq.get(g.boqRef);
+    const target = g.quotes.find((q) => Number(q.data.unitRate ?? 0) === lo);
+    if (!target) return;
+    await Promise.all(
+      g.quotes.map((r) =>
+        records.update('rfq_quotes', r.id, { data: { status: r.id === target.id ? 'Accepted' : 'Rejected' } }),
+      ),
+    );
+    // Set the RFQ status to Awarded.
+    const rfqRef = String(target.data.rfqRef ?? '');
+    const rfqRow = rfqs.find((r) => r.ref === rfqRef);
+    if (rfqRow) {
+      await records.update('rfq_registers', rfqRow.id, { data: { status: 'Awarded' } });
+    }
+    if (onAwarded) await onAwarded(g.boqRef, Number(target.data.unitRate ?? 0));
+  }
+
+  return (
+    <>
+      {error ? <Notice>{error}</Notice> : null}
+      {loading ? (
+        <div className="py-6 text-center text-[13px]" style={{ color: 'var(--muted)' }}>Loading RFQ…</div>
+      ) : (
+        <><Grid cols={2}>
+          <Panel title="RFQ register" sub={`${rfqs.length} raised`} bodyless actions={<Button variant="primary" onClick={openNewRfq}>New RFQ</Button>}>
+            <DataTable
+              columns={[
+                { key: 'ref', label: 'RFQ no' },
+                { key: 'item', label: 'Item / scope' },
+                { key: 'pr', label: 'PR ref' },
+                { key: 'boq', label: 'BOQ ref' },
+                { key: 'vendors', label: 'Vendors invited', align: 'right' },
+                { key: 'offers', label: 'Offers', align: 'right' },
+                { key: 'due', label: 'Due' },
+                { key: 'status', label: 'Status', align: 'right' },
+              ]}
+              rows={rfqs.length === 0
+                ? [['No RFQs yet.']]
+                : rfqs.map((r) => {
+                  const s = String(r.data.status ?? '');
+                  return [
+                    <span key="ref" className="num text-[12px]" style={{ color: 'var(--muted)' }}>{r.ref}</span>,
+                    String(r.data.item ?? ''),
+                    String(r.data.prRef ?? ''),
+                    String(r.data.boqRef ?? ''),
+                    <span key="v" className="num">{String(r.data.vendorsInvited ?? 0)}</span>,
+                    <span key="o" className="num">{quotes.filter((q) => String(q.data.rfqRef ?? '') === r.ref).length}</span>,
+                    String(r.data.dueDate ?? '—'),
+                    <span key="s"><Chip tone={s === 'Closed' || s === 'PO placed' ? 'ok' : s === 'Awaiting offers' ? 'warn' : 'mute'}>{s || '—'}</Chip></span>,
+                  ];
+                })}
+              empty="No RFQs yet." />
+          </Panel>
+
+          <Panel title="Vendor quotations" sub={`${quotes.length} lines`} bodyless actions={<Button variant="primary" onClick={openNewQuote}>Add quote</Button>}>
+            <DataTable
+              columns={[
+                { key: 'rfq', label: 'RFQ' },
+                { key: 'boq', label: 'BOQ' },
+                { key: 'vendor', label: 'Vendor' },
+                { key: 'rate', label: 'Unit rate (₹)', align: 'right' },
+                { key: 'qty', label: 'Qty', align: 'right' },
+                { key: 'total', label: 'Total (₹)', align: 'right' },
+                { key: 'deliv', label: 'Delivery (d)', align: 'right' },
+                { key: 'status', label: 'Status', align: 'right' },
+              ]}
+              rows={quotes.length === 0
+                ? [['No quotations yet.']]
+                : quotes.map((q) => {
+                  const s = String(q.data.status ?? '');
+                  return [
+                    <span key="rfq" className="num text-[12px]" style={{ color: 'var(--muted)' }}>{String(q.data.rfqRef ?? '')}</span>,
+                    <span key="boq" className="num text-[12px]" style={{ color: 'var(--muted)' }}>{String(q.data.boqRef ?? '')}</span>,
+                    String(q.data.vendor ?? ''),
+                    <span key="rate" className="num">₹{inr(Number(q.data.unitRate ?? 0))}</span>,
+                    <span key="qty" className="num">{qtyf(Number(q.data.quantity ?? 0))}</span>,
+                    <span key="total" className="num">₹{inr(Number(q.data.totalAmount ?? 0))}</span>,
+                    <span key="deliv" className="num">{String(q.data.deliveryDays ?? '—')}</span>,
+                    <span key="s"><Chip tone={QUOTE_STATUS_TONE[s] ?? 'mute'}>{s || '—'}</Chip></span>,
+                  ];
+                })}
+              empty="No quotations yet." />
+          </Panel>
+        </Grid>
+
+        <div className="mt-[18px]"></div>
+
+        <Panel title="Compare and award">
+            {quoteGroups.length === 0 ? (
+              <p className="m-0 text-[13px]" style={{ color: 'var(--muted)' }}>
+                No quote lines yet. Add quotations above and they will appear here grouped by BOQ item.
+              </p>
+            ) : (
+              <div className="space-y-4">
+                {quoteGroups.map((g) => {
+                  const loRate = lowestRateByBoq.get(g.boqRef);
+                  const loTotal = lowestTotalByBoq.get(g.boqRef);
+                  const boqRow = boqByRef.get(g.boqRef);
+                  return (
+                    <div key={g.boqRef}>
+                      <div className="mb-1 text-[13px] font-medium">
+                        {g.boqRef} — {String(boqRow?.data.description ?? g.boqRef)} {boqRow?.data.unit ? `(${String(boqRow.data.unit)})` : ''}
+                      </div>
+                      <DataTable
+                        columns={[
+                          { key: 'vendor', label: 'Vendor' },
+                          { key: 'rate', label: 'Unit rate (₹)', align: 'right' },
+                          { key: 'qty', label: 'Qty', align: 'right' },
+                          { key: 'total', label: 'Total (₹)', align: 'right' },
+                          { key: 'deliv', label: 'Delivery (d)', align: 'right' },
+                          { key: 'pay', label: 'Payment terms' },
+                          { key: 'status', label: 'Status', align: 'right' },
+                          { key: 'award', label: '' },
+                        ]}
+                        rows={g.quotes.length === 0
+                          ? [['No quotes yet.']]
+                          : g.quotes.map((q) => {
+                            const r = Number(q.data.unitRate ?? 0);
+                            const t = Number(q.data.totalAmount ?? 0);
+                            const s = String(q.data.status ?? '');
+                            const isLoRate = loRate !== undefined && r > 0 && r === loRate;
+                            const isLoTotal = loTotal !== undefined && t > 0 && t === loTotal;
+                            return [
+                              <span key="v" className="font-medium">{String(q.data.vendor ?? '')}</span>,
+                              <span key="rate" className="num" style={isLoRate ? { color: 'var(--success, #16a34a)', fontWeight: 700 } : undefined}>₹{inr(r)}</span>,
+                              <span key="qty" className="num">{qtyf(Number(q.data.quantity ?? 0))}</span>,
+                              <span key="total" className="num" style={isLoTotal ? { color: 'var(--success, #16a34a)', fontWeight: 700 } : undefined}>₹{inr(t)}</span>,
+                              <span key="deliv" className="num">{String(q.data.deliveryDays ?? '—')}</span>,
+                              String(q.data.paymentTerms ?? '—'),
+                              <span key="s"><Chip tone={QUOTE_STATUS_TONE[s] ?? 'mute'}>{s || '—'}</Chip></span>,
+                              <span key="a">
+                                {s !== 'Accepted' && s !== 'Rejected' ? (
+                                  <Button variant="small" onClick={() => awardQuote(q, onAwarded)}>Award</Button>
+                                ) : null}
+                              </span>,
+                            ];
+                          })}
+                        empty="No quotes yet." />
+                        <div className="mt-2 flex items-center justify-between">
+                          <span className="text-[12px]" style={{ color: 'var(--muted)' }}>
+                            Awarded: {awardedByBoq.has(g.boqRef) ? `₹${inr(awardedByBoq.get(g.boqRef) ?? 0)}` : '—'}
+                          </span>
+                          {!awardedByBoq.has(g.boqRef) && loRate !== undefined ? (
+                            <Button variant="small" onClick={() => awardLowest(g, onAwarded)}>Award lowest per item</Button>
+                          ) : null}
+                        </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </Panel></>
+      )}
+
+      {/* RFQ editor modal */}
+      {rfqForm ? (
+        <div className="fixed inset-0 z-50 grid place-items-center p-4" style={{ background: 'rgba(15, 23, 41, 0.45)' }} role="dialog" aria-modal="true">
+          <div className="max-h-[92vh] w-full max-w-3xl overflow-y-auto rounded-lg" style={{ background: 'var(--panel)', border: '1px solid var(--line)' }}>
+            <header className="flex items-center justify-between px-4 py-3" style={{ borderBottom: '1px solid var(--line-2)' }}>
+              <h3 className="m-0 text-[14px] font-semibold">{rfqForm === 'new' ? 'New RFQ' : `Edit ${rfqForm.ref}`}</h3>
+              <button type="button" className="text-[18px] leading-none" style={{ color: 'var(--muted)', background: 'none', border: 'none', cursor: 'pointer' }} onClick={() => setRfqForm(null)} aria-label="Close">×</button>
+            </header>
+            <div className="p-4">
+              <RfqFields existing={rfqForm} item={rfqItem} setItem={setRfqItem} prRef={rfqPrRef} setPrRef={setRfqPrRef} boqRef={rfqBoqRef} setBoqRef={setRfqBoqRef} dueDate={rfqDueDate} setDueDate={setRfqDueDate} vendorsInvited={rfqVendorsInvited} setVendorsInvited={setRfqVendorsInvited} remarks={rfqRemarks} setRemarks={setRfqRemarks} status={rfqStatus} setStatus={setRfqStatus} />
+              <div className="mt-4 flex justify-end gap-2">
+                <Button variant="small" onClick={() => setRfqForm(null)}>Cancel</Button>
+                <Button variant="primary" onClick={() => void saveRfq()} disabled={rfqBusy}>{rfqBusy ? 'Saving…' : 'Save'}</Button>
+              </div>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {/* Quote editor modal */}
+      {quoteForm ? (
+        <div className="fixed inset-0 z-50 grid place-items-center p-4" style={{ background: 'rgba(15, 23, 41, 0.45)' }} role="dialog" aria-modal="true">
+          <div className="max-h-[92vh] w-full max-w-3xl overflow-y-auto rounded-lg" style={{ background: 'var(--panel)', border: '1px solid var(--line)' }}>
+            <header className="flex items-center justify-between px-4 py-3" style={{ borderBottom: '1px solid var(--line-2)' }}>
+              <h3 className="m-0 text-[14px] font-semibold">{quoteForm === 'new' ? 'New quotation' : `Edit ${quoteForm.ref}`}</h3>
+              <button type="button" className="text-[18px] leading-none" style={{ color: 'var(--muted)', background: 'none', border: 'none', cursor: 'pointer' }} onClick={() => setQuoteForm(null)} aria-label="Close">×</button>
+            </header>
+            <div className="p-4">
+              <QuoteFields existing={quoteForm} rfqRef={qRfqRef} setRfqRef={setQRfqRef} boqRef={qBoqRef} setBoqRef={setQBoqRef} boqItemDesc={qBoqDesc} setBoqItemDesc={setQBoqDesc} boqUnit={qBoqUnit} setBoqUnit={setQBoqUnit} boqQty={qBoqQty} setBoqQty={setQBoqQty} vendor={qVendor} setVendor={setQVendor} quoteDate={qQuoteDate} setQuoteDate={setQQuoteDate} validThrough={qValidThrough} setValidThrough={setQValidThrough} unitRate={qUnitRate} setUnitRate={setQUnitRate} quantity={qQtyOffered} setQuantity={setQQtyOffered} totalAmount={qTotalAmount} setTotalAmount={setQTotalAmount} deliveryDays={qDeliveryDays} setDeliveryDays={setQDeliveryDays} paymentTerms={qPaymentTerms} setPaymentTerms={setQPaymentTerms} remarks={qRemarks} setRemarks={setQRemarks} status={qStatus} setStatus={setQStatus} rank={qRank} setRank={setQRank} />
+              <div className="mt-4 flex justify-end gap-2">
+                <Button variant="small" onClick={() => setQuoteForm(null)}>Cancel</Button>
+                <Button variant="primary" onClick={() => void saveQuote()} disabled={quoteBusy}>{quoteBusy ? 'Saving…' : 'Save'}</Button>
+              </div>
+            </div>
+          </div>
+        </div>
+      ) : null}
+    </>
+  );
+}
+
+/* RFQ head fields */
+function RfqFields({
+  existing,
+  item, setItem,
+  prRef, setPrRef,
+  boqRef, setBoqRef,
+  dueDate, setDueDate,
+  vendorsInvited, setVendorsInvited,
+  remarks, setRemarks,
+  status, setStatus,
+}: {
+  existing: RecordRow | 'new';
+  item: string; setItem: (v: string) => void;
+  prRef: string; setPrRef: (v: string) => void;
+  boqRef: string; setBoqRef: (v: string) => void;
+  dueDate: string; setDueDate: (v: string) => void;
+  vendorsInvited: string; setVendorsInvited: (v: string) => void;
+  remarks: string; setRemarks: (v: string) => void;
+  status: string; setStatus: (v: string) => void;
+}) {
+  const isNew = existing === 'new';
+
+  useEffect(() => {
+    if (isNew) return;
+    setItem(String(existing.data.item ?? ''));
+    setPrRef(String(existing.data.prRef ?? ''));
+    setBoqRef(String(existing.data.boqRef ?? ''));
+    setDueDate(String(existing.data.dueDate ?? ''));
+    setVendorsInvited(String(existing.data.vendorsInvited ?? '0'));
+    setRemarks(String(existing.data.remarks ?? ''));
+    setStatus(String(existing.data.status ?? ''));
+  }, [existing, isNew]);
+
+  return (
+    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+      <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
+        Item / scope
+        <input className="mt-1 w-full rounded px-2.5 py-[6px] text-[13px] outline-none" style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }} value={item} onChange={(e) => setItem(e.target.value)} />
+      </label>
+      <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
+        PR reference
+        <input className="mt-1 w-full rounded px-2.5 py-[6px] text-[13px] outline-none" style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }} value={prRef} onChange={(e) => setPrRef(e.target.value)} />
+      </label>
+      <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
+        BOQ reference
+        <input className="mt-1 w-full rounded px-2.5 py-[6px] text-[13px] outline-none" style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }} value={boqRef} onChange={(e) => setBoqRef(e.target.value)} />
+      </label>
+      <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
+        Quotation due
+        <input type="date" className="mt-1 w-full rounded px-2.5 py-[6px] text-[13px] outline-none" style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }} value={dueDate} onChange={(e) => setDueDate(e.target.value)} />
+      </label>
+      <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
+        Vendors invited
+        <input type="number" min={0} className="mt-1 w-full rounded px-2.5 py-[6px] text-[13px] outline-none" style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }} value={vendorsInvited} onChange={(e) => setVendorsInvited(e.target.value)} />
+      </label>
+      <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
+        Status
+        <select className="mt-1 w-full rounded px-2.5 py-[6px] text-[13px] outline-none" style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }} value={status} onChange={(e) => setStatus(e.target.value)}>
+          {['Not yet issued', 'RFQ issued', 'Awaiting offers', 'Offers received', 'Technical evaluation', 'Commercial evaluation', 'PO placed', 'Closed'].map((s) => (
+            <option key={s} value={s}>{s}</option>
+          ))}
+        </select>
+      </label>
+      <label className="text-[12px] sm:col-span-2" style={{ color: 'var(--muted)' }}>
+        Remarks
+        <textarea className="mt-1 w-full rounded px-2.5 py-[6px] text-[13px] outline-none" style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }} rows={2} value={remarks} onChange={(e) => setRemarks(e.target.value)} />
+      </label>
+    </div>
+  );
+}
+
+/* Quote entry fields */
+function QuoteFields({
+  existing,
+  rfqRef, setRfqRef,
+  boqRef, setBoqRef,
+  boqItemDesc, setBoqItemDesc,
+  boqUnit, setBoqUnit,
+  boqQty, setBoqQty,
+  vendor, setVendor,
+  quoteDate, setQuoteDate,
+  validThrough, setValidThrough,
+  unitRate, setUnitRate,
+  quantity, setQuantity,
+  totalAmount, setTotalAmount,
+  deliveryDays, setDeliveryDays,
+  paymentTerms, setPaymentTerms,
+  remarks, setRemarks,
+  status, setStatus,
+  rank, setRank,
+}: {
+  existing: RecordRow | 'new';
+  rfqRef: string; setRfqRef: (v: string) => void;
+  boqRef: string; setBoqRef: (v: string) => void;
+  boqItemDesc: string; setBoqItemDesc: (v: string) => void;
+  boqUnit: string; setBoqUnit: (v: string) => void;
+  boqQty: string; setBoqQty: (v: string) => void;
+  vendor: string; setVendor: (v: string) => void;
+  quoteDate: string; setQuoteDate: (v: string) => void;
+  validThrough: string; setValidThrough: (v: string) => void;
+  unitRate: string; setUnitRate: (v: string) => void;
+  quantity: string; setQuantity: (v: string) => void;
+  totalAmount: string; setTotalAmount: (v: string) => void;
+  deliveryDays: string; setDeliveryDays: (v: string) => void;
+  paymentTerms: string; setPaymentTerms: (v: string) => void;
+  remarks: string; setRemarks: (v: string) => void;
+  status: string; setStatus: (v: string) => void;
+  rank: string; setRank: (v: string) => void;
+}) {
+  const isNew = existing === 'new';
+
+  useEffect(() => {
+    if (isNew) return;
+    setRfqRef(String(existing.data.rfqRef ?? ''));
+    setBoqRef(String(existing.data.boqRef ?? ''));
+    setBoqItemDesc(String(existing.data.boqItemDesc ?? ''));
+    setBoqUnit(String(existing.data.boqUnit ?? ''));
+    setBoqQty(String(existing.data.boqQty ?? '0'));
+    setVendor(String(existing.data.vendor ?? ''));
+    setQuoteDate(String(existing.data.quoteDate ?? ''));
+    setValidThrough(String(existing.data.validThrough ?? ''));
+    setUnitRate(String(existing.data.unitRate ?? ''));
+    setQuantity(String(existing.data.quantity ?? '0'));
+    setTotalAmount(String(existing.data.totalAmount ?? ''));
+    setDeliveryDays(String(existing.data.deliveryDays ?? ''));
+    setPaymentTerms(String(existing.data.paymentTerms ?? ''));
+    setRemarks(String(existing.data.remarks ?? ''));
+    setStatus(String(existing.data.status ?? ''));
+    setRank(String(existing.data.rank ?? ''));
+  }, [existing, isNew]);
+
+  return (
+    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+      <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
+        RFQ reference
+        <input className="mt-1 w-full rounded px-2.5 py-[6px] text-[13px] outline-none" style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }} value={rfqRef} onChange={(e) => setRfqRef(e.target.value)} />
+      </label>
+      <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
+        BOQ reference
+        <input className="mt-1 w-full rounded px-2.5 py-[6px] text-[13px] outline-none" style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }} value={boqRef} onChange={(e) => setBoqRef(e.target.value)} />
+      </label>
+      <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
+        BOQ description
+        <input className="mt-1 w-full rounded px-2.5 py-[6px] text-[13px] outline-none" style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }} value={boqItemDesc} onChange={(e) => setBoqItemDesc(e.target.value)} />
+      </label>
+      <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
+        Unit
+        <input className="mt-1 w-full rounded px-2.5 py-[6px] text-[13px] outline-none" style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }} value={boqUnit} onChange={(e) => setBoqUnit(e.target.value)} />
+      </label>
+      <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
+        BOQ quantity
+        <input type="number" min={0} className="mt-1 w-full rounded px-2.5 py-[6px] text-[13px] outline-none" style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }} value={boqQty} onChange={(e) => setBoqQty(e.target.value)} />
+      </label>
+      <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
+        Vendor
+        <input className="mt-1 w-full rounded px-2.5 py-[6px] text-[13px] outline-none" style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }} value={vendor} onChange={(e) => setVendor(e.target.value)} />
+      </label>
+      <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
+        Quote date
+        <input type="date" className="mt-1 w-full rounded px-2.5 py-[6px] text-[13px] outline-none" style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }} value={quoteDate} onChange={(e) => setQuoteDate(e.target.value)} />
+      </label>
+      <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
+        Valid through
+        <input type="date" className="mt-1 w-full rounded px-2.5 py-[6px] text-[13px] outline-none" style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }} value={validThrough} onChange={(e) => setValidThrough(e.target.value)} />
+      </label>
+      <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
+        Unit rate (₹)
+        <input type="number" min={0} step="0.01" className="mt-1 w-full rounded px-2.5 py-[6px] text-[13px] outline-none" style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }} value={unitRate} onChange={(e) => {
+          const v = e.target.value; setUnitRate(v);
+          const q = Number(quantity) || 0; const r = Number(v) || 0;
+          if (q && r) setTotalAmount(String(q * r));
+        }} />
+      </label>
+      <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
+        Qty offered
+        <input type="number" min={0} className="mt-1 w-full rounded px-2.5 py-[6px] text-[13px] outline-none" style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }} value={quantity} onChange={(e) => {
+          const v = e.target.value; setQuantity(v);
+          const q = Number(v) || 0; const r = Number(unitRate) || 0;
+          if (q && r) setTotalAmount(String(q * r));
+        }} />
+      </label>
+      <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
+        Total amount (₹)
+        <input type="number" min={0} step="0.01" className="mt-1 w-full rounded px-2.5 py-[6px] text-[13px] outline-none" style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }} value={totalAmount} onChange={(e) => setTotalAmount(e.target.value)} />
+      </label>
+      <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
+        Delivery (days)
+        <input type="number" min={0} className="mt-1 w-full rounded px-2.5 py-[6px] text-[13px] outline-none" style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }} value={deliveryDays} onChange={(e) => setDeliveryDays(e.target.value)} />
+      </label>
+      <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
+        Payment terms
+        <input className="mt-1 w-full rounded px-2.5 py-[6px] text-[13px] outline-none" style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }} value={paymentTerms} onChange={(e) => setPaymentTerms(e.target.value)} />
+      </label>
+      <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
+        Rank
+        <input type="number" min={1} className="mt-1 w-full rounded px-2.5 py-[6px] text-[13px] outline-none" style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }} value={rank} onChange={(e) => setRank(e.target.value)} />
+      </label>
+      <label className="text-[12px] sm:col-span-2" style={{ color: 'var(--muted)' }}>
+        Remarks
+        <textarea className="mt-1 w-full rounded px-2.5 py-[6px] text-[13px] outline-none" style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }} rows={2} value={remarks} onChange={(e) => setRemarks(e.target.value)} />
+      </label>
+      <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
+        Status
+        <select className="mt-1 w-full rounded px-2.5 py-[6px] text-[13px] outline-none" style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }} value={status} onChange={(e) => setStatus(e.target.value)}>
+          {['Received', 'Under evaluation', 'Accepted', 'Rejected'].map((s) => (
+            <option key={s} value={s}>{s}</option>
+          ))}
+        </select>
+      </label>
     </div>
   );
 }

@@ -20,6 +20,8 @@ export interface PlanNode {
   ae?: string;
   /** Start offset in days from project start (imported "Start Month"). */
   off?: number;
+  /** Imported plan-end date ISO yyyy-mm-dd, when present. */
+  pe?: string;
   /** Plan status: 'draft' editable, 'approved' baseline frozen. */
   st?: string;
 }
@@ -28,7 +30,7 @@ export function serialize(roots: PTask[]): string {
   const out: PlanNode[] = [];
   const walk = (list: PTask[]): void => {
     for (const t of list) {
-      out.push({ id: t.id, p: t.parent?.id ?? null, name: t.name, dur: t.dur, pct: t.pct, pred: [...t.pred], open: t.open, rem: t.rem ?? '', as: t.as ?? '', ae: t.ae ?? '', off: t.off ?? 0 });
+      out.push({ id: t.id, p: t.parent?.id ?? null, name: t.name, dur: t.dur, pct: t.pct, pred: [...t.pred], open: t.open, rem: t.rem ?? '', as: t.as ?? '', ae: t.ae ?? '', off: t.off ?? 0, pe: t.pe ?? undefined });
       walk(t.kids);
     }
   };
@@ -41,7 +43,7 @@ export function hydrate(json: string): PTask[] {
   const byId = new Map<number, PTask>();
   const roots: PTask[] = [];
   for (const n of nodes) {
-    const t: PTask = { id: n.id, name: n.name, dur: Math.max(1, n.dur), pct: n.pct, pred: [...n.pred], open: n.open, rem: n.rem ?? '', as: n.as ?? '', ae: n.ae ?? '', off: n.off ? Math.round(n.off) : undefined, kids: [], parent: null };
+    const t: PTask = { id: n.id, name: n.name, dur: Math.max(1, n.dur), pct: n.pct, pred: [...n.pred], open: n.open, rem: n.rem ?? '', as: n.as ?? '', ae: n.ae ?? '', off: n.off ? Math.round(n.off) : undefined, pe: n.pe, kids: [], parent: null };
     byId.set(n.id, t);
     if (n.p === null || !byId.has(n.p)) roots.push(t);
   }
