@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { Button, Notice, PageHead } from '@/components/ui';
+import { ApiRequestError } from '@/lib/api';
 import { compute, newTask, PTask } from '@/lib/planner/engine';
 import { milestonesFrom } from '@/lib/planner/milestones';
 import { hydrate, serialize } from '@/lib/planner/plan';
@@ -119,6 +120,8 @@ export default function ProjectPlannerPage(): React.JSX.Element {
   const readyRef = useRef(false); // true only after the plan load for the current project finished
   /** An imported plan has no record row yet — the auto-save effect must create one. */
   const pendingCreate = useRef(false);
+  /** Last mirrored plan (project + serialized tree) — autosave dedupe. */
+  const lastMirror = useRef<{ project: string | null; plan: string }>({ project: null, plan: '' });
   /** Clicking the Critical tasks card filters the table to critical tasks only (toggle). */
   const [critOnly, setCritOnly] = useState(false);
   /** Column-width overrides for the L1 table (client spec 7); null = panel closed. */
@@ -167,22 +170,45 @@ export default function ProjectPlannerPage(): React.JSX.Element {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [scopeName]);
 
-  useEffect(() => {
-    if (!projectId) {
-      setSavedPlans([]);
-      return;
-    }
-    let cancelled = false;
-    readyRef.current = false;
-    void (async () => {
+  // Which load state the current project's plan list is in. 'err' means the
+  // fetch failed (backend down / mid-restart): the picker must stay on screen
+  // and offer a retry, never vanish behind an empty list.
+  const [plansState, setPlansState] = useState<'loading' | 'ok' | 'err'>('loading');
+
+  // Pull this project's saved plans and open the newest. Extracted so a
+  // Retry button can call it without re-arming the whole effect.
+  const loadPlans = useCallback(
+    async (pid: string): Promise<void> => {
+      let cancelled = false;
+      readyRef.current = false;
+      setPlansState('loading');
       try {
-        const page = await records.list('project_planner', { projectId, limit: 50 });
+        const page = await records.list('project_planner', { projectId: pid, limit: 50 });
         if (cancelled) return;
         readyRef.current = true;
+        setPlansState('ok');
+        // An import just landed and has no row yet: keep the imported tree.
+        // Wiping it here (the old "start blank" branch) is the race that
+        // made a fresh upload vanish before its save fired.
+        if (pendingCreate.current) return;
         const rows = [...page.items].sort((a, b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? ''));
         setSavedPlans(rows);
-        const latest = rows[0];
-        if (latest && String(latest.data.plan ?? '')) {
+        // An older row may hold a plan JSON truncated by the pre-fix 20k
+        // textarea cap. One broken row must not blank the whole screen:
+        // walk down the list until a row whose JSON actually parses.
+        let latest: (typeof rows)[number] | null = null;
+        for (const r of rows) {
+          const plan = String(r.data.plan ?? '');
+          if (!plan) continue;
+          try {
+            JSON.parse(plan);
+            latest = r;
+            break;
+          } catch {
+            /* truncated row — keep looking */
+          }
+        }
+        if (latest) {
           setRoots(hydrate(String(latest.data.plan)));
           setStartDate(String(latest.data.startDate ?? startDate));
           setPlanName(String(latest.data.name ?? 'Plan'));
@@ -190,29 +216,75 @@ export default function ProjectPlannerPage(): React.JSX.Element {
           setApprovedBy(latest.data.status === 'approved' ? String(latest.data.approvedBy ?? 'approved') : null);
         } else {
           setApprovedBy(null);
-          // No saved plan for this project yet: start blank, import from Excel.
+          // No loadable plan for this project yet: start blank, import from
+          // Excel. Rows that exist but failed to parse get a repair hint.
           setRoots([]);
+          if (rows.some((r) => String(r.data.plan ?? ''))) {
+            say(
+              'This project\'s saved plan rows are truncated (old 20,000-char cap) and cannot be read. Re-import the Excel and click Save — each tab\'s row is repaired in place.',
+              'warn',
+            );
+          }
         }
         setSaveState('idle');
         setMsg(null);
-      } catch {
-        if (!cancelled) {
-          setSavedPlans([]);
-          readyRef.current = true;
-          setRoots([]);
-        }
+      } catch (err) {
+        if (cancelled) return;
+        readyRef.current = true;
+        // A failed list fetch (backend down, mid-restart) must not wipe the
+        // screen: saved plans stay in the picker, the open tree stays on
+        // screen, and the message says where the data is. Before this, the
+        // catch cleared both and hid the picker — a healthy register looked
+        // empty. Retry is one click; no reload needed.
+        setPlansState('err');
+        // The real reason, not just "could not load": HTTP status and code
+        // for API errors, the message for network errors. Without it every
+        // diagnosis was a guess.
+        const reason =
+          err instanceof ApiRequestError
+            ? `HTTP ${err.status} ${err.code}: ${err.message}`
+            : err instanceof Error
+              ? err.message
+              : 'unknown error';
+        console.error('planner: plan list failed', reason, err);
+        say(
+          `Could not load this project's saved plans (${reason}). They are not lost — the L1/L2 rows stay in the planner register. Click Retry to pull them again.`,
+          'err',
+        );
       }
-    })();
-    return () => {
-      cancelled = true;
-    };
+    },
+    [startDate],
+  );
+
+  useEffect(() => {
+    if (!projectId) {
+      setSavedPlans([]);
+      setPlansState('loading');
+      return;
+    }
+    // The top-bar project switch re-points projectId without clearing the
+    // old row: without this, the autosave would UPDATE the previous
+    // project's plan row with the new project's plan.
+    setPlanRowId(null);
+    void loadPlans(projectId);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [projectId]);
+  }, [projectId, loadPlans]);
 
   const openPlan = useCallback(
     (row: RecordRow): void => {
       const plan = String(row.data.plan ?? '');
       if (!plan) return;
+      // A row saved under the old 20k cap may hold a truncated JSON blob.
+      // Refuse it with a reason instead of throwing and blanking the view.
+      try {
+        JSON.parse(plan);
+      } catch {
+        say(
+          `Row ${row.ref ?? row.id} is a truncated plan (old 20,000-char cap) and cannot be opened. Re-import this tab's Excel and save — the row is repaired in place.`,
+          'warn',
+        );
+        return;
+      }
       setApprovedBy(row.data.status === 'approved' ? String(row.data.approvedBy ?? 'approved') : null);
       setRoots(hydrate(plan));
       setStartDate(String(row.data.startDate ?? startDate));
@@ -260,11 +332,27 @@ export default function ProjectPlannerPage(): React.JSX.Element {
         },
         projectId,
       };
+      let ref = '';
       if (planRowId) {
-        await records.update('project_planner', planRowId, body);
+        ref = (await records.update('project_planner', planRowId, body)).ref;
       } else {
-        const { id } = await records.create('project_planner', body);
-        setPlanRowId(id);
+        // Import dedup: a re-saved import (same file · tab) updates its own
+        // row instead of spawning a duplicate. A blank plan has no name to
+        // match against, so it creates as before.
+        const dup = planName.startsWith('Imported: ')
+          ? savedPlans.find((p) => Boolean(p.id) && String(p.data.name ?? '') === planName)
+          : undefined;
+        if (dup) {
+          ref = (await records.update('project_planner', dup.id, body)).ref;
+          setPlanRowId(dup.id);
+        } else {
+          const created = await records.create('project_planner', body);
+          ref = created.ref;
+          setPlanRowId(created.id);
+        }
+        // The row now exists: later autosaves update it. Only a failed
+        // create leaves the flag set, so the next save retries the create.
+        pendingCreate.current = false;
         if (projectId) {
           try {
             const page = await records.list('project_planner', { projectId, limit: 50 });
@@ -275,6 +363,13 @@ export default function ProjectPlannerPage(): React.JSX.Element {
         }
       }
       setSaveState('saved');
+      // A visible confirmation naming the row and the project it landed
+      // under. The user could no longer tell a save from a no-op; this
+      // ends that. Silent (debounced) edits keep the chip-only behaviour.
+      if (!silent) {
+        const projName = allProjects.find((p) => p.id === projectId)?.name ?? projectId;
+        say(`Saved "${planName}" (${ref}) under ${projName}. Reload the page — it will load from the register, not from memory.`, 'ok');
+      }
       // Keep the "All changes saved" banner visible for 4 seconds so the user
       // sees the confirmation before it fades back to idle.
       setTimeout(() => { if (saveState === 'saved') setSaveState('idle'); }, 4000);
@@ -282,13 +377,17 @@ export default function ProjectPlannerPage(): React.JSX.Element {
       // "schedule milestones reflect the L1 schedule"). Best-effort — a failed
       // sync never fails the plan save itself.
       void syncMilestones();
+      // Mirror the full task tree into the WBS register so the DSR main-task /
+      // sub-task dropdowns (which read that register, project-scoped) follow
+      // this project's plan. Best-effort, same as the milestone sync.
+      void syncWbs();
     } catch (err) {
       setSaveState('error');
       if (!silent) {
         say(`Save failed: ${err instanceof Error ? err.message : 'unknown error'}. If the register is not seeded, push the backend seed and restart it.`, 'err');
       }
     }
-  }, [planName, planRowId, projectId, res, roots, startDate, approvedBy]);
+  }, [planName, planRowId, projectId, res, roots, startDate, approvedBy, savedPlans, allProjects]);
 
   /**
    * Upsert the plan's top-level phases into the `schedule_milestones`
@@ -325,6 +424,125 @@ export default function ProjectPlannerPage(): React.JSX.Element {
       }
     } catch {
       /* milestone sync is best-effort; the plan save already succeeded */
+    }
+  };
+
+  /**
+   * Mirror the whole plan tree into `wbs_register` for this project, so the
+   * DSR main-task / sub-task dropdowns (which read that register, scoped to
+   * the record's project) follow the saved plan — MS-Project style. A phase
+   * becomes a `Phase` row; its sub-tasks become `Task` rows whose parentCode
+   * is the phase's WBS code, so picking the main task filters its sub-tasks.
+   * Rows are matched by WBS code: a task renamed in the plan updates its
+   * row in place; a dropped task leaves its row untouched. Best-effort — a
+   * failed mirror never fails the plan save.
+   */
+  const syncWbs = async (): Promise<void> => {
+    if (!projectId || !res) return;
+    // The mirror is idempotent per plan: autosave fires on every edit, and
+    // re-writing 300+ rows each time is wasted traffic with no effect.
+    // Only mirror when the serialized plan or the project actually changed.
+    const planJson = serialize(roots);
+    if (lastMirror.current.project === projectId && lastMirror.current.plan === planJson) return;
+    try {
+      const iso = (d: Date): string => d.toISOString().slice(0, 10);
+      // One row per plan task: WBS code from the engine walk, parent link
+      // by the parent's code, predecessors as codes, baseline dates and
+      // critical flag from the CPM result.
+      const wanted = res.all.map((t): { code: string; data: Record<string, unknown>; progress: number } => {
+        const c = res.c.get(t.id);
+        const code = `WBS-${t.wbs ?? ''}`;
+        const data: Record<string, unknown> = {
+          wbsCode: code,
+          description: t.name,
+          level: c?.isPhase ? 'Phase' : 'Task',
+          parentCode: t.parent?.wbs ? `WBS-${t.parent.wbs}` : '',
+          predecessor: t.pred
+            .map((pid) => res.taskById.get(pid)?.wbs ?? '')
+            .filter(Boolean)
+            .map((w) => `WBS-${w}`)
+            .join(', '),
+          relType: 'FS',
+          baseStart: c ? iso(c.start) : '',
+          baseFinish: c ? iso(c.finish) : '',
+          isCritical: c?.crit ?? false,
+          // Marks the row as planner-owned. Only these rows are ever
+          // deactivated when a task disappears from the plan; a hand-made
+          // WBS row without the marker is left untouched.
+          source: 'planner',
+        };
+        return { code, data, progress: c ? c.pct : t.pct };
+      });
+      // The project's whole current register, in pages: a project can hold
+      // more than the single-list cap of 500 WBS rows.
+      const items: RecordRow[] = [];
+      for (let skip = 0; ; skip += 500) {
+        const page = await records.list('wbs_register', { projectId, limit: 500, skip });
+        items.push(...page.items);
+        if (page.items.length < 500) break;
+      }
+      const byCode = new Map(items.map((r) => [String(r.data.wbsCode ?? ''), r]));
+      const wantedCodes = new Set(wanted.map((w) => w.code));
+      // New rows alone carry the plan's progress. An existing row's
+      // progress is driven by the DSR approval flow writing back into this
+      // register, so updates must never overwrite it. Same for status: a
+      // certified 'Completed' must not be reverted to Baseline by a plan
+      // save — new rows are born Baseline, updates only touch the mirror
+      // keys.
+      const MIRROR_KEYS = ['wbsCode', 'description', 'level', 'parentCode', 'predecessor', 'relType', 'baseStart', 'baseFinish', 'isCritical', 'source'] as const;
+      const snap = (d: Record<string, unknown>): string => JSON.stringify(MIRROR_KEYS.map((k) => d[k] ?? ''));
+      const newRows: Array<{ data: Record<string, unknown> }> = [];
+      const updates: Array<{ id: string; data: Record<string, unknown> }> = [];
+      for (const w of wanted) {
+        const existing = byCode.get(w.code);
+        if (existing) {
+          // Unchanged mirror keys: skip the write. Autosave fires on every
+          // edit; after the first sync almost every save is a no-op for the
+          // WBS rows and must not be 350 round-trips.
+          if (snap(existing.data) === snap(w.data)) continue;
+          updates.push({ id: existing.id, data: w.data });
+        } else {
+          newRows.push({ data: { ...w.data, status: 'Baseline', progress: w.progress } });
+        }
+      }
+      for (let i = 0; i < newRows.length; i += 500) {
+        await records.createBulk('wbs_register', { projectId, rows: newRows.slice(i, i + 500) });
+      }
+      for (const u of updates) {
+        await records.update('wbs_register', u.id, { data: u.data, projectId });
+      }
+      // Deactivate planner-owned rows whose task no longer exists in the
+      // plan (you chose: mirror rows vanish with their task, manual rows
+      // are never touched). A missing delete grant fails only this step —
+      // the upserts above already landed.
+      const stale = items.filter(
+        (r) => String(r.data.source ?? '') === 'planner' && !wantedCodes.has(String(r.data.wbsCode ?? '')),
+      );
+      for (const r of stale) {
+        await records.remove('wbs_register', r.id);
+      }
+      // Mark mirrored only after every write landed. Marking before meant a
+      // failed attempt poisoned every later save of the same plan — the
+      // skip-check at the top of this function then treated the plan as
+      // already synced and never retried, so the banner stayed green while
+      // the register kept its old rows.
+      lastMirror.current = { project: projectId, plan: planJson };
+    } catch (err) {
+      // Best-effort: the plan save already succeeded, so the mirror failure
+      // is reported, not raised. It IS logged though — a silent swallow is
+      // what made the DSR dropdown empty look like "the plan has no tasks".
+      // A 403 here means the user's token predates the engineering:* grants
+      // (re-login needed); a validation error names the bad row's index.
+      console.error('planner: WBS mirror failed', err);
+      const apiErr = err as Error & { status?: number; code?: string; details?: unknown };
+      const extra =
+        apiErr && apiErr.status
+          ? `HTTP ${apiErr.status}${apiErr.code ? ` (${apiErr.code})` : ''}`
+          : '';
+      say(
+        `Plan saved, but the WBS mirror failed (${err instanceof Error ? err.message : 'unknown'}${extra}). The DSR task lists will not update until it lands.`,
+        'warn',
+      );
     }
   };
 
@@ -418,7 +636,7 @@ export default function ProjectPlannerPage(): React.JSX.Element {
         res2.phases && res2.tasks ? ` (${res2.phases} phase row${res2.phases === 1 ? '' : 's'} + ${res2.tasks} task row${res2.tasks === 1 ? '' : 's'})` : '';
       const warns = res2.skipped.length ? ` · ${res2.skipped.length} row${res2.skipped.length > 1 ? 's' : ''} with a note: ${res2.skipped.slice(0, 3).join(' · ')}` : '';
       say(`Imported ${rows} row${rows === 1 ? '' : 's'} into the schedule from ${file.name}${detail}.${warns}`, warns ? 'warn' : 'ok');
-      setSaveState('idle');
+      setSaveState('saving');
       bump();
     } catch (err) {
       say(`Import failed: ${err instanceof XlsxParseError ? err.message : err instanceof Error ? err.message : 'unknown error'}. For .xlsx re-save as Microsoft Excel (.xlsx); legacy .xls is not supported.`, 'err');
@@ -429,8 +647,12 @@ export default function ProjectPlannerPage(): React.JSX.Element {
   useEffect(() => {
     const t = setTimeout(() => {
       // A fresh import has no record row yet — create one so the plan
-      // survives a reload instead of vanishing back to blank.
-      if (readyRef.current && projectId && (planRowId !== null || pendingCreate.current)) void doSave(true);
+      // survives a reload instead of vanishing back to blank. The first
+      // create is not silent: if it 403s (missing project:create) or the
+      // register is not seeded, the user needs the reason, not a fading chip.
+      if (readyRef.current && projectId && (planRowId !== null || pendingCreate.current)) {
+        void doSave(!pendingCreate.current);
+      }
     }, 1200);
     return () => clearTimeout(t);
   }, [doSave, rev, planRowId, projectId]);
@@ -939,6 +1161,13 @@ export default function ProjectPlannerPage(): React.JSX.Element {
             <Button variant="primary" onClick={() => void doSave(false)} disabled={saveState === 'saving' || !res || !projectId}>
               Save now
             </Button>
+            {saveState === 'idle' && (!res || !projectId) ? (
+              <span className="planner-save">
+                {!projectId
+                  ? 'Pick a project first — a plan belongs to a project.'
+                  : 'Nothing to save yet — import Excel or add a phase.'}
+              </span>
+            ) : null}
           </>
         }
       />
@@ -1063,6 +1292,15 @@ export default function ProjectPlannerPage(): React.JSX.Element {
       {msg ? (
         <div className={`planner-notice planner-notice-${msgTone}`}>
           {msg}
+          {plansState === 'err' && projectId ? (
+            <Button
+              variant="primary"
+              className="planner-retry"
+              onClick={() => void loadPlans(projectId)}
+            >
+              Retry
+            </Button>
+          ) : null}
         </div>
       ) : null}
 

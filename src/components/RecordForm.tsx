@@ -111,12 +111,25 @@ export function RecordForm({ type, record, initialValues, onCancel, onSubmit, ex
       // option list; rows are read in title-field order, de-duplicated.
       void (async () => {
         try {
-          const [t, page] = await Promise.all([
+          const [t, firstPage] = await Promise.all([
             records.type(key),
             records.list(key, projectId ? { projectId, limit: 500 } : { limit: 500 }),
           ]);
           if (cancelled) return;
-          const rows = page.items
+          // A project's WBS register can outgrow one 500-row page (the
+          // planner mirrors every plan task in). Page through until the
+          // source is exhausted so the dropdown never truncates mid-tree.
+          const items = [...firstPage.items];
+          for (let skip = 500; skip < 5000 && firstPage.items.length === 500; skip += 500) {
+            const page = await records.list(key, {
+              ...(projectId ? { projectId } : {}),
+              limit: 500,
+              skip,
+            });
+            items.push(...page.items);
+            if (page.items.length < 500) break;
+          }
+          const rows = items
             .map((r) => ({
               title: String(r.data[t.titleField] ?? r.ref),
               data: (r.data ?? {}) as Record<string, unknown>,
@@ -371,8 +384,21 @@ export function RecordForm({ type, record, initialValues, onCancel, onSubmit, ex
             // sourceKey. The sibling holds the picked title; find that title's
             // source row, read the code it carries, keep only the sub rows
             // whose parent points at it.
-            const liveRowsForField = f.optionsFrom ? liveRows[f.optionsFrom] ?? [] : [];
-            const liveOptsForField = f.optionsFrom ? liveOptions[f.optionsFrom] ?? [] : [];
+            // optionsFromWhere: a static row filter. Keep only the source rows
+            // whose declared data keys equal the given values (compared as
+            // strings; a blank value matches a missing/blank field). The DSR
+            // main-task picker keeps only top-level WBS rows (blank parentCode
+            // = the plan's phases) so the sub-task picker then shows what is
+            // under the picked phase — MS-Project main/sub, not a flat list.
+            const liveRowsForFieldAll = f.optionsFrom ? liveRows[f.optionsFrom] ?? [] : [];
+            const where = f.optionsFromWhere;
+            const liveRowsForField = where
+              ? liveRowsForFieldAll.filter((r) =>
+                  Object.entries(where).every(([k, v]) => String(r.data[k] ?? '') === v))
+              : liveRowsForFieldAll;
+            const liveOptsForField = f.optionsFrom
+              ? (where ? liveRowsForField : liveRowsForFieldAll).map((r) => r.title)
+              : [];
             let filteredOptions: string[] | null = null;
             if (f.optionsFrom && f.optionsFromFilter) {
               const { fromField, matchField, sourceKey } = f.optionsFromFilter;

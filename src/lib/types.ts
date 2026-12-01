@@ -109,6 +109,14 @@ export interface RecordField {
    */
   optionsFromFilter?: { fromField: string; matchField: string; sourceKey?: string };
   /**
+   * Static row filter for optionsFrom: keep only the source rows whose
+   * declared data keys equal these values (compared as strings; a blank
+   * value matches a missing/blank field). The DSR main-task picker keeps
+   * only top-level WBS rows (blank parentCode = the plan's phases), so the
+   * sub-task picker then shows the tasks under the phase picked.
+   */
+  optionsFromWhere?: Record<string, string>;
+  /**
    * The options a status/select field shows on the ADD form when the client
    * wants a single path in (the DSR add form offers only "Submit for
    * approval"). The edit form and the register's chip keep the full

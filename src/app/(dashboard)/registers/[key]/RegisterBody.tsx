@@ -10,7 +10,7 @@ import { useProjectData } from '@/lib/project-data';
 import { useSession } from '@/app/session';
 import { records, projects, admin, approvals, type ProjectOption, type RecordApprovalSummary, type RecordApprovalState } from '@/lib/services';
 import { deriveFromPlannerRows, L1Milestone } from '@/lib/planner/milestones';
-import { APPROVED_STATUS_WORDS, CHAIN_REGISTER_KEYS, PRE_CHAIN_WORDS } from '@/lib/row-approvals';
+import { APPROVED_STATUS_WORDS, CHAIN_REGISTER_KEYS } from '@/lib/row-approvals';
 import type { RecordRow, RecordType } from '@/lib/types';
 import { ApprovalDetailsModal } from '@/components/ApprovalDetailsModal';
 
@@ -136,7 +136,18 @@ export default function RegisterBody() {
       await approvals.sendForApproval(key, row.ref);
       await load();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not send for approval');
+      // 409 ALREADY_STARTED: this row already owns a chain, but the bulk
+      // states lookup did not report it (stale load, or the row list grew
+      // past a page cap). Say so, and re-fetch: load() refreshes the rows,
+      // the states effect re-runs, and the Send button drops off this row.
+      const status = (err as { status?: number }).status;
+      if (status === 409) {
+        setError('This record already has an approval chain — opening it under Details.');
+        await load();
+        void openDetail(row.ref);
+      } else {
+        setError(err instanceof Error ? err.message : 'Could not send for approval');
+      }
     } finally {
       setSendBusyRef(null);
     }
@@ -297,17 +308,37 @@ export default function RegisterBody() {
     try {
       if (sessionLoading) return;
       if (!key) return;
-      const [typeRes, page] = await Promise.all([
-        records.type(key),
-        records.list(key, {
+      const typeRes = await records.type(key);
+      setType(typeRes);
+      if (key === 'wbs_register' && projectId) {
+        // The WBS register is a tree: the main-task picker and the branch
+        // filter both need parentCode links that point at sibling rows. A
+        // single 200-row page leaves most parents unloaded, so every child
+        // looks rootless and the picker floods with leaf tasks. Project-
+        // scoped WBS lists are bounded (a plan mirrors ~350 rows), so pull
+        // the whole project's rows in pages.
+        const all: RecordRow[] = [];
+        for (let skip = 0; ; skip += 500) {
+          const page = await records.list(key, {
+            search: search || undefined,
+            projectId,
+            limit: 500,
+            skip,
+          });
+          all.push(...page.items);
+          if (page.items.length < 500) break;
+        }
+        setRows(all);
+        setTotal(all.length);
+      } else {
+        const page = await records.list(key, {
           search: search || undefined,
           projectId: projectId || undefined,
           limit: 200,
-        }),
-      ]);
-      setType(typeRes);
-      setRows(page.items);
-      setTotal(page.total);
+        });
+        setRows(page.items);
+        setTotal(page.total);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not load this register');
     } finally {
@@ -467,22 +498,31 @@ export default function RegisterBody() {
   const norm = (s: string): string => s.trim().toLowerCase();
   // WBS main-task candidates: the branch roots of the recorded tree — a
   // node whose parentCode is empty, or points at a code that was never
-  // recorded itself. Those are the "main task" choices the register's
-  // filter offers.
+  // recorded itself (e.g. the un-entered WBS-00 project node). Orphan leaf
+  // rows (a hand-typed task whose parent was never recorded) also match
+  // that test, but they are not "main tasks": they have no recorded
+  // children. So a candidate must be a Phase row or own at least one
+  // child.
   const wbsMainTasks = useMemo((): string[] => {
     if (!isWbs) return [];
-    const recorded = new Set(
-      rows.map((r) => String(r.data.wbsCode ?? '').trim()).filter((c) => c),
+    const recordedNorm = new Set(
+      [...new Set(rows.map((r) => String(r.data.wbsCode ?? '').trim()).filter(Boolean))].map((c) => c.toLowerCase()),
     );
-    const recordedNorm = new Set([...recorded].map((c) => c.toLowerCase()));
+    const childrenOf = new Map<string, number>();
+    for (const r of rows) {
+      const p = String(r.data.parentCode ?? '').trim().toLowerCase();
+      if (p) childrenOf.set(p, (childrenOf.get(p) ?? 0) + 1);
+    }
     const roots: string[] = [];
     for (const r of rows) {
       const code = String(r.data.wbsCode ?? '').trim();
       if (!code) continue;
       const parent = String(r.data.parentCode ?? '').trim();
-      // A branch root: no parent, or a parent code that was never recorded
-      // (e.g. WBS-00, the un-entered project node above the first level).
-      if (!parent || !recordedNorm.has(parent.toLowerCase())) roots.push(code);
+      const isBranchRoot = !parent || !recordedNorm.has(parent.toLowerCase());
+      if (!isBranchRoot) continue;
+      const isPhase = String(r.data.level ?? '').trim().toLowerCase() === 'phase';
+      const hasChildren = (childrenOf.get(code.toLowerCase()) ?? 0) > 0;
+      if (isPhase || hasChildren) roots.push(code);
     }
     return [...new Set(roots)].sort();
   }, [isWbs, rows]);
@@ -616,18 +656,18 @@ export default function RegisterBody() {
   }
 
   // Row rule, full: before approval the row shows Edit (+ Details when a
-  // chain is live on it); after approval only Details. A chainless row on a
-  // pre-chain word gets Send-for-approval, which opens the register's chain
-  // manually (rows that predate the create-trigger or an older backend).
-  // Same look as the Goods receipts screen: a row in flight (Under
-  // approval) shows Edit only; a settled row shows Details only; Send for
-  // approval appears on chainless pre-chain words (Draft) as the one path to
-  // start the register's chain.
+  // chain is live on it); after approval only Details. A chainless row gets
+  // Send-for-approval, which opens the register's chain manually (rows that
+  // predate the create-trigger or an older backend, or whose trigger failed
+  // silently). The word gate used to block Send on in-flight words like
+  // "In progress" — that is what stranded a chainless milestone row with no
+  // path into the PM queue. The states lookup now under-reports no more
+  // (chunked client, capped-free aggregation), so "!hasChain" alone decides:
+  // a row with any word and no chain is sendable; a row whose chain the
+  // lookup missed shows Details instead of a duplicate send.
   function actionCell(r: RecordRow): ReactNode {
-    const word = String(r.data.status ?? '');
     const hasChain = approvalStates[r.ref] !== undefined;
     const frozen = rowFrozen(r);
-    const preChain = word === '' || PRE_CHAIN_WORDS.has(word);
     // Compact, single-line buttons: the Actions column is narrow and the
     // previous min-width + default sizing let "Send for approval" wrap onto
     // two lines and break the row height. `small` + no-wrap keep every row
@@ -641,7 +681,7 @@ export default function RegisterBody() {
             Details
           </Button>
         ) : null}
-        {isChainRegister && !NO_SEND_KEYS.has(key) && statesKnown && !hasChain && !frozen && preChain ? (
+        {isChainRegister && !NO_SEND_KEYS.has(key) && statesKnown && !hasChain && !frozen ? (
           <Button variant="primary" className={act} disabled={sendBusyRef === r.ref} onClick={() => void sendForApproval(r)}>
             {sendBusyRef === r.ref ? 'Sending…' : 'Send for approval'}
           </Button>

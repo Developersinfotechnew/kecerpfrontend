@@ -687,11 +687,23 @@ export const approvals = {
    * chain.
    */
   async recordStates(entity: string, refs: string[]): Promise<Record<string, RecordApprovalSummary>> {
-    const qs = new URLSearchParams();
-    qs.set('refs', refs.slice(0, 200).join(','));
-    return api<Record<string, RecordApprovalSummary>>(
-      `/workflow/records/${encodeURIComponent(entity)}/states?${qs.toString()}`,
-    );
+    // The endpoint caps refs at 200 per call; older callers passed the full
+    // list and silently lost every row past the cap, so those rows read as
+    // "no chain" and kept showing Send-for-approval on already-sent records.
+    // Chunk and merge.
+    const merged: Record<string, RecordApprovalSummary> = {};
+    const all = [...new Set(refs)];
+    for (let i = 0; i < all.length; i += 200) {
+      const chunk = all.slice(i, i + 200);
+      if (chunk.length === 0) break;
+      const qs = new URLSearchParams();
+      qs.set('refs', chunk.join(','));
+      const res = await api<Record<string, RecordApprovalSummary>>(
+        `/workflow/records/${encodeURIComponent(entity)}/states?${qs.toString()}`,
+      );
+      Object.assign(merged, res);
+    }
+    return merged;
   },
 
   /** Documents returned to this user, waiting for resubmission. */
