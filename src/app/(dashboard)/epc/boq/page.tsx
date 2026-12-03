@@ -32,9 +32,11 @@ export default function EpcBoqPage() {
   const [error, setError] = useState<string | null>(null);
   const [formOpen, setFormOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
-  // Approval rule: an approved BOQ line shows Details only; before
-  // approval it shows Edit + Details (the backend freezes approved rows).
-  const { isApproved, hasChain, openDetail, detail, setDetail, detailBusy } = useRowApprovals(
+  // Approval rule: a BOQ line in its chain, or an approved one, shows
+  // Details only — the submit already sent the line into approval, and the
+  // backend freezes approved rows. Drafts and rework words keep Edit so
+  // the raiser can fix and resubmit.
+  const { isApproved, hasChain, inApproval, openDetail, detail, setDetail, detailBusy } = useRowApprovals(
     BOQ_KEY,
     rows,
   );
@@ -270,7 +272,7 @@ export default function EpcBoqPage() {
                     <span key="o" className="num">{pctText(qty, orderedQty)}</span>,
                     <Chip key="s" tone={STATUS_TONE[status] ?? 'mute'}>{status}</Chip>,
                     <span key="edit" className="flex items-center justify-end gap-2">
-                      {isApproved(r.ref) ? null : (
+                      {isApproved(r.ref) || inApproval(r.ref) ? null : (
                         <Button
                           variant="primary"
                           className="min-w-[90px] justify-center"
@@ -282,7 +284,7 @@ export default function EpcBoqPage() {
                           Edit
                         </Button>
                       )}
-                      {isApproved(r.ref) || hasChain(r.ref) ? (
+                      {isApproved(r.ref) || hasChain(r.ref) || inApproval(r.ref) ? (
                         <Button
                           variant="primary"
                           className="min-w-[90px] justify-center"

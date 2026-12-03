@@ -29,7 +29,7 @@ export default function EpcDsrPage() {
   const [filter, setFilter] = useState('');
   const [projectId, setProjectId] = useState('');
 
-  const { isApproved, hasChain, openDetail, detail, setDetail, detailBusy } =
+  const { isApproved, hasChain, inApproval, openDetail, detail, setDetail, detailBusy } =
     useRowApprovals(DSR_KEY, rows);
 
   const load = useCallback(async () => {
@@ -98,20 +98,21 @@ export default function EpcDsrPage() {
       // Fixed min-width + centred label so Edit and Details render the same
       // size box, whichever one a row shows.
       const cls = 'small whitespace-nowrap min-w-[84px] justify-center';
-      // Same row rule the other registers follow: before approval the row
-      // shows Edit; once the chain approves it, or a chain is live on it, the
-      // row shows Details. A settled report is a fact to read, not to change.
+      // Same row rule the other registers follow: while the chain is in
+      // flight, or once it approves, the row shows Details — the submit
+      // already sent the report into approval, and a settled report is a
+      // fact to read, not to change.
       cells.push(
         <span key="actions" className="flex flex-wrap items-center justify-end gap-1.5">
-          {!approved ? <Button variant="primary" className={cls} onClick={() => { setEditing(r); setFormOpen(true); }}>Edit</Button> : null}
-          {approved || chain ? (
+          {!approved && !inApproval(r.ref) ? <Button variant="primary" className={cls} onClick={() => { setEditing(r); setFormOpen(true); }}>Edit</Button> : null}
+          {approved || chain || inApproval(r.ref) ? (
             <Button variant="primary" className={cls} disabled={detailBusy} onClick={() => void openDetail(r.ref)}>Details</Button>
           ) : null}
         </span>,
       );
       return cells;
     });
-  }, [visible, type, listFields, isApproved, hasChain, detailBusy, setEditing, setFormOpen, openDetail]);
+  }, [visible, type, listFields, isApproved, hasChain, inApproval, detailBusy, setEditing, setFormOpen, openDetail]);
 
   const cols = useMemo(() => {
     const c = listFields.map((f) => ({ key: f.key, label: f.label, align: f.align as 'left' | 'right' | 'center' }));

@@ -7,6 +7,7 @@ import { Bar, Button, Chip, DataTable, Notice, PageHead, Panel, VitalsRail } fro
 import { ApprovalDetailsModal } from '@/components/ApprovalDetailsModal';
 import { approvals, records } from '@/lib/services';
 import type { RecordApprovalState, RecordApprovalSummary } from '@/lib/services';
+import { IN_APPROVAL_STATUS_WORDS } from '@/lib/row-approvals';
 import { L } from '@/lib/project-data';
 import type { RecordRow, RecordType } from '@/lib/types';
 
@@ -15,7 +16,9 @@ const GRN_KEY = 'goods_receipts';
 const PO_KEY = 'raise_po';
 // A PO is "open" until it is closed or rejected. Anything else still has
 // goods that can be received against it, so it shows in the open-PO panel.
-const OPEN_PO_STATUS = new Set(['Draft', 'Under approval', 'Approved', 'Released']);
+// "Waiting for approvals" is raise_po's in-flight word; "Under approval"
+// stays so rows stamped before the rename still count as open.
+const OPEN_PO_STATUS = new Set(['Draft', 'Under approval', 'Waiting for approvals', 'Approved', 'Released']);
 
 const STOCK_TONE: Record<string, 'ok' | 'info' | 'warn' | 'bad' | 'mute'> = {
   'In stock': 'ok',
@@ -93,6 +96,15 @@ export default function EpcInventoryPage() {
     if (st.status === 'rejected') return { label: 'Rejected', tone: 'bad' };
     if (st.awaitingUser) return { label: 'Returned', tone: 'warn' };
     return { label: 'Waiting', tone: 'warn' };
+  };
+
+  /** While the GRN's chain is in flight the row is not editable: the raise
+   *  already sent it into approval. Returned rows keep their Edit so the
+   *  store keeper can fix and resubmit. */
+  const grnInApproval = (ref: string, statusWord: string): boolean => {
+    const st = grnStates[ref];
+    if (st && st.status === 'pending' && !st.awaitingUser) return true;
+    return IN_APPROVAL_STATUS_WORDS.has(statusWord);
   };
 
   const load = useCallback(async () => {
@@ -306,6 +318,12 @@ export default function EpcInventoryPage() {
               : grns.map((g): React.ReactNode[] => {
                   const status = String(g.data.status ?? '');
                   const ap = grnApprovalWord(g.ref);
+                  // The GRN chain opened on its raise, so the row is already
+                  // in approval: the live Waiting state, or its own
+                  // in-flight stamp. The Edit hides while it moves; it
+                  // comes back on a Returned row (fix and resubmit) and on
+                  // settled rows it is gone for good.
+                  const inFlight = grnInApproval(g.ref, status);
                   const decided = ap.label === 'Approved' || ap.label === 'Rejected';
                   return [
                     <Code key="g">{g.ref}</Code>,
@@ -316,9 +334,12 @@ export default function EpcInventoryPage() {
                     <Chip key="s" tone={GRN_TONE[status] ?? 'mute'}>{status}</Chip>,
                     <Chip key="a" tone={ap.tone}>{ap.label}</Chip>,
                     <span key="act" className="flex justify-end gap-2">
-                      {/* Edit until the chain decides; Details once it has.
-                          The backend freezes an approved receipt the same way. */}
-                      {decided ? (
+                      {/* Edit until the chain moves; Details once it is in
+                          flight or has decided. A Returned row keeps its
+                          Edit: fix the receipt and resubmit from the
+                          approvals screen. The backend freezes an approved
+                          receipt the same way. */}
+                      {decided || inFlight ? (
                         <Button
                           variant="primary"
                           className="min-w-[90px] justify-center"

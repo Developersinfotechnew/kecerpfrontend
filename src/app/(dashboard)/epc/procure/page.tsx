@@ -55,10 +55,12 @@ export default function EpcProcurePage() {
   const [poType, setPoType] = useState<RecordType | null>(null);
   const [prs, setPrs] = useState<RecordRow[]>([]);
   const [pos, setPos] = useState<RecordRow[]>([]);
-  // Approval rule: an approved PR / PO shows Details only; before approval it
-  // shows Edit + Details (the backend freezes approved rows for all users).
-  const { isApproved: prApproved, hasChain: prChain, openDetail: prOpen, detail: prDetail, setDetail: setPrDetail, detailBusy: prBusy } = useRowApprovals(PR_KEY, prs);
-  const { isApproved: poApproved, hasChain: poChain, openDetail: poOpen, detail: poDetail, setDetail: setPoDetail, detailBusy: poBusy } = useRowApprovals(PO_KEY, pos);
+  // Approval rule: a PR / PO in its chain, or an approved one, shows
+  // Details only — the submit already sent the row into approval, and the
+  // backend freezes approved rows for all users. Drafts and rework words
+  // keep Edit so the raiser can fix and resubmit.
+  const { isApproved: prApproved, hasChain: prChain, inApproval: prInApproval, openDetail: prOpen, detail: prDetail, setDetail: setPrDetail, detailBusy: prBusy } = useRowApprovals(PR_KEY, prs);
+  const { isApproved: poApproved, hasChain: poChain, inApproval: poInApproval, openDetail: poOpen, detail: poDetail, setDetail: setPoDetail, detailBusy: poBusy } = useRowApprovals(PO_KEY, pos);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [form, setForm] = useState<{ type: RecordType; row: RecordRow | null } | null>(null);
@@ -214,12 +216,12 @@ export default function EpcProcurePage() {
                     <span key="v" className="num">{`₹${money(Number(r.data.value) || 0)}L`}</span>,
                     <Chip key="s" tone={PR_TONE[stage] ?? 'mute'}>{stage}</Chip>,
                     <span key="edit" className="flex items-center justify-end gap-2">
-                      {prApproved(r.ref) ? null : (
+                      {prApproved(r.ref) || prInApproval(r.ref) ? null : (
                         <Button variant="primary" className="min-w-[90px] justify-center" onClick={() => setForm({ type: prType!, row: r })}>
                           Edit
                         </Button>
                       )}
-                      {prApproved(r.ref) || prChain(r.ref) ? (
+                      {prApproved(r.ref) || prChain(r.ref) || prInApproval(r.ref) ? (
                         <Button variant="primary" className="min-w-[90px] justify-center" disabled={prBusy} onClick={() => void prOpen(r.ref)}>
                           Details
                         </Button>
@@ -269,12 +271,12 @@ export default function EpcProcurePage() {
                     <Bar key="b" pct={pct} tone={status === 'Delayed' ? 'warn' : undefined} />,
                     <Chip key="s" tone={PO_TONE[status] ?? 'mute'}>{status}</Chip>,
                     <span key="edit" className="flex items-center justify-end gap-2">
-                      {poApproved(r.ref) ? null : (
+                      {poApproved(r.ref) || poInApproval(r.ref) ? null : (
                         <Button variant="primary" className="min-w-[90px] justify-center" onClick={() => setForm({ type: poType!, row: r })}>
                           Edit
                         </Button>
                       )}
-                      {poApproved(r.ref) || poChain(r.ref) ? (
+                      {poApproved(r.ref) || poChain(r.ref) || poInApproval(r.ref) ? (
                         <Button variant="primary" className="min-w-[90px] justify-center" disabled={poBusy} onClick={() => void poOpen(r.ref)}>
                           Details
                         </Button>

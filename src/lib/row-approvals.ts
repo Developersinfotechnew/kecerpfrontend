@@ -11,13 +11,15 @@ import type { RecordApprovalState, RecordApprovalSummary } from '@/lib/services'
  * The rule the approval screens follow: a record that has been **approved**
  * shows only a Details button — it is a settled fact, and the backend freezes
  * it the same way (an edit or delete on an approved record is a 403 for every
- * user, on every route). A record still **before** approval shows Edit and
- * Details. A register with no approval chain at all keeps its normal Edit.
+ * user, on every route). While the chain is in flight (pending, not parked
+ * back with the raiser) the row also shows Details only — the submit already
+ * sent it into approval. Rework words (Rejected, Returned, …) and
+ * pre-chain drafts keep their Edit so the raiser can fix and resubmit.
  */
 /**
  * The registers whose rows open an approval chain (the backend trigger map's
- * keys). Rows on these registers get the Send-for-approval action when they
- * have no chain; rows on every other register keep their plain Edit only.
+ * keys). Rows on these registers get a Details button whenever their chain
+ * is live or settled; rows on every other register keep their plain Edit.
  */
 export const CHAIN_REGISTER_KEYS = new Set([
   'purchase_requirements', 'purchase_orders', 'boq_register', 'ra_bills',
@@ -37,12 +39,30 @@ export const CHAIN_REGISTER_KEYS = new Set([
 export const APPROVED_STATUS_WORDS = new Set(['Approved', 'Client approved', 'Verified']);
 
 /**
- * The pre-chain words: a row that still sits in one of these has not been
- * sent through the register's chain yet, so the Send-for-approval action is
- * available (when the states call confirms no chain exists). Every other
- * status word means the document is in review or finished — no send button.
+ * The in-approval words the approval engine stamps on a row the moment its
+ * chain opens (Raise PO reads 'Waiting for approvals', procurement reads
+ * 'Under approval', most of the rest read 'Requesting', the test / NCR
+ * registers read 'In progress', POs read 'Pending approval'). A row in one
+ * of these words is already inside its chain: the submit did the sending, so
+ * the register hides its Edit on that row — the record is live with a
+ * reviewer, not a draft in hand. Rework words (Rejected, Returned, …) are
+ * NOT in this set: those rows keep their Edit so the raiser can fix and
+ * resubmit.
  */
-export const PRE_CHAIN_WORDS = new Set(['WIP', 'Draft', 'Not started', 'Created', 'New', 'Submitted', 'Pending', 'Awaiting review']);
+export const IN_APPROVAL_STATUS_WORDS = new Set([
+  'Waiting for approvals',
+  'Under approval',
+  'Pending approval',
+  'Requesting',
+  'In progress',
+  // Purchase requirement in its PR chain reads the 'Commercial approval'
+  // stage (its in-flight stage, one run below the cleared Mgmt approval).
+  'Commercial approval',
+  // RA bill and payment milestone in-flight words while their certification
+  // chains move.
+  'Awaiting certification',
+  'Claimed',
+]);
 
 export function useRowApprovals(typeKey: string, rows: Array<{ ref: string; data: Record<string, unknown> }>) {
   const refs = rows.map((r) => r.ref);
@@ -117,15 +137,19 @@ export function useRowApprovals(typeKey: string, rows: Array<{ ref: string; data
   );
 
   /**
-   * True when the row's own status word says "not yet in a chain". This is
-   * what keeps the Send button off on in-review words (In client review,
-   * Internal review, In progress, Under approval, Returned, …) even when
-   * the bulk states call has not answered.
+   * True while the row's own chain is in flight: the live state is pending
+   * (and not parked back with the requester for rework), or the row's own
+   * status / stage word is one the engine stamped when the chain opened.
+   * The register hides Edit on such rows — the submit already sent the
+   * record into approval; only the rework words keep their Edit.
    */
-  const preChain = (ref: string): boolean => {
-    const word = String(byRef.get(ref)?.status ?? '');
-    return word === '' || PRE_CHAIN_WORDS.has(word);
+  const inApproval = (ref: string): boolean => {
+    const st = states[ref];
+    if (st && st.status === 'pending' && !st.awaitingUser) return true;
+    const row = byRef.get(ref);
+    const word = String(row?.status ?? row?.stage ?? '');
+    return IN_APPROVAL_STATUS_WORDS.has(word);
   };
 
-  return { isApproved, hasChain, preChain, statesKnown, openDetail, detail, setDetail, detailBusy };
+  return { isApproved, hasChain, inApproval, statesKnown, openDetail, detail, setDetail, detailBusy };
 }

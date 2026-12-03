@@ -10,7 +10,7 @@ import { useProjectData } from '@/lib/project-data';
 import { useSession } from '@/app/session';
 import { records, projects, admin, approvals, type ProjectOption, type RecordApprovalSummary, type RecordApprovalState } from '@/lib/services';
 import { deriveFromPlannerRows, L1Milestone } from '@/lib/planner/milestones';
-import { APPROVED_STATUS_WORDS, CHAIN_REGISTER_KEYS } from '@/lib/row-approvals';
+import { APPROVED_STATUS_WORDS, CHAIN_REGISTER_KEYS, IN_APPROVAL_STATUS_WORDS } from '@/lib/row-approvals';
 import type { RecordRow, RecordType } from '@/lib/types';
 import { ApprovalDetailsModal } from '@/components/ApprovalDetailsModal';
 
@@ -92,30 +92,24 @@ export default function RegisterBody() {
   // next. Shown as an Approval column; the detail modal fetches the full
   // state for one row on click.
   const [approvalStates, setApprovalStates] = useState<Record<string, RecordApprovalSummary>>({});
-  // True only when the bulk states call succeeded. A failed lookup must not
-  // read as "no chain" — the Send-for-approval button shows only when we
-  // positively know the row is chainless.
-  const [statesKnown, setStatesKnown] = useState(false);
-  const [sendBusyRef, setSendBusyRef] = useState<string | null>(null);
   const [detail, setDetail] = useState<RecordApprovalState | null>(null);
   const [detailBusy, setDetailBusy] = useState(false);
 
   // Bulk live chain position for every row in the register. Registers that
-  // never open a chain come back empty, so no column is shown for them.
+  // never open a chain come back empty, so no column is shown for them. A
+  // failed lookup keeps the frozen map empty: the row's own status word
+  // still gates Edit off in flight, so a hiccup never reads as "editable".
   useEffect(() => {
     if (rows.length === 0) {
       setApprovalStates({});
-      setStatesKnown(false);
       return;
     }
-    setStatesKnown(false);
     let cancelled = false;
     approvals
       .recordStates(key, rows.map((r) => r.ref))
       .then((states) => {
         if (cancelled) return;
         setApprovalStates(states ?? {});
-        setStatesKnown(true);
       })
       .catch(() => {
         if (cancelled) return;
@@ -125,33 +119,6 @@ export default function RegisterBody() {
       cancelled = true;
     };
   }, [key, rows]);
-
-  // Manual send-for-approval: opens the register's chain for a row whose
-  // create-time trigger missed it (row predates the trigger, or the server
-  // was running an older build). Refreshes the rows so the new Under
-  // approval stamp shows immediately.
-  async function sendForApproval(row: RecordRow): Promise<void> {
-    setSendBusyRef(row.ref);
-    try {
-      await approvals.sendForApproval(key, row.ref);
-      await load();
-    } catch (err) {
-      // 409 ALREADY_STARTED: this row already owns a chain, but the bulk
-      // states lookup did not report it (stale load, or the row list grew
-      // past a page cap). Say so, and re-fetch: load() refreshes the rows,
-      // the states effect re-runs, and the Send button drops off this row.
-      const status = (err as { status?: number }).status;
-      if (status === 409) {
-        setError('This record already has an approval chain — opening it under Details.');
-        await load();
-        void openDetail(row.ref);
-      } else {
-        setError(err instanceof Error ? err.message : 'Could not send for approval');
-      }
-    } finally {
-      setSendBusyRef(null);
-    }
-  }
 
   async function openDetail(ref: string): Promise<void> {
     setDetailBusy(true);
@@ -623,11 +590,6 @@ export default function RegisterBody() {
 
   const titleField = type?.titleField ?? '';
 
-  // Registers whose chain opens on create (or is client-driven) never show
-  // the manual Send button: DSR and DCI already start Requesting on create,
-  // GRNs ride the PO chain.
-  const NO_SEND_KEYS = new Set(['dsr_entries', 'dci_documents', 'goods_receipts']);
-
   // Hard-settled words: the row's chain business is over, the backend
   // freezes it, so the UI shows Details only. Rework words (Rejected,
   // Reversed, Query raised) are NOT in this set — those rows stay editable
@@ -655,35 +617,45 @@ export default function RegisterBody() {
     return FROZEN_STATUS_WORDS.has(word) || APPROVED_STATUS_WORDS.has(word);
   }
 
-  // Row rule, full: before approval the row shows Edit (+ Details when a
-  // chain is live on it); after approval only Details. A chainless row gets
-  // Send-for-approval, which opens the register's chain manually (rows that
-  // predate the create-trigger or an older backend, or whose trigger failed
-  // silently). The word gate used to block Send on in-flight words like
-  // "In progress" — that is what stranded a chainless milestone row with no
-  // path into the PM queue. The states lookup now under-reports no more
-  // (chunked client, capped-free aggregation), so "!hasChain" alone decides:
-  // a row with any word and no chain is sendable; a row whose chain the
-  // lookup missed shows Details instead of a duplicate send.
+  // Row rule: while the chain is in flight the row shows Details only —
+  // the submit that created the row already sent it into approval (the
+  // in-flight stamp the engine wrote at open, or the live pending state the
+  // bulk lookup reports), so there is nothing left for the raiser to push.
+  // Edit survives on drafts before any chain and on rework words
+  // (Rejected, Returned, …), where the raiser fixes the record and the
+  // resubmission on the approvals screen re-opens the chain. After
+  // approval the row is frozen and reads Details.
+  function inApproval(r: RecordRow): boolean {
+    const s = approvalStates[r.ref];
+    if (s?.status === 'pending' && !s.awaitingUser) return true;
+    const word = String(r.data.status ?? r.data.stage ?? '');
+    return IN_APPROVAL_STATUS_WORDS.has(word);
+  }
+
+  // The Actions column exists only on chain registers. Details opens the
+  // live chain state, so it shows on any row that owns a chain, one that is
+  // frozen, or one whose own word reads in-flight (the engine's stamp on a
+  // row the bulk lookup missed on a big register). A chainless draft row
+  // shows Edit only — the submit that creates it opens the chain, so there
+  // is no manual Send anywhere.
   function actionCell(r: RecordRow): ReactNode {
     const hasChain = approvalStates[r.ref] !== undefined;
     const frozen = rowFrozen(r);
-    // Compact, single-line buttons: the Actions column is narrow and the
-    // previous min-width + default sizing let "Send for approval" wrap onto
-    // two lines and break the row height. `small` + no-wrap keep every row
-    // the same height and every label readable on one line.
-    const act = 'small whitespace-nowrap';
+    const inFlight = inApproval(r);
+    const showsEdit = !frozen && !inFlight;
+    const showsDetails = frozen || hasChain || inFlight;
+    // Equal-width, single-line buttons: both actions are `small`, no-wrap,
+    // centred and carry the same min-width, so Edit and Details line up
+    // identically regardless of which subset a row shows. flex-1 was tried
+    // here and it let the Actions column balloon to fill the table, so a
+    // fixed min-width keeps the column its natural size.
+    const act = 'small whitespace-nowrap min-w-[84px] justify-center';
     return (
       <span key="act" className="flex flex-wrap items-center justify-end gap-1.5">
-        {!frozen ? <Button variant="primary" className={act} onClick={() => setEditing(r)}>Edit</Button> : null}
-        {frozen || hasChain ? (
+        {showsEdit ? <Button variant="primary" className={act} onClick={() => setEditing(r)}>Edit</Button> : null}
+        {showsDetails ? (
           <Button variant="primary" className={act} disabled={detailBusy} onClick={() => void openDetail(r.ref)}>
             Details
-          </Button>
-        ) : null}
-        {isChainRegister && !NO_SEND_KEYS.has(key) && statesKnown && !hasChain && !frozen ? (
-          <Button variant="primary" className={act} disabled={sendBusyRef === r.ref} onClick={() => void sendForApproval(r)}>
-            {sendBusyRef === r.ref ? 'Sending…' : 'Send for approval'}
           </Button>
         ) : null}
       </span>

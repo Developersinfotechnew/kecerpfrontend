@@ -2,16 +2,15 @@
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
 
-import { records as recordService, approvals } from '@/lib/services';
-import { useRowApprovals, CHAIN_REGISTER_KEYS } from '@/lib/row-approvals';
+import { records as recordService } from '@/lib/services';
+import { useRowApprovals } from '@/lib/row-approvals';
 
 /**
- * DSR, DCI and GRN rows: the chain opens on record create (the backend
- * trigger), so a fresh row lands in its own in-flight word on its own. No
- * manual Send-for-approval button. DSR and DCI also never show Delete —
- * a report and a document index row are settled facts, not throwaway entries.
+ * DSR and DCI never show Delete — a report and a document index row are
+ * settled facts, not throwaway entries. While a row's approval chain is in
+ * flight its Edit hides too: the submit that created it already sent the
+ * record into approval, so the register shows Details, not Send buttons.
  */
-const NO_SEND_KEYS = new Set(['dsr_entries', 'dci_documents', 'goods_receipts']);
 const NO_DELETE_KEYS = new Set(['dsr_entries', 'dci_documents']);
 import { ApprovalDetailsModal } from '@/components/ApprovalDetailsModal';
 import type { FileValue, RecordField, RecordRow, RecordType } from '@/lib/types';
@@ -54,21 +53,10 @@ export function Register({ typeKey, title, description, readOnly }: RegisterProp
   const [editing, setEditing] = useState<RecordRow | null>(null);
   const [creating, setCreating] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
-  const [sendBusyRef, setSendBusyRef] = useState<string | null>(null);
-  async function sendForApproval(row: RecordRow): Promise<void> {
-    setSendBusyRef(row.ref);
-    setError(null);
-    try {
-      await approvals.sendForApproval(typeKey, row.ref);
-      await load();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not send for approval');
-    } finally {
-      setSendBusyRef(null);
-    }
-  }
   // An approved record is a settled fact: the row shows Details only, no Edit.
-  const { isApproved, hasChain, preChain, statesKnown, openDetail, detail, setDetail, detailBusy } =
+  // While the chain is in flight the row shows Details only as well — the
+  // submit already sent it into approval.
+  const { isApproved, hasChain, inApproval, openDetail, detail, setDetail, detailBusy } =
     useRowApprovals(typeKey, rows);
 
   const load = useCallback(async () => {
@@ -161,11 +149,15 @@ export function Register({ typeKey, title, description, readOnly }: RegisterProp
     const lockedTask =
       typeKey === 'tasks' && String(row.data.status ?? '') === 'Approved by PM';
     const approved = isApproved(row.ref);
-    // Approval rule: after the chain approves, the row is Details-only —
-    // editing or deleting an approved record is forbidden by the backend
-    // for every user. Before approval, Edit and Details both show.
-    const showDetails = approved || hasChain(row.ref);
-    const showEdit = !approved && mayUpdate && !lockedTask;
+    // Approval rule: while the chain is in flight, or after it approves, the
+    // row is Details-only — the submit already sent the record into approval
+    // (the engine's in-flight stamp on the row, or its live pending state),
+    // and the backend freezes an approved record for every user. Drafts
+    // before any chain and rework words (Rejected, Returned) keep Edit so
+    // the raiser can fix the record and resubmit it.
+    const inFlight = inApproval(row.ref);
+    const showDetails = approved || hasChain(row.ref) || inFlight;
+    const showEdit = !approved && !inFlight && mayUpdate && !lockedTask;
     const showDelete = !approved && mayDelete && !lockedTask && !NO_DELETE_KEYS.has(typeKey);
     if (showEdit || showDelete || showDetails) {
       cells.push(
@@ -178,21 +170,6 @@ export function Register({ typeKey, title, description, readOnly }: RegisterProp
           {showDetails ? (
             <Button variant="primary" className="min-w-[90px] justify-center" disabled={detailBusy} onClick={() => void openDetail(row.ref)}>
               Details
-            </Button>
-          ) : null}
-          {/* Send for approval shows only when we positively know the row
-          has no chain AND its own status is still a pre-chain word. In-review
-          words (In client review, Internal review, In progress…) and the
-          unresolved states case get no button — a failed lookup must not
-          read as "chainless". DSR and DCI never show this: their chain
-          opens on record create, so a fresh row is already Requesting. */}
-          {!NO_SEND_KEYS.has(typeKey) && CHAIN_REGISTER_KEYS.has(typeKey) && statesKnown && !hasChain(row.ref) && !approved && preChain(row.ref) ? (
-            <Button
-              variant="primary"
-              disabled={sendBusyRef === row.ref}
-              onClick={() => void sendForApproval(row)}
-            >
-              {sendBusyRef === row.ref ? 'Sending…' : 'Send for approval'}
             </Button>
           ) : null}
           {showDelete ? (

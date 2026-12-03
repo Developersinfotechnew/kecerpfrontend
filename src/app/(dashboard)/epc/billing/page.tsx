@@ -45,9 +45,11 @@ export default function EpcBillingPage() {
   const [billType, setBillType] = useState<RecordType | null>(null);
   const [fuType, setFuType] = useState<RecordType | null>(null);
   const [bills, setBills] = useState<RecordRow[]>([]);
-  // Approval rule: an approved RA bill shows Details only; before approval it
-  // shows Edit + Details (the backend freezes approved bills for all users).
-  const { isApproved, hasChain, openDetail, detail, setDetail, detailBusy } = useRowApprovals(
+  // Approval rule: an RA bill in its chain, or an approved bill, shows
+  // Details only — the submit already sent the bill into approval, and the
+  // backend freezes an approved bill for all users. Drafts and rework
+  // words keep Edit so the raiser can fix and resubmit.
+  const { isApproved, hasChain, inApproval, openDetail, detail, setDetail, detailBusy } = useRowApprovals(
     BILLS_KEY,
     bills,
   );
@@ -235,12 +237,12 @@ export default function EpcBillingPage() {
                     </span>,
                     <Chip key="s" tone={BILL_TONE[status] ?? 'mute'}>{status}</Chip>,
                     <span key="edit" className="flex items-center justify-end gap-2">
-                      {isApproved(r.ref) ? null : (
+                      {isApproved(r.ref) || inApproval(r.ref) ? null : (
                         <Button variant="primary" className="min-w-[90px] justify-center" onClick={() => setForm({ type: billType!, row: r })}>
                           Edit
                         </Button>
                       )}
-                      {isApproved(r.ref) || hasChain(r.ref) ? (
+                      {isApproved(r.ref) || hasChain(r.ref) || inApproval(r.ref) ? (
                         <Button variant="primary" className="min-w-[90px] justify-center" disabled={detailBusy} onClick={() => void openDetail(r.ref)}>
                           Details
                         </Button>

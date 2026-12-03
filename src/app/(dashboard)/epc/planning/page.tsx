@@ -210,7 +210,11 @@ export default function ProjectPlannerPage(): React.JSX.Element {
         }
         if (latest) {
           setRoots(hydrate(String(latest.data.plan)));
-          setStartDate(String(latest.data.startDate ?? startDate));
+          // Only a non-blank saved start overrides: a row saved before the
+          // project-date seed has no startDate and must keep the project's
+          // own start, not reset to the blank (today) fallback.
+          const savedStart = String(latest.data.startDate ?? '');
+          if (savedStart) setStartDate(savedStart);
           setPlanName(String(latest.data.name ?? 'Plan'));
           setPlanRowId(latest.id);
           setApprovedBy(latest.data.status === 'approved' ? String(latest.data.approvedBy ?? 'approved') : null);
@@ -270,6 +274,20 @@ export default function ProjectPlannerPage(): React.JSX.Element {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [projectId, loadPlans]);
 
+  // The plan start defaults to the project's own start date, not today. A
+  // fresh project (no saved plan yet) used to open with an empty start and
+  // the engine's blank-is-today fallback, so every new plan anchored to the
+  // open date. When the project changes — and when a project loads with no
+  // plan to restore — point the start at the project's startDate. The
+  // saved-plan branch keeps its own startDate.
+  const curProject = allProjects.find((p) => p.id === projectId);
+  useEffect(() => {
+    if (!curProject) return;
+    const iso = curProject.startDate ? String(curProject.startDate).slice(0, 10) : '';
+    if (iso) setStartDate(iso);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [projectId, curProject?.startDate]);
+
   const openPlan = useCallback(
     (row: RecordRow): void => {
       const plan = String(row.data.plan ?? '');
@@ -287,7 +305,10 @@ export default function ProjectPlannerPage(): React.JSX.Element {
       }
       setApprovedBy(row.data.status === 'approved' ? String(row.data.approvedBy ?? 'approved') : null);
       setRoots(hydrate(plan));
-      setStartDate(String(row.data.startDate ?? startDate));
+      // Same rule as the auto-load: a row with a blank start keeps the
+      // current (project-seeded) start instead of resetting to blank.
+      const openStart = String(row.data.startDate ?? '');
+      if (openStart) setStartDate(openStart);
       setPlanName(String(row.data.name ?? 'Plan'));
       setPlanRowId(row.id);
       setSel(0);

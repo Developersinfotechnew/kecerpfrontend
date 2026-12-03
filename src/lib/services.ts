@@ -213,6 +213,35 @@ export interface ProcurementMis {
   indentEstValueL: number;
 }
 
+/** Project WIP Finance report: per project, per discipline. */
+export interface WipFinanceReport {
+  fyLabel: string;
+  scopeLabel: string;
+  projects: Array<{
+    projectId: string;
+    name: string;
+    code: string;
+    budgetL: number;
+    rows: Array<{
+      projectLabel: string;
+      projectCode: string;
+      discipline: string;
+      budgetL: number | null;
+      commitmentL: number;
+      actualL: number;
+      planL: number;
+      assignedL: number;
+    }>;
+  }>;
+  totals: {
+    budgetL: number;
+    commitmentL: number;
+    actualL: number;
+    planL: number;
+    assignedL: number;
+  };
+}
+
 export interface DciMis {
   scopeLabel: string;
   total: number;
@@ -1171,6 +1200,11 @@ export const records = {
   /** CR-26: the procurement department dashboard, cross project. */
   async procurementMis(): Promise<ProcurementMis> {
     return api<ProcurementMis>('/records/procurement-mis');
+  },
+
+  /** Project WIP Finance report: per project, per discipline. */
+  async wipFinance(): Promise<WipFinanceReport> {
+    return api<WipFinanceReport>('/records/wip-finance');
   },
 
   /** Document Control Index dashboard, cross project. */

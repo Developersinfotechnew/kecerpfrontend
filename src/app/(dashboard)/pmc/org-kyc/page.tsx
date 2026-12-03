@@ -1,0 +1,163 @@
+'use client';
+
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
+
+import { Register } from '@/components/Register';
+import { Chip, KpiGrid, Notice, PageHead, Panel, DataTable } from '@/components/ui';
+import { records } from '@/lib/services';
+import type { RecordRow } from '@/lib/types';
+
+/**
+ * Client KYC — Organizational KYC (CR-31, client meeting 20-11-2026).
+ *
+ * Top: a document-coverage dashboard derived live from the client_org_kyc
+ * register — each organization's GST, firm PAN, TAN, partnership deed,
+ * LLP agreement, incorporation, AOA and MOA, with an attached/missing chip
+ * per document and a coverage count. Bottom: the register itself, which owns
+ * the add/edit/delete buttons and the full form (the Attached / Not attached
+ * dropdowns, the reference numbers, the certificate dates and the document
+ * uploads). Entity-specific documents are left blank (Not attached) when the
+ * entity category does not carry them.
+ */
+
+interface DocSpec {
+  key: string;
+  label: string;
+}
+
+// The eight organizational documents and their status field keys. The
+// document set is the client's list from the meeting, fixed.
+const DOCS: DocSpec[] = [
+  { key: 'gstStatus', label: 'GST' },
+  { key: 'firmPanStatus', label: 'Firm PAN' },
+  { key: 'tanStatus', label: 'TAN' },
+  { key: 'partnershipDeedStatus', label: 'Partnership deed' },
+  { key: 'llpAgreementStatus', label: 'LLP agreement' },
+  { key: 'incorporationStatus', label: 'Incorporation' },
+  { key: 'aoaStatus', label: 'Articles of assoc.' },
+  { key: 'moaStatus', label: 'Memorandum of assoc.' },
+];
+
+export default function PmcOrgKycPage() {
+  const [rows, setRows] = useState<RecordRow[]>([]);
+  const [error, setError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    let cancelled = false;
+    records
+      .list('client_org_kyc', { limit: 200 })
+      .then((page) => {
+        if (!cancelled) setRows(page.items);
+      })
+      .catch((err) => {
+        if (!cancelled) setError(err instanceof Error ? err.message : 'Failed to load organizational KYC register');
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Per organization: how many of the eight documents are attached.
+  const coverage = useMemo(
+    () =>
+      rows.map((r) => {
+        const attached = DOCS.filter((d) => String(r.data[d.key] ?? '') === 'Attached').length;
+        return {
+          ref: r.ref,
+          org: String(r.data.orgName ?? '—'),
+          attached,
+          total: DOCS.length,
+          gstNumber: String(r.data.gstNumber ?? ''),
+          firmPan: String(r.data.firmPanNumber ?? ''),
+          cin: String(r.data.cin ?? ''),
+        };
+      }),
+    [rows],
+  );
+
+  // How many organizations have every document attached, and how many have
+  // none yet — the two ends of the coverage band.
+  const completeCount = coverage.filter((c) => c.attached === DOCS.length).length;
+  const partialCount = coverage.filter((c) => c.attached > 0 && c.attached < DOCS.length).length;
+  const missingCount = coverage.filter((c) => c.attached === 0).length;
+
+  return (
+    <>
+      <PageHead
+        title="Client KYC — Organizational KYC"
+        description="The organization-level document set: GST, firm PAN, TAN, partnership deed, LLP agreement, certificate of incorporation with CIN / LLPIN, articles and memorandum of association. Each document carries an Attached / Not attached status, its reference number, the certificate date and the uploads."
+      />
+
+      {error ? <Notice>{error}</Notice> : null}
+
+      {loading ? (
+        <Panel title="Organizational KYC" sub="Loading">
+          <p className="m-0 p-4 text-[12.5px]" style={{ color: 'var(--muted)' }}>Loading register…</p>
+        </Panel>
+      ) : (
+        <KpiGrid
+          cols={4}
+          items={[
+            { label: 'Organizations', value: String(coverage.length), note: 'In the organizational KYC register' },
+            { label: 'Fully documented', value: String(completeCount), tone: 'good', note: 'All eight documents attached' },
+            { label: 'Partially documented', value: String(partialCount), tone: 'warn', note: 'Some documents attached' },
+            { label: 'No documents yet', value: String(missingCount), tone: missingCount > 0 ? 'bad' : undefined, note: 'Nothing attached' },
+          ]}
+        />
+      )}
+
+      <div className="mt-[18px]" />
+
+      {!loading ? (
+        <Panel
+          title="Document coverage"
+          sub={`${coverage.length} organization(s) · ${DOCS.length} document types`}
+          bodyless
+        >
+          {coverage.length === 0 ? (
+            <p className="m-0 p-4 text-[12.5px]" style={{ color: 'var(--muted)' }}>
+              No organizations yet. Add the first one in the register below.
+            </p>
+          ) : (
+            <DataTable
+              columns={[
+                { key: 'org', label: 'Organization' },
+                ...DOCS.map((d) => ({ key: d.key, label: d.label, align: 'right' as const })),
+                { key: 'cov', label: 'Coverage', align: 'right' },
+              ]}
+              rows={coverage.map((c) => {
+                const cells: ReactNode[] = [c.org];
+                for (const d of DOCS) {
+                  const att = String(rows.find((r) => r.ref === c.ref)?.data[d.key] ?? '') === 'Attached';
+                  cells.push(
+                    <Chip key={d.key} tone={att ? 'ok' : 'mute'}>
+                      {att ? 'Attached' : '—'}
+                    </Chip>,
+                  );
+                }
+                cells.push(
+                  <Chip key="cov" tone={c.attached === DOCS.length ? 'ok' : c.attached > 0 ? 'warn' : 'mute'}>
+                    {c.attached}/{c.total}
+                  </Chip>,
+                );
+                return cells;
+              })}
+            />
+          )}
+        </Panel>
+      ) : null}
+
+      <div className="mt-[18px]" />
+
+      <Register
+        typeKey="client_org_kyc"
+        title="Organizational KYC register"
+        description="Add, edit and delete organization document sets. Entity-specific documents (partnership deed, LLP agreement, incorporation, AOA, MOA) stay Not attached when the entity category does not carry them."
+      />
+    </>
+  );
+}
