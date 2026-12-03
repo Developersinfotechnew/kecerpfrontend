@@ -25,6 +25,9 @@ export default function WipFinancePage() {
   const [report, setReport] = useState<WipFinanceReport | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  /** Which project's detail table is open. With 5-6 projects the stacked
+   *  sections got long, so one project shows at a time behind buttons. */
+  const [selProject, setSelProject] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -67,6 +70,13 @@ export default function WipFinancePage() {
     );
   }
 
+  // Only the two live plant projects are click targets; everything else
+  // in the in-scope portfolio still rolls into the KPI totals above but is
+  // not a button. The client asked to keep the strip to two.
+  const buttons = report.projects.filter(
+    (p) => p.name.includes('4.8 TPD') || p.name.includes('CBG Park'),
+  );
+
   return (
     <>
       <PageHead
@@ -74,18 +84,45 @@ export default function WipFinancePage() {
         description={`${report.fyLabel} · ${report.scopeLabel} · Budget, Commitment, Actual and Assigned per discipline`}
       />
 
-      <Panel title="How each column is read" bodyless>
-        <ul className="m-0 pl-4 text-[13px]" style={{ color: 'var(--muted)' }}>
-          <li><b style={{ color: 'var(--ink)' }}>Budget</b> — decided at the time of project onboarding.</li>
-          <li><b style={{ color: 'var(--ink)' }}>Commitment</b> — the amount where a PR/PO has been made (PO value in the discipline).</li>
-          <li><b style={{ color: 'var(--ink)' }}>Actual</b> — sum of advance paid to the vendor + GRN posted by the store keeper.</li>
-          <li><b style={{ color: 'var(--ink)' }}>Assigned</b> — Actual + Commitment + remaining order plan.</li>
-        </ul>
-      </Panel>
-
       <KpiGrid items={totals} />
 
-      {report.projects.map((p) => {
+      {/* One project at a time: click a project, its detail table opens.
+          The client wants only the two live plant projects buttoned in;
+          the rest of the in-scope portfolio stays in the KPI totals above,
+          just not as click targets. */}
+      <div className="mb-4 flex flex-wrap gap-2">
+        {buttons.map((p) => {
+          const active = (selProject ?? buttons[0]?.projectId) === p.projectId;
+          return (
+            <button
+              key={p.projectId}
+              type="button"
+              onClick={() => setSelProject(p.projectId)}
+              className="wip-proj-btn"
+              style={{
+                border: `1px solid ${active ? 'var(--accent)' : 'var(--accent-soft)'}`,
+                background: active ? 'var(--accent)' : 'var(--accent-soft)',
+                color: active ? '#fff' : 'var(--accent)',
+                borderRadius: 8,
+                padding: '8px 14px',
+                cursor: 'pointer',
+                fontSize: 13,
+                fontWeight: active ? 700 : 500,
+              }}
+            >
+              {p.name}
+              <span style={{ opacity: 0.55, marginLeft: 8, fontWeight: 400 }}>{p.code}</span>
+            </button>
+          );
+        })}
+      </div>
+
+      {(() => {
+        // `?.` + the `if (!p)` guard below: an in-scope report with zero
+        // projects renders the button strip empty and no detail panel.
+        const activeId = selProject ?? buttons[0]?.projectId;
+        const p = report.projects.find((x) => x.projectId === activeId);
+        if (!p) return null;
         const cols = [
           { key: 'disc', label: 'Discipline' },
           { key: 'budget', label: 'Budget (₹L)', align: 'right' as const },
@@ -117,7 +154,7 @@ export default function WipFinancePage() {
             <DataTable columns={cols} rows={rows} />
           </Panel>
         );
-      })}
+      })()}
     </>
   );
 }
