@@ -2,9 +2,12 @@
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
 
+import { RfqFormBody } from '@/components/RfqFormBody';
 import {
   Button, Chip, DataTable, Grid, KpiGrid, Notice, PageHead, Panel,
 } from '@/components/ui';
+import { counts, linesOf } from '@/components/IndentDialog';
+import { lineRate } from '@/lib/boq-price';
 import { records } from '@/lib/services';
 import type { RecordRow, RecordType } from '@/lib/types';
 
@@ -14,6 +17,8 @@ import type { RecordRow, RecordType } from '@/lib/types';
 
 const RFQ_KEY = 'rfq_registers';
 const QUOTE_KEY = 'rfq_quotes';
+const BOQ_KEY = 'boq_register';
+const IND_KEY = 'boq_indents';
 
 const RFQ_STATUSES = [
   'Not yet issued', 'RFQ issued', 'Awaiting offers', 'Offers received',
@@ -60,16 +65,6 @@ function qtyf(n: number): string {
   return (n || 0).toLocaleString('en-IN');
 }
 
-function suggestRfqNo(rfqs: RecordRow[]): string {
-  const y = new Date().getFullYear();
-  let mx = 0;
-  for (const r of rfqs) {
-    const m = /(\d+)$/.exec(String(r.data.rfqNo ?? r.ref ?? ''));
-    if (m) mx = Math.max(mx, Number(m[1]));
-  }
-  return `RFQ-${y}-${String(mx + 1).padStart(3, '0')}`;
-}
-
 /* ------------------------------------------------------------------ */
 /*  Quote comparison group                                             */
 /* ------------------------------------------------------------------ */
@@ -100,11 +95,37 @@ export default function EpcRfqPage() {
   const [rfqBusy, setRfqBusy] = useState(false);
   const [rfqItem, setRfqItem] = useState('');
   const [rfqPrRef, setRfqPrRef] = useState('');
-  const [rfqBoqRef, setRfqBoqRef] = useState('');
   const [rfqDueDate, setRfqDueDate] = useState('');
   const [rfqVendorsInvited, setRfqVendorsInvited] = useState('0');
   const [rfqRemarks, setRfqRemarks] = useState('');
   const [rfqStatus, setRfqStatus] = useState('Not yet issued');
+  const [rfqLines, setRfqLines] = useState<Record<string, string>>({});
+  const [rfqFilter, setRfqFilter] = useState('');
+  const [rfqErr, setRfqErr] = useState('');
+
+  /* BOQ + indents feed the shared form's item table and its balance column. */
+  const [boq, setBoq] = useState<RecordRow[]>([]);
+  const [indents, setIndents] = useState<RecordRow[]>([]);
+
+  const indented = useMemo(() => {
+    const byRef = new Map<string, number>();
+    for (const p of indents) {
+      if (!counts(p)) continue;
+      for (const l of linesOf(p)) byRef.set(l.boqRef, (byRef.get(l.boqRef) ?? 0) + l.qty);
+    }
+    return byRef;
+  }, [indents]);
+
+  const [rfqSelCount, rfqSelValue] = useMemo(() => {
+    let n = 0;
+    let t = 0;
+    for (const b of boq) {
+      const qn = Number(rfqLines[b.ref]) || 0;
+      if (qn > 0) n += 1;
+      t += qn * lineRate(b);
+    }
+    return [n, t];
+  }, [boq, rfqLines]);
 
   /* Quote editor */
   const [quoteForm, setQuoteForm] = useState<RecordRow | 'new' | null>(null);
@@ -154,6 +175,19 @@ export default function EpcRfqPage() {
     } catch (err) {
       failed.push(`Quotes list: ${err instanceof Error ? err.message : 'could not load'}`);
     }
+    // A failed BOQ/indent read must not blank the RFQ list: the form's item
+    // table degrades to "Add BOQ items first.", the registers still work.
+    try {
+      const [bPage, iPage] = await Promise.all([
+        records.list(BOQ_KEY, { limit: 500 }),
+        records.list(IND_KEY, { limit: 500 }),
+      ]);
+      setBoq(bPage.items);
+      setIndents(iPage.items);
+    } catch {
+      setBoq([]);
+      setIndents([]);
+    }
     if (failed.length > 0) setError(failed.join(' · '));
     setLoading(false);
   }, []);
@@ -186,50 +220,80 @@ export default function EpcRfqPage() {
   /*  RFQ save                                                           */
   /* ------------------------------------------------------------------ */
 
+  /**
+   * Save the shared RFQ form (client spec 4.1): an RFQ number and at least
+   * one item with a quantity above zero. Lines ride on the register's
+   * `lines` table; the head `boqRef` keeps the first line's ref for old
+   * screens.
+   */
   async function saveRfq(): Promise<void> {
+    const outLines = Object.entries(rfqLines)
+      .map(([boqRef, v]) => ({ boqRef, qty: Number(v) || 0 }))
+      .filter((l) => l.qty > 0);
+    if (outLines.length === 0) {
+      setRfqErr('Enter a quantity above zero for at least one item.');
+      return;
+    }
+    if (!String(rfqItem).trim()) {
+      setRfqErr('RFQ number is required before saving.');
+      return;
+    }
+    // Stored lines with no cell in the table carry forward untouched.
+    const stored = rfqForm !== 'new' && rfqForm ? linesOf(rfqForm) : [];
+    const carried = stored.filter((c) => !(c.boqRef in rfqLines));
     setRfqBusy(true);
+    setRfqErr('');
+    const headRef = outLines[0].boqRef;
+    const data = {
+      item: rfqItem.trim(),
+      prRef: rfqPrRef,
+      boqRef: headRef,
+      dueDate: rfqDueDate || undefined,
+      vendorsInvited: Number(rfqVendorsInvited) || 0,
+      remarks: rfqRemarks,
+      lines: [...outLines, ...carried],
+    };
     try {
-      if (rfqForm === 'new') {
-        await records.create(RFQ_KEY, {
-          data: {
-            item: rfqItem,
-            prRef: rfqPrRef,
-            boqRef: rfqBoqRef,
-            dueDate: rfqDueDate || undefined,
-            vendorsInvited: Number(rfqVendorsInvited) || 0,
-            remarks: rfqRemarks,
-            status: 'Not yet issued',
-          },
-        });
-      } else {
-        await records.update(RFQ_KEY, rfqForm!.id, {
-          data: {
-            item: rfqItem,
-            prRef: rfqPrRef,
-            boqRef: rfqBoqRef,
-            dueDate: rfqDueDate || undefined,
-            vendorsInvited: Number(rfqVendorsInvited) || 0,
-            remarks: rfqRemarks,
-            status: rfqStatus,
-          },
-        });
-      }
+      if (rfqForm === 'new') await records.create(RFQ_KEY, { data: { ...data, status: 'Not yet issued' } });
+      else if (rfqForm) await records.update(RFQ_KEY, rfqForm.id, { data: { ...data, status: rfqStatus } });
       setRfqForm(null);
       await load();
+    } catch (e) {
+      setRfqErr(e instanceof Error ? e.message : 'Could not save the RFQ');
+      return;
     } finally {
       setRfqBusy(false);
     }
   }
 
+  /** Blank RFQ: the shared form with nothing prefilled (client spec 4.1). */
   function openNewRfq() {
     setRfqItem('');
     setRfqPrRef('');
-    setRfqBoqRef('');
     setRfqDueDate('');
     setRfqVendorsInvited('0');
     setRfqRemarks('');
     setRfqStatus('Not yet issued');
+    setRfqLines({});
+    setRfqFilter('');
+    setRfqErr('');
     setRfqForm('new');
+  }
+
+  /** Open a saved RFQ in the shared form: its lines back into the table. */
+  function openRfq(r: RecordRow) {
+    setRfqItem(String(r.data.item ?? ''));
+    setRfqPrRef(String(r.data.prRef ?? ''));
+    setRfqDueDate(String(r.data.dueDate ?? ''));
+    setRfqVendorsInvited(String(r.data.vendorsInvited ?? '0'));
+    setRfqRemarks(String(r.data.remarks ?? ''));
+    setRfqStatus(String(r.data.status ?? ''));
+    const init: Record<string, string> = {};
+    for (const l of linesOf(r)) init[l.boqRef] = String(l.qty);
+    setRfqLines(init);
+    setRfqFilter('');
+    setRfqErr('');
+    setRfqForm(r);
   }
 
   function closeRfqForm() {
@@ -340,60 +404,6 @@ export default function EpcRfqPage() {
     }
   }
 
-  /* ------------------------------------------------------------------ */
-  /*  RFQ header fields (create form)                                    */
-  /* ------------------------------------------------------------------ */
-
-  const RfqHeadFields = () => {
-    if (!rfqType || !rfqForm) return null;
-    const isNew = rfqForm === 'new';
-
-    useEffect(() => {
-      if (isNew) return;
-      setRfqItem(String(rfqForm.data.item ?? ''));
-      setRfqPrRef(String(rfqForm.data.prRef ?? ''));
-      setRfqBoqRef(String(rfqForm.data.boqRef ?? ''));
-      setRfqDueDate(String(rfqForm.data.dueDate ?? ''));
-      setRfqVendorsInvited(String(rfqForm.data.vendorsInvited ?? '0'));
-      setRfqRemarks(String(rfqForm.data.remarks ?? ''));
-      setRfqStatus(String(rfqForm.data.status ?? ''));
-    }, [rfqForm, isNew]);
-
-    return (
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-        <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
-          Item / scope
-          <input className="mt-1 w-full rounded px-2.5 py-[6px] text-[13px] outline-none" style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }} value={rfqItem} onChange={(e) => setRfqItem(e.target.value)} />
-        </label>
-        <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
-          PR reference
-          <input className="mt-1 w-full rounded px-2.5 py-[6px] text-[13px] outline-none" style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }} value={rfqPrRef} onChange={(e) => setRfqPrRef(e.target.value)} />
-        </label>
-        <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
-          BOQ reference
-          <input className="mt-1 w-full rounded px-2.5 py-[6px] text-[13px] outline-none" style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }} value={rfqBoqRef} onChange={(e) => setRfqBoqRef(e.target.value)} />
-        </label>
-        <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
-          Quotation due
-          <input type="date" className="mt-1 w-full rounded px-2.5 py-[6px] text-[13px] outline-none" style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }} value={rfqDueDate} onChange={(e) => setRfqDueDate(e.target.value)} />
-        </label>
-        <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
-          Vendors invited
-          <input type="number" min={0} className="mt-1 w-full rounded px-2.5 py-[6px] text-[13px] outline-none" style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }} value={rfqVendorsInvited} onChange={(e) => setRfqVendorsInvited(e.target.value)} />
-        </label>
-        <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
-          Status
-          <select className="mt-1 w-full rounded px-2.5 py-[6px] text-[13px] outline-none" style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }} value={rfqStatus} onChange={(e) => setRfqStatus(e.target.value)}>
-            {RFQ_STATUSES.map((s) => <option key={s} value={s}>{s}</option>)}
-          </select>
-        </label>
-        <label className="text-[12px] sm:col-span-2" style={{ color: 'var(--muted)' }}>
-          Remarks
-          <textarea className="mt-1 w-full rounded px-2.5 py-[6px] text-[13px] outline-none" style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }} rows={2} value={rfqRemarks} onChange={(e) => setRfqRemarks(e.target.value)} />
-        </label>
-      </div>
-    );
-  };
 
   /* ------------------------------------------------------------------ */
   /*  Quote editor fields                                                */
@@ -610,29 +620,30 @@ export default function EpcRfqPage() {
                 <div className="p-3">
                   <DataTable
                     columns={[
-                      { key: 'ref', label: 'RFQ no' },
-                      { key: 'item', label: 'Item / scope' },
+                      { key: 'no', label: 'RFQ no' },
+                      { key: 'lines', label: 'Lines', align: 'right' },
                       { key: 'pr', label: 'PR ref' },
-                      { key: 'boq', label: 'BOQ ref' },
                       { key: 'vendors', label: 'Vendors invited', align: 'right' },
                       { key: 'offers', label: 'Offers', align: 'right' },
                       { key: 'due', label: 'Due' },
                       { key: 'status', label: 'Status', align: 'right' },
+                      { key: 'a', label: '' },
                     ]}
                     rows={
                       rfqs.length === 0
                         ? [['No RFQs yet. Create one to get started.']]
                         : rfqs.map((r) => {
                             const s = String(r.data.status ?? '');
+                            const ln = linesOf(r);
                             return [
-                              <span key="ref" className="num text-[12px]" style={{ color: 'var(--muted)' }}>{r.ref}</span>,
-                              String(r.data.item ?? ''),
-                              String(r.data.prRef ?? ''),
-                              String(r.data.boqRef ?? ''),
+                              <span key="no" className="num text-[12px]" style={{ color: 'var(--muted)' }}>{String(r.data.item ?? r.ref)}</span>,
+                              <span key="l" className="num">{ln.length > 0 ? String(ln.length) : '—'}</span>,
+                              <span key="pr">{String(r.data.prRef ?? '') || '—'}</span>,
                               <span key="v" className="num">{String(r.data.vendorsInvited ?? 0)}</span>,
                               <span key="o" className="num">{quotes.filter((q) => String(q.data.rfqRef ?? '') === r.ref).length}</span>,
                               fmtDay(r.data.dueDate),
                               <Chip key="s" tone={RFQ_STATUS_TONE[s] ?? 'mute'}>{s || '—'}</Chip>,
+                              <span key="a"><Button variant="small" onClick={() => openRfq(r)}>Open</Button></span>,
                             ];
                           })
                       }
@@ -774,10 +785,27 @@ export default function EpcRfqPage() {
                   <button type="button" className="text-[18px] leading-none" style={{ color: 'var(--muted)', background: 'none', border: 'none', cursor: 'pointer' }} onClick={closeRfqForm} aria-label="Close">×</button>
                 </header>
                 <div className="p-4">
-                  <RfqHeadFields />
+                  <RfqFormBody
+                    existing={rfqForm}
+                    boq={boq}
+                    indented={indented}
+                    item={rfqItem} setItem={setRfqItem}
+                    prRef={rfqPrRef} setPrRef={setRfqPrRef}
+                    dueDate={rfqDueDate} setDueDate={setRfqDueDate}
+                    vendorsInvited={rfqVendorsInvited} setVendorsInvited={setRfqVendorsInvited}
+                    remarks={rfqRemarks} setRemarks={setRfqRemarks}
+                    status={rfqStatus} setStatus={setRfqStatus}
+                    lines={rfqLines} setLines={setRfqLines}
+                    filter={rfqFilter} setFilter={setRfqFilter}
+                    nSel={rfqSelCount} total={rfqSelValue}
+                    err={rfqErr}
+                  />
+                  {rfqErr ? (
+                    <p className="mt-2 mb-0 text-[12.5px]" role="alert" style={{ color: 'var(--danger)' }}>{rfqErr}</p>
+                  ) : null}
                   <div className="mt-4 flex justify-end gap-2">
                     <Button variant="small" onClick={closeRfqForm}>Cancel</Button>
-                    <Button variant="primary" onClick={() => void saveRfq()} disabled={rfqBusy}>{rfqBusy ? 'Saving…' : 'Save'}</Button>
+                    <Button variant="primary" onClick={() => void saveRfq()} disabled={rfqBusy}>{rfqBusy ? 'Saving…' : 'Save RFQ'}</Button>
                   </div>
                 </div>
               </div>

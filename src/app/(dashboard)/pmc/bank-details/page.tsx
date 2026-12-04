@@ -11,12 +11,15 @@ import type { RecordRow } from '@/lib/types';
  * Client KYC — Bank details (CR-31, client meeting 20-11-2026).
  *
  * Top: an evidence dashboard derived live from the client_bank_kyc register —
- * each organization's cancelled cheques, the entity and individual bank
+ * each organization's primary bank account (masked number), its additional
+ * accounts, the cancelled cheques, the entity and individual bank
  * statements, the individual and firm ITRs, and the financial statements,
  * with a status chip per line. Bottom: the register itself, which owns the
- * add/edit/delete buttons and the full form (the cheque table with per-cheque
- * remarks, the statement and ITR durations, the remark when financials are
- * not required, and the document uploads).
+ * add/edit/delete buttons and the full form (the bank account blocks, the
+ * cheque table with per-cheque remarks and account, the from / to
+ * statement periods, the ITR assessment years, the financial document
+ * type and year with the not-required remark and the version history, and
+ * the document uploads).
  */
 
 interface LineSpec {
@@ -28,7 +31,8 @@ interface LineSpec {
 
 // The six evidence lines and the words that read "present" on each. Not
 // required / Not submitted are the client's own "not needed" words and read
-// neutral, not missing.
+// neutral, not missing. FRD pass: the ITR lines gained the "Not required"
+// word, so they read neutral on it too.
 const LINES: LineSpec[] = [
   { key: 'chequeStatus', label: 'Cancelled cheques', attached: ['Attached'] },
   { key: 'stmtStatus', label: 'Entity bank statement', attached: ['Attached'] },
@@ -38,8 +42,18 @@ const LINES: LineSpec[] = [
     attached: ['Attached'],
     na: ['Not required'],
   },
-  { key: 'itrIndStatus', label: 'ITR individual / directors', attached: ['Attached'] },
-  { key: 'itrFirmStatus', label: 'ITR of firm', attached: ['Attached'] },
+  {
+    key: 'itrIndStatus',
+    label: 'ITR individual / directors',
+    attached: ['Attached'],
+    na: ['Not required'],
+  },
+  {
+    key: 'itrFirmStatus',
+    label: 'ITR of firm',
+    attached: ['Attached'],
+    na: ['Not required'],
+  },
   {
     key: 'finStmtStatus',
     label: 'Financial statements',
@@ -47,6 +61,15 @@ const LINES: LineSpec[] = [
     na: ['Not required'],
   },
 ];
+
+// FRD §4.1: the account number has restricted display. The register stores
+// it whole; the list view masks it to the last four digits, the operator
+// opens the row to read it.
+function maskAcct(raw: unknown): string {
+  const s = String(raw ?? '').trim();
+  if (!s) return '—';
+  return s.length <= 4 ? s : `•••• ${s.slice(-4)}`;
+}
 
 export default function PmcBankDetailsPage() {
   const [rows, setRows] = useState<RecordRow[]>([]);
@@ -75,26 +98,39 @@ export default function PmcBankDetailsPage() {
     () =>
       rows.map((r) => {
         const cheques = Array.isArray(r.data.cheques) ? (r.data.cheques as unknown[]) : [];
+        const extra = Array.isArray(r.data.bankAccounts) ? (r.data.bankAccounts as unknown[]) : [];
+        const finHistory = Array.isArray(r.data.finStmtHistory) ? (r.data.finStmtHistory as unknown[]) : [];
+        const periodFrom = String(r.data.stmtPeriodFrom ?? '');
+        const periodTo = String(r.data.stmtPeriodTo ?? '');
         return {
           ref: r.ref,
           org: String(r.data.orgName ?? '—'),
+          primaryAcct: maskAcct(r.data.bankAccountNo),
+          bank: String(r.data.bankName ?? ''),
+          bankStatus: String(r.data.bankStatus ?? ''),
+          extraAccounts: extra.length,
           chequeCount: cheques.length,
-          stmtDuration: String(r.data.stmtDuration ?? ''),
+          // FRD pass: the period reads from / to; a legacy free-text
+          // duration row still shows through the fallback.
+          period: periodFrom || periodTo ? `${periodFrom || '…'} – ${periodTo || '…'}` : String(r.data.stmtDuration ?? ''),
+          finVersions: finHistory.length,
           finRemark: String(r.data.finStmtRemark ?? ''),
           statuses: Object.fromEntries(LINES.map((l) => [l.key, String(r.data[l.key] ?? '')])),
+          verify: {
+            bank: String(r.data.bankVerify ?? ''),
+            itr: String(r.data.itrVerify ?? ''),
+            fin: String(r.data.finVerify ?? ''),
+          },
         };
       }),
     [rows],
   );
 
-  const completeCount = lines.filter((l) =>
-    LINES.every((spec) => spec.attached.includes(l.statuses[spec.key] ?? '')),
-  ).length;
-  const naCount = lines.filter((l) =>
-    LINES.some((spec) => spec.na?.includes(l.statuses[spec.key] ?? '')),
-  ).length;
-
   const totalCheques = lines.reduce((n, l) => n + l.chequeCount, 0);
+  const totalAccounts = lines.reduce((n, l) => n + (l.primaryAcct !== '—' ? 1 : 0) + l.extraAccounts, 0);
+  const verifiedCount = lines.filter((l) =>
+    ['bank', 'itr', 'fin'].every((g) => l.verify[g as 'bank' | 'itr' | 'fin'] === 'Verified'),
+  ).length;
 
   return (
     <>
@@ -114,9 +150,9 @@ export default function PmcBankDetailsPage() {
           cols={4}
           items={[
             { label: 'Organizations', value: String(lines.length), note: 'In the bank details register' },
+            { label: 'Bank accounts on file', value: String(totalAccounts), note: 'Primary plus additional accounts' },
             { label: 'Cheques on file', value: String(totalCheques), note: 'Cancelled cheques across all organizations' },
-            { label: 'Full evidence sets', value: String(completeCount), tone: 'good', note: 'Every line attached / submitted' },
-            { label: 'Lines marked not required', value: String(naCount), note: 'Individual statements or financials' },
+            { label: 'Fully verified', value: String(verifiedCount), tone: verifiedCount > 0 ? 'good' : undefined, note: 'Bank, ITR and financials all Verified' },
           ]}
         />
       )}
@@ -137,12 +173,14 @@ export default function PmcBankDetailsPage() {
             <DataTable
               columns={[
                 { key: 'org', label: 'Organization' },
+                { key: 'acct', label: 'Primary account' },
                 { key: 'cheq', label: 'Cheques', align: 'right' },
                 ...LINES.map((l) => ({ key: l.key, label: l.label, align: 'right' as const })),
               ]}
               rows={lines.map((l) => {
                 const cells: ReactNode[] = [
                   l.org,
+                  <span key="acct" className="num text-[12px]" style={{ color: 'var(--muted)' }}>{l.primaryAcct}</span>,
                   <Chip key="cheq" tone={l.chequeCount > 0 ? 'ok' : 'mute'}>{l.chequeCount}</Chip>,
                 ];
                 for (const spec of LINES) {
@@ -167,7 +205,7 @@ export default function PmcBankDetailsPage() {
       <Register
         typeKey="client_bank_kyc"
         title="Bank details register"
-        description="Add, edit and delete bank evidence sets. The cheque table carries one row per cancelled cheque with its remark and uploads; statements and ITRs carry their duration and the uploads; financials carry the not-required remark."
+        description="Add, edit and delete bank evidence sets. The primary account block and the additional-accounts table carry the FRD §4.1 fields; the cheque table names its bank account per row; statements carry their from / to period; ITRs carry their assessment year; financials carry the document type, the not-required remark and the version history; each group has its verification status."
       />
     </>
   );

@@ -23,19 +23,21 @@ import type { RecordRow } from '@/lib/types';
 interface DocSpec {
   key: string;
   label: string;
+  verify: string;
 }
 
 // The eight organizational documents and their status field keys. The
-// document set is the client's list from the meeting, fixed.
+// document set is the client's list from the meeting, fixed. FRD pass: each
+// document's verification word lives on the sibling key below it.
 const DOCS: DocSpec[] = [
-  { key: 'gstStatus', label: 'GST' },
-  { key: 'firmPanStatus', label: 'Firm PAN' },
-  { key: 'tanStatus', label: 'TAN' },
-  { key: 'partnershipDeedStatus', label: 'Partnership deed' },
-  { key: 'llpAgreementStatus', label: 'LLP agreement' },
-  { key: 'incorporationStatus', label: 'Incorporation' },
-  { key: 'aoaStatus', label: 'Articles of assoc.' },
-  { key: 'moaStatus', label: 'Memorandum of assoc.' },
+  { key: 'gstStatus', label: 'GST', verify: 'gstVerify' },
+  { key: 'firmPanStatus', label: 'Firm PAN', verify: 'firmPanVerify' },
+  { key: 'tanStatus', label: 'TAN', verify: 'tanVerify' },
+  { key: 'partnershipDeedStatus', label: 'Partnership deed', verify: 'partnershipDeedVerify' },
+  { key: 'llpAgreementStatus', label: 'LLP agreement', verify: 'llpAgreementVerify' },
+  { key: 'incorporationStatus', label: 'Incorporation', verify: 'incorporationVerify' },
+  { key: 'aoaStatus', label: 'Articles of assoc.', verify: 'aoaVerify' },
+  { key: 'moaStatus', label: 'Memorandum of assoc.', verify: 'moaVerify' },
 ];
 
 export default function PmcOrgKycPage() {
@@ -61,15 +63,21 @@ export default function PmcOrgKycPage() {
     };
   }, []);
 
-  // Per organization: how many of the eight documents are attached.
+  // Per organization: how many of the eight documents are attached. A
+  // "Not applicable" word reads neutral — it is not missing and it does
+  // not count as attached.
   const coverage = useMemo(
     () =>
       rows.map((r) => {
         const attached = DOCS.filter((d) => String(r.data[d.key] ?? '') === 'Attached').length;
+        const na = DOCS.filter((d) => String(r.data[d.key] ?? '') === 'Not applicable').length;
+        const verified = DOCS.filter((d) => String(r.data[d.verify] ?? '') === 'Verified').length;
         return {
           ref: r.ref,
           org: String(r.data.orgName ?? '—'),
           attached,
+          na,
+          verified,
           total: DOCS.length,
           gstNumber: String(r.data.gstNumber ?? ''),
           firmPan: String(r.data.firmPanNumber ?? ''),
@@ -79,11 +87,11 @@ export default function PmcOrgKycPage() {
     [rows],
   );
 
-  // How many organizations have every document attached, and how many have
-  // none yet — the two ends of the coverage band.
-  const completeCount = coverage.filter((c) => c.attached === DOCS.length).length;
-  const partialCount = coverage.filter((c) => c.attached > 0 && c.attached < DOCS.length).length;
-  const missingCount = coverage.filter((c) => c.attached === 0).length;
+  // How many organizations have every applicable document attached, and
+  // how many have none yet — the two ends of the coverage band.
+  const completeCount = coverage.filter((c) => c.attached + c.na === c.total).length;
+  const partialCount = coverage.filter((c) => c.attached + c.na > 0 && c.attached + c.na < c.total).length;
+  const fullyVerified = coverage.filter((c) => c.verified === c.total).length;
 
   return (
     <>
@@ -103,9 +111,9 @@ export default function PmcOrgKycPage() {
           cols={4}
           items={[
             { label: 'Organizations', value: String(coverage.length), note: 'In the organizational KYC register' },
-            { label: 'Fully documented', value: String(completeCount), tone: 'good', note: 'All eight documents attached' },
+            { label: 'Fully documented', value: String(completeCount), tone: 'good', note: 'Every applicable document attached' },
             { label: 'Partially documented', value: String(partialCount), tone: 'warn', note: 'Some documents attached' },
-            { label: 'No documents yet', value: String(missingCount), tone: missingCount > 0 ? 'bad' : undefined, note: 'Nothing attached' },
+            { label: 'Fully verified', value: String(fullyVerified), tone: fullyVerified > 0 ? 'good' : undefined, note: 'All eight document groups Verified' },
           ]}
         />
       )}
@@ -132,16 +140,18 @@ export default function PmcOrgKycPage() {
               rows={coverage.map((c) => {
                 const cells: ReactNode[] = [c.org];
                 for (const d of DOCS) {
-                  const att = String(rows.find((r) => r.ref === c.ref)?.data[d.key] ?? '') === 'Attached';
+                  const word = String(rows.find((r) => r.ref === c.ref)?.data[d.key] ?? '');
+                  const att = word === 'Attached';
+                  const isNa = word === 'Not applicable';
                   cells.push(
-                    <Chip key={d.key} tone={att ? 'ok' : 'mute'}>
-                      {att ? 'Attached' : '—'}
+                    <Chip key={d.key} tone={att ? 'ok' : isNa ? 'mute' : 'warn'}>
+                      {att ? 'Attached' : isNa ? 'N/A' : word || '—'}
                     </Chip>,
                   );
                 }
                 cells.push(
-                  <Chip key="cov" tone={c.attached === DOCS.length ? 'ok' : c.attached > 0 ? 'warn' : 'mute'}>
-                    {c.attached}/{c.total}
+                  <Chip key="cov" tone={c.attached + c.na === c.total ? 'ok' : c.attached + c.na > 0 ? 'warn' : 'mute'}>
+                    {c.attached + c.na}/{c.total}
                   </Chip>,
                 );
                 return cells;
@@ -156,7 +166,7 @@ export default function PmcOrgKycPage() {
       <Register
         typeKey="client_org_kyc"
         title="Organizational KYC register"
-        description="Add, edit and delete organization document sets. Entity-specific documents (partnership deed, LLP agreement, incorporation, AOA, MOA) stay Not attached when the entity category does not carry them."
+        description="Add, edit and delete organization document sets. Each document group carries its status word (Attached / Not attached / Not applicable where the FRD names it), its reference number, the certificate date, the uploads and its independent verification status. Entity-specific documents (partnership deed, LLP agreement, incorporation, AOA, MOA) are marked Not applicable by the operator when the entity category does not carry them."
       />
     </>
   );

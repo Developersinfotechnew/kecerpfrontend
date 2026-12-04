@@ -150,7 +150,7 @@ export default function PmcOnboardingPage() {
       <Register
         typeKey="client_onboarding"
         title="Onboarding register"
-        description="Add, edit and delete KYC files. The person table carries one row per proprietor / partner / director with their contact numbers, email IDs, PAN number, PAN documents, address proof and photos."
+        description="Add, edit and delete KYC files. The person table carries one row per proprietor / partner / director with their contact numbers, email IDs, PAN number, address proof, photo and their document status / verification words; the entity category covers the FRD list including Joint Venture, and 'Other' takes its specifics in the spec field; individual KYC document status and verification track separately from the uploads; remarks capture the non-submission reasons."
       />
     </>
   );

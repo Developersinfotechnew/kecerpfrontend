@@ -30,6 +30,13 @@ export interface IndentLine {
   qty: number;
 }
 
+/**
+ * The same { boqRef, qty } line shape on an RFQ row: one RFQ asks quotes
+ * against several BOQ items at once, so its lines ride on `rfq_registers`
+ * as a table exactly the way an indent's do.
+ */
+export type IndLine = IndentLine;
+
 /** Rejected indents do not count: they were withdrawn, so the balance comes back. */
 export const counts = (p: RecordRow): boolean => String(p.data.status ?? '') !== 'Rejected';
 
