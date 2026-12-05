@@ -95,6 +95,38 @@ export function RfqFormBody({
           <input className={inp} style={inpStyle} value={item} onChange={(e) => setItem(e.target.value)} placeholder="RF-2026-001" />
         </label>
         <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
+          Approved BOQ item
+          <select
+            className={inp}
+            style={inpStyle}
+            value=""
+            onChange={(e) => {
+              const ref = e.target.value;
+              if (!ref) return;
+              const b = boq.find((x) => x.ref === ref);
+              if (!b) return;
+              const bal = lineUnits(b) - (indented.get(b.ref) ?? 0) + (myOwn.get(b.ref) ?? 0);
+              setLines({ ...lines, [b.ref]: String(bal > 0 ? bal : 1) });
+              setFilter('');
+              setPickOpen(false);
+            }}
+          >
+            <option value="">— select an approved BOQ item —</option>
+            {boq
+              .filter((b) => {
+                const s = String(b.data.status ?? '').trim();
+                // Only items that are approved or already committed.
+                return ['Approved', 'PR raised', 'PO raised'].includes(s);
+              })
+              .sort((a, b) => a.ref.localeCompare(b.ref))
+              .map((b) => (
+                <option key={b.id} value={b.ref}>
+                  {b.ref} · {String(b.data.description ?? '')} · bal {lineUnits(b) - (indented.get(b.ref) ?? 0) + (myOwn.get(b.ref) ?? 0)}
+                </option>
+              ))}
+          </select>
+        </label>
+        <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
           PR / indent reference
           <input className={inp} style={inpStyle} value={prRef} onChange={(e) => setPrRef(e.target.value)} />
         </label>
