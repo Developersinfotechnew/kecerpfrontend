@@ -95,7 +95,7 @@ const parseStartOffset = (raw: string, refYear?: number): { off: number; note: s
 };
 
 /** Header cell → role. Loose matching: the client sheet renames columns often. */
-function roleOf(header: string): 'num' | 'name' | 'dur' | 'dep' | 'status' | 'rem' | 'off' | 'planend' | 'projstart' | null {
+function roleOf(header: string): 'num' | 'name' | 'dur' | 'dep' | 'float' | 'status' | 'rem' | 'off' | 'planend' | 'projstart' | null {
   const h = header.toLowerCase();
   if (/start/.test(h) && /month/.test(h)) return 'off';
   if (/project\s*start|plan\s*start|start\s*date/i.test(h)) return 'projstart';
