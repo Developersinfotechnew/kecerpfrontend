@@ -125,6 +125,13 @@ const DAY = 86_400_000;
 
 let NID = 1;
 
+/** Parse ISO yyyy-mm-dd as a UTC midnight Date so arithmetic is exact. */
+const utcDay = (iso: string): Date => {
+  const m = iso.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (!m) return new Date(NaN);
+  return new Date(Date.UTC(+m[1], +m[2] - 1, +m[3]));
+};
+
 /** Fresh leaf node. Durations are days (min 1); pct 0–100. */
 export function newTask(name: string, dur = 1, pct = 0): PTask {
   return { id: NID++, name, dur: Math.max(1, dur), pct, pred: [], open: true, rem: '', kids: [], parent: null };
@@ -208,9 +215,9 @@ export function loadSample(): SamplePlan {
       .filter((x): x is number => x !== undefined);
   }
 
-  const start = new Date();
-  start.setDate(start.getDate() - 25);
-  return { roots, startDate: start.toISOString().slice(0, 10) };
+  const today = utcDay(`${new Date().getFullYear()}-${String(new Date().getMonth()+1).padStart(2,'0')}-${String(new Date().getDate()).padStart(2,'0')}`);
+  const start = new Date(today.getTime() - 25 * DAY);
+  return start.toISOString().slice(0, 10);
 }
 
 /**
@@ -281,10 +288,17 @@ export function compute(roots: PTask[], startDate: string): ComputeResult {
   };
   leaves.forEach((l) => calcEs(l.id));
 
+  // An empty or unparseable start date falls back to today, else every
+  // computed Start/Finish becomes "Invalid Date".
+  const parsed = utcDay(startDate);
+  const p0 = Number.isNaN(parsed.getTime())
+    ? utcDay(`${new Date().getFullYear()}-${String(new Date().getMonth()+1).padStart(2,'0')}-${String(new Date().getDate()).padStart(2,'0')}`)
+    : parsed;
+
   const end = Math.max(1, ...leaves.map((l) => {
     const base = (es.get(l.id) ?? 0) + (byId.get(l.id)?.dur ?? 1);
     if (l.pe) {
-      const peDay = Math.round((new Date(`${l.pe}T00:00:00`).getTime() - p0.getTime()) / DAY);
+      const peDay = Math.round((utcDay(l.pe).getTime() - p0.getTime()) / DAY);
       return Math.max(base, peDay + 1);
     }
     return base;
@@ -308,10 +322,7 @@ export function compute(roots: PTask[], startDate: string): ComputeResult {
     }
   }
 
-  // An empty or unparseable start date falls back to today, else every
-  // computed Start/Finish becomes "Invalid Date".
-  const parsed = new Date(startDate ? `${startDate}T00:00:00` : 'now');
-  const p0 = Number.isNaN(parsed.getTime()) ? new Date() : parsed;
+
 
   // 6. Critical leaves: slack = LF − dur − ES ≤ 0.
   const crit = new Set<number>();
@@ -359,10 +370,12 @@ export function compute(roots: PTask[], startDate: string): ComputeResult {
       let finishEff: Date;
       let dur = 1;
       if (t.pe) {
-        const peDay = Math.round((new Date(`${t.pe}T00:00:00`).getTime() - p0.getTime()) / DAY);
-        finishEff = new Date(p0.getTime() + peDay * DAY);
-        const rawEs = peDay - (byId.get(ids[0])?.dur ?? 1) + 1;
-        if (rawEs > esEff) esEff = rawEs;
+        const peDay = Math.round((utcDay(t.pe).getTime() - p0.getTime()) / DAY);
+        finishEff = peDay >= esEff
+          ? new Date(p0.getTime() + peDay * DAY)
+          : new Date(p0.getTime() + (esMin + dur - 1) * DAY);
+        // Phase ES stays at the earliest child's ES; pe only extends the finish.
+        // Do NOT push esEff backwards from peDay — that shifts the whole bar.
       } else {
         finishEff = new Date(p0.getTime() + (esMin + dur - 1) * DAY);
       }
@@ -388,8 +401,9 @@ export function compute(roots: PTask[], startDate: string): ComputeResult {
       const earlyFinishDay = e + (byId.get(t.id)?.dur ?? 1) - 1;
       let finishDay = earlyFinishDay;
       if (t.pe) {
-        finishDay = Math.round((new Date(`${t.pe}T00:00:00`).getTime() - p0.getTime()) / DAY);
+        finishDay = Math.round((utcDay(t.pe).getTime() - p0.getTime()) / DAY);
         if (finishDay < earlyFinishDay) finishDay = earlyFinishDay;
+        if (finishDay < 0) finishDay = earlyFinishDay;
       }
       const ff = leafFloat(t.id);
       c.set(t.id, {

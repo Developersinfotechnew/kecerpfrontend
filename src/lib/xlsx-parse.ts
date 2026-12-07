@@ -161,13 +161,12 @@ function parseSheetXml(xml: string, shared: string[]): XlsxCsvGrid {
       if (type === 'inlineStr') {
         value = Array.from(c.querySelector('is')?.querySelectorAll('t') ?? []).map((t) => t.textContent ?? '').join('');
       } else if (type === 'd') {
-        // Date/time cell: <v> holds ISO 8601 datetime; take just the date part.
         const raw = c.querySelector('v')?.textContent ?? '';
         value = raw ? raw.slice(0, 10) : '';
       } else {
         const vEl = c.querySelector('v');
-        value = vEl?.textContent ?? '';
-        if (type === 's') value = shared[Number(value)] ?? '';
+        const rawVal = vEl?.textContent ?? '';
+        value = type === 's' ? (shared[Number(rawVal)] ?? rawVal) : rawVal;
       }
       while (cells.length < col) cells.push('');
       cells[col] = value;
@@ -246,15 +245,26 @@ export function looksLikeZip(buf: ArrayBuffer): boolean {
 }
 
 /**
- * Parse an ISO date string (yyyy-mm-dd) or an Excel serial number into a Date.
- * Returns null if unparseable.
+ * Parse an ISO date string (yyyy-mm-dd), "d-Mmm-yy" text date, or an Excel
+ * serial number into a Date. Returns null if unparseable.
  */
 export function tryParseDate(raw: string): Date | null {
   const t = raw.trim();
   if (!t) return null;
   // ISO date: "2027-09-07" or "2027-09-07T00:00:00"
-  const m = t.match(/^(\d{4}-\d{2}-\d{2})/);
-  if (m) return new Date(m[1] + 'T00:00:00');
+  // Use Date.UTC to avoid timezone shift when caller does .toISOString().slice(0,10).
+  const m = t.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (m) return new Date(Date.UTC(+m[1], +m[2] - 1, +m[3]));
+  // Text date: "1-Sep-26", "01-Sep-2026", "01 Sep 2026"
+  const m2 = t.match(/^(\d{1,2})[-\s/]?([A-Za-z]{3})[-\s/]?(\d{2,4})$/);
+  if (m2) {
+    const day = +m2[1], monStr = m2[2][0].toUpperCase() + m2[2].slice(1).toLowerCase();
+    let yr = m2[3].length === 2 ? +m2[3] : +m2[3].slice(0, 4);
+    if (m2[3].length === 2) yr = yr <= 49 ? 2000 + yr : 1900 + yr;
+    const months: Record<string, number> = { Jan:0,Feb:1,Mar:2,Apr:3,May:4,Jun:5,Jul:6,Aug:7,Sep:8,Oct:9,Nov:10,Dec:11 };
+    const mi = months[monStr]; if (mi === undefined) return null;
+    return new Date(Date.UTC(yr, mi, day));
+  }
   // Excel serial (e.g. "46266")
   const n = Number(t);
   if (!Number.isNaN(n) && n > 30000) return new Date(Date.UTC(1899, 11, 30) + Math.round(n) * 86400000);

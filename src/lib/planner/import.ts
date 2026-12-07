@@ -15,6 +15,8 @@ export interface ImportResult {
   phases: number;
   tasks: number;
   skipped: string[];
+  /** Project start date from sheet header row, ISO yyyy-mm-dd when found. */
+  projStart: string | null;
 }
 
 const cleanNum = (s: string): string =>
@@ -37,28 +39,73 @@ const statusToPct = (raw: string): number => {
 };
 
 /**
- * "Start Month (approx.)" → a day offset from project start. The client writes
- * a month position (3 = month 3) or, occasionally, a real Excel date serial
- * (e.g. 46266). A serial has no reference point to convert against, so it is
- * dropped (offset 0) and flagged; a month position becomes (m−1)·30 days.
+ * "Start Month (approx.)" → absolute date ISO yyyy-mm-dd + day offset.
+ * The client writes text dates like "1-Sep-26", "2-Jan-00", "10-Jan-00"
+ * (d-Mmm-yy with 2-digit year). "00" year means year unknown — filled from
+ * the project's start date year, or current year as last resort.
+ * Returns the parsed ISO date, or null on failure.
  */
-const parseStartOffset = (raw: string): { off: number; note: string | null } => {
+const localIso = (d: Date): string => `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
+
+const parseStartDate = (raw: string, refYear?: number): string | null => {
   const t = raw.trim();
-  if (!t) return { off: 0, note: null };
+  if (!t) return null;
+  // Try standard date parsers first
+  const d = tryParseDate(t);
+  if (d) return localIso(d);
+  // Try "d-Mmm-yy" / "dd-Mmm-yy" pattern like "1-Sep-26", "10-Jan-00"
+  const m = t.match(/^(\d{1,2})[-\s/]?([A-Za-z]{3})[-\s/]?(\d{2,4})$/);
+  if (m) {
+    const day = Number(m[1]);
+    const monStr = m[2].charAt(0).toUpperCase() + m[2].slice(1).toLowerCase();
+    let yr = m[3].length === 2 ? Number(m[3]) : Number(m[3].slice(0, 4));
+    if (m[3].length === 2) {
+      // 00 = year unknown → use reference year
+      if (yr === 0 && refYear) yr = refYear;
+      else yr = yr <= 49 ? 2000 + yr : 1900 + yr;
+    }
+    const months: Record<string, number> = { Jan:0,Feb:1,Mar:2,Apr:3,May:4,Jun:5,Jul:6,Aug:7,Sep:8,Oct:9,Nov:10,Dec:11 };
+    const mi = months[monStr];
+    if (mi === undefined || day < 1 || day > 31) return null;
+    const dt = new Date(yr, mi, day);
+    if (dt.getFullYear() !== yr || dt.getMonth() !== mi || dt.getDate() !== day) return null;
+    return localIso(dt);
+  }
+  return null;
+};
+
+/**
+ * "Start Month (approx.)" → a day offset from project start.
+ * Accepts: month position (3 = month 3), Excel serial, or text date "1-Sep-26".
+ * Returns offset + optional ISO date of the parsed start.
+ */
+const parseStartOffset = (raw: string, refYear?: number): { off: number; note: string | null; date: string | null } => {
+  const t = raw.trim();
+  if (!t) return { off: 0, note: null, date: null };
+  // Try text date first
+  const iso = parseStartDate(t, refYear);
+  if (iso) return { off: 0, note: null, date: iso };
+  // Numeric: month position or Excel serial
   const n = Number(t);
-  if (Number.isNaN(n)) return { off: 0, note: `Start month "${t}" not a number — kept at project start` };
-  if (n >= 20000) return { off: 0, note: `Start "${t}" looks like the date ${excelSerialToISO(n)}, not a month position — kept at project start` };
-  return { off: Math.max(0, Math.round((n - 1) * 30)), note: null };
+  if (!Number.isNaN(n)) {
+    if (n >= 20000) return { off: 0, note: `Start "${t}" looks like serial — use text date format instead`, date: null };
+    return { off: Math.max(0, Math.round((n - 1) * 30)), note: null, date: null };
+  }
+  return { off: 0, note: `Start "${t}" not parseable — kept at project start`, date: null };
 };
 
 /** Header cell → role. Loose matching: the client sheet renames columns often. */
-function roleOf(header: string): 'num' | 'name' | 'dur' | 'dep' | 'status' | 'rem' | 'off' | 'planend' | null {
+function roleOf(header: string): 'num' | 'name' | 'dur' | 'dep' | 'status' | 'rem' | 'off' | 'planend' | 'projstart' | null {
   const h = header.toLowerCase();
   if (/start/.test(h) && /month/.test(h)) return 'off';
+  if (/project\s*start|plan\s*start|start\s*date/i.test(h)) return 'projstart';
+  if (/^start$/i.test(h)) return 'off';
+  if (/^end$/i.test(h)) return 'planend';
   if (/sr|task|no\.?\s*$/.test(h) && !/descript/.test(h)) return 'num';
   if (/activity|descript|work\s?scope|^name$|phase/.test(h)) return 'name';
   if (/duration|dur/.test(h)) return 'dur';
   if (/depend|predecess|pred/.test(h)) return 'dep';
+  if (/float|slack/.test(h)) return 'float';
   if (/status/.test(h)) return 'status';
   if (/remark|note/.test(h)) return 'rem';
   if (/plan\s*end/.test(h)) return 'planend';
@@ -67,18 +114,68 @@ function roleOf(header: string): 'num' | 'name' | 'dur' | 'dep' | 'status' | 're
 
 /**
  * Find the header row (within the first 12 rows) that names both a task-number
- * column and a description column. Returns the row index + column indices by role.
+ * column and a description column. Also picks up any project-start date cell
+ * in the rows above the header (row 0 "Project Start: 2026-05-12" style, or
+ * a "Project Start" / "Plan start" column whose first data-row value is a date,
+ * or a bare date cell in the first few rows).
+ * Returns the row index + column indices by role + optional project-start ISO.
  */
-function findHeader(grid: string[][]): { roles: Record<string, number>; row: number } | null {
+function findHeader(grid: string[][]): { roles: Record<string, number>; row: number; projStart: string | null } | null {
+  let projStart: string | null = null;
+  const projStartLabel = /project\s*start|plan\s*start|start\s*date/i;
+
+  // Scan for the header row first so we know how far down to look for projStart.
+  let headerRow = -1;
   for (let r = 0; r < Math.min(25, grid.length); r += 1) {
     const roles: Record<string, number> = {};
     grid[r].forEach((cell, c) => {
       const role = roleOf(String(cell ?? '').trim());
       if (role && !(role in roles)) roles[role] = c;
     });
-    if ('num' in roles && 'name' in roles) return { roles, row: r };
+    if ('num' in roles && 'name' in roles) { headerRow = r; break; }
   }
-  return null;
+  if (headerRow < 0) return null;
+
+  // Scan rows from top through the header row for a project-start date.
+  // The label may appear above, beside, or below the header block.
+  for (let r = 0; r < Math.min(headerRow + 5, grid.length) && !projStart; r += 1) {
+    const row = grid[r];
+    for (let c = 0; c < row.length; c += 1) {
+      if (projStartLabel.test(String(row[c] ?? '').trim())) {
+        for (let c2 = 0; c2 < row.length; c2 += 1) {
+          if (c2 === c) continue;
+          const d = tryParseDate(row[c2]);
+          if (d) {
+            const iso = localIso(d);
+            const yr = Number(iso.slice(0, 4));
+            if (yr >= 1990 && yr <= 2040) { projStart = iso; break; }
+          }
+        }
+        if (projStart) break;
+      }
+    }
+    if (!projStart && r + 1 < grid.length) {
+      const hasLabel = row.some((cellVal) => projStartLabel.test(String(cellVal ?? '').trim()));
+      if (hasLabel) {
+        const nextRow = grid[r + 1];
+        for (const cellVal of nextRow) {
+          const d = tryParseDate(cellVal);
+          if (d) {
+            const iso = localIso(d);
+            const yr = Number(iso.slice(0, 4));
+            if (yr >= 1990 && yr <= 2040) { projStart = iso; break; }
+          }
+        }
+      }
+    }
+  }
+
+  const roles: Record<string, number> = {};
+  grid[headerRow].forEach((cell, c) => {
+    const role = roleOf(String(cell ?? '').trim());
+    if (role && !(role in roles)) roles[role] = c;
+  });
+  return { roles, row: headerRow, projStart };
 }
 
 const cell = (row: string[], idx: number): string => (idx < 0 ? '' : String(row[idx] ?? '').trim());
@@ -103,20 +200,26 @@ export function importScheduleGrid(grid: string[][]): ImportResult {
       .slice(0, 5)
       .join('  //  ');
     skipped.push(`No header row with task numbers + descriptions found. First lines: ${preview || '(sheet is empty)'}`);
-    return { roots: [], phases: 0, tasks: 0, skipped };
+    return { roots: [], phases: 0, tasks: 0, skipped, projStart: null };
   }
-  const { roles, row: headerRow } = found;
+  const { roles, row: headerRow, projStart } = found;
   const col = (role: string): number => (role in roles ? roles[role] : -1);
 
   const byNum = new Map<string, PTask>();
   const roots: PTask[] = [];
 
-  const addNode = (num: string, name: string, dur: number, depRaw: string, status: string, rem: string, off: number, peRaw: string): void => {
+  interface PendingNode {
+    node: PTask;
+    startDate: string | null;
+  }
+  const pending: PendingNode[] = [];
+
+  const addNode = (num: string, name: string, dur: number, depRaw: string, status: string, rem: string, off: number, peRaw: string, startIso: string | null): void => {
     const node = newTask(name, dur, statusToPct(status));
     node.rem = rem;
-    if (off > 0) node.off = off;
+    if (off > 0 && !startIso) node.off = off;
     const peDate = tryParseDate(peRaw);
-    if (peDate) node.pe = peDate.toISOString().slice(0, 10);
+    if (peDate) node.pe = localIso(peDate);
     byNum.set(num, node);
     const parentNum = num.includes('.') ? num.slice(0, num.lastIndexOf('.')) : null;
     if (parentNum) {
@@ -136,11 +239,19 @@ export function importScheduleGrid(grid: string[][]): ImportResult {
     node.pred = depKeys(depRaw)
       .map((k) => byNum.get(k)?.id)
       .filter((x): x is number => x !== undefined && x !== node.id);
+    pending.push({ node, startDate: startIso });
   };
 
   let phases = 0;
   let tasks = 0;
   let noDur = 0;
+
+  // Collect parsed start dates to derive the project start (earliest date).
+  const parsedDates: string[] = [];
+  if (projStart) parsedDates.push(projStart);
+  // Reference year: from project start, or current year. Used to resolve
+  // "00" year in text dates like "10-Jan-00" → "10-Jan-2026".
+  const refYear = Number((projStart || '').slice(0, 4)) || new Date().getFullYear();
 
   for (let r = headerRow + 1; r < grid.length; r += 1) {
     const row = grid[r] ?? [];
@@ -161,15 +272,40 @@ export function importScheduleGrid(grid: string[][]): ImportResult {
     const dur = Math.max(1, Math.round(rawDur || 1));
 
     const startCol = cell(row, col('off'));
-    const offRes = parseStartOffset(startCol);
+    const offRes = parseStartOffset(startCol, refYear);
+    if (offRes.date) parsedDates.push(offRes.date);
     if (offRes.note) skipped.push(`Row ${num}: ${offRes.note}`);
 
-    addNode(cleanNum(num), name, dur, cell(row, col('dep')), cell(row, col('status')), cell(row, col('rem')), offRes.off, cell(row, col('planend')));
+    // Parse "Finish Month" date column — same "d-Mmm-yy" format as start,
+    // but also accept Excel serial / ISO for backward compatibility.
+    const finishRaw = cell(row, col('planend'));
+    const peTry = parseStartDate(finishRaw, refYear);
+    const peIso = peTry || (tryParseDate(finishRaw) ? localIso(tryParseDate(finishRaw)!) : '');
+    addNode(cleanNum(num), name, dur, cell(row, col('dep')), cell(row, col('status')), cell(row, col('rem')), offRes.off, peIso, offRes.date);
     if (isPhaseNum) phases += 1;
     else tasks += 1;
   }
 
   if (noDur > 0) skipped.push(`${noDur} row(s) had no duration — defaulted to 1 day`);
 
-  return { roots, phases, tasks, skipped };
+  // Earliest parsed date becomes the project start so offsets are relative to reality.
+  const earliest = parsedDates.length > 0
+    ? parsedDates.slice().sort().slice(0, 1)[0]
+    : null;
+  const finalProjStart = projStart || earliest;
+
+  // Second pass: compute day-offsets for nodes whose Start Month parsed as a date.
+  if (finalProjStart) {
+    const [pY, pM, pD] = finalProjStart.split('-').map(Number);
+    const p0 = Date.UTC(pY, pM - 1, pD);
+    for (const p of pending) {
+      if (p.startDate) {
+        const [y, m, d] = p.startDate.split('-').map(Number);
+        const ms = Date.UTC(y, m - 1, d);
+        p.node.off = Math.max(0, Math.round((ms - p0) / 86400000));
+      }
+    }
+  }
+
+  return { roots, phases, tasks, skipped, projStart: finalProjStart };
 }

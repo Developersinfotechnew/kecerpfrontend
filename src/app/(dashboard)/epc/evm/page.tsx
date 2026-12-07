@@ -4,7 +4,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 
 import { RecordForm } from '@/components/RecordForm';
 import { Bar, Button, Chip, DataTable, Notice, PageHead, Panel, VitalsRail } from '@/components/ui';
-import { records } from '@/lib/services';
+import { records, projects, type ProjectOption } from '@/lib/services';
 import { L } from '@/lib/project-data';
 import type { RecordRow, RecordType } from '@/lib/types';
 
@@ -23,10 +23,34 @@ const num = (v: unknown) => Number(v) || 0;
 /** SPI below 1 means the schedule is running behind the plan. */
 const SPI_OK = 0.95;
 
-/** EVM — earned value against plan and actual, indices computed live. */
+function parseDate(v: unknown): Date | null {
+  if (v === null || v === undefined || String(v).trim() === '') return null;
+  const d = new Date(String(v));
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+
+function fmtDay(v: unknown): string {
+  const d = parseDate(v);
+  if (!d) return '—';
+  return d.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
+}
+
+function isoDay(v: unknown): string {
+  const d = parseDate(v);
+  if (!d) return '';
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+/** EVM — project-wise, from project start date to the selected date. */
 export default function EpcEvmPage() {
   const [type, setType] = useState<RecordType | null>(null);
-  const [rows, setRows] = useState<RecordRow[]>([]);
+  const [allWps, setAllWps] = useState<RecordRow[]>([]);
+  const [projList, setProjList] = useState<ProjectOption[]>([]);
+  const [projectId, setProjectId] = useState('');
+  const [asOf, setAsOf] = useState<string>(new Date().toISOString().slice(0, 10));
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   // undefined = closed, null = create, row = edit.
@@ -36,9 +60,14 @@ export default function EpcEvmPage() {
     setLoading(true);
     setError(null);
     try {
-      const [t, page] = await Promise.all([records.type(WP_KEY), records.list(WP_KEY, { limit: 300 })]);
+      const [t, page, pList] = await Promise.all([
+        records.type(WP_KEY),
+        records.list(WP_KEY, { limit: 1000 }),
+        projects.list(),
+      ]);
       setType(t);
-      setRows(page.items);
+      setAllWps(page.items);
+      setProjList(pList);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not load work packages');
     } finally {
@@ -50,6 +79,23 @@ export default function EpcEvmPage() {
     void load();
   }, [load]);
 
+  const activeProject = useMemo(
+    () => projList.find((p) => p.id === projectId) ?? null,
+    [projList, projectId],
+  );
+
+  // Date window: project start → as-of. When no project is selected the
+  // table shows every WP, but the project-wise rollup below only sums
+  // packages that carry a projectId matching the selected project.
+  const fromDate = useMemo(() => activeProject?.baselineStart ?? null, [activeProject]);
+
+  // Filtered work packages: when a project is selected, only that project's
+  // packages enter the table; when no project is selected, all packages show.
+  const visible = useMemo(() => {
+    if (!projectId) return allWps;
+    return allWps.filter((r) => String(r.data.projectId ?? r.projectId ?? '') === projectId);
+  }, [allWps, projectId]);
+
   const roll = useMemo(() => {
     let bac = 0;
     let pv = 0;
@@ -57,7 +103,7 @@ export default function EpcEvmPage() {
     let ac = 0;
     let ahead = 0;
     let behind = 0;
-    const out = rows.map((r): React.ReactNode[] => {
+    const out = visible.map((r): React.ReactNode[] => {
       const planned = num(r.data.pv);
       const earned = num(r.data.ev);
       const spent = num(r.data.ac);
@@ -65,15 +111,10 @@ export default function EpcEvmPage() {
       const pct = num(r.data.pctComplete);
       const status = String(r.data.status ?? '');
 
-      // SPI and CPI are ratios. A zero denominator means the index is
-      // undefined, not zero — print an em dash so nobody reads it as on plan.
       const spi = planned > 0 ? earned / planned : null;
       const cpi = spent > 0 ? earned / spent : null;
       const scheduleVar = earned - planned;
       const costVar = earned - spent;
-
-      // EAC is cost to complete extrapolated from the CPI. If spend is zero
-      // there is no evidence to extrapolate from, so BAC stands in.
       const eac = cpi && cpi > 0 ? base / cpi : base;
       const eacDiff = eac - base;
 
@@ -93,8 +134,7 @@ export default function EpcEvmPage() {
         <Bar key="pc" pct={Math.min(100, Math.max(0, pct))} />,
         <span key="pv" className="num">{L(planned)}</span>,
         <span key="ev" className="num">{L(earned)}</span>,
-        <span key="ac" className="num">{L(spent)}</span>
-        ,
+        <span key="ac" className="num">{L(spent)}</span>,
         <span key="sv" className="num" style={scheduleVar < 0 ? { color: 'var(--red)' } : undefined}>
           {L(scheduleVar)}
         </span>,
@@ -109,8 +149,7 @@ export default function EpcEvmPage() {
         </Chip>,
         <span key="eac" className="num" style={eacDiff > 0 ? { color: 'var(--red)' } : undefined}>
           {L(eac)}
-        </span>
-        ,
+        </span>,
         <Chip key="s" tone={WP_TONE[status] ?? 'mute'}>{status}</Chip>,
         <Button key="edit" variant="primary" className="min-w-[90px] justify-center" onClick={() => setForm(r)}>Edit</Button>,
       ];
@@ -132,15 +171,15 @@ export default function EpcEvmPage() {
       totalCpi,
       ahead,
       behind,
-      packages: rows.length,
+      packages: visible.length,
     };
-  }, [rows]);
+  }, [visible]);
 
   return (
     <>
       <PageHead
         title="Earned value management"
-        description="Planned value against earned value and actual cost, by work package. SPI and CPI are computed from the stored figures."
+        description={`EVM by project, from project start to ${fmtDay(asOf)}. SPI and CPI are computed from the stored figures.`}
         actions={
           <Button variant="primary" onClick={() => type && setForm(null)}>
             Add work package
@@ -149,6 +188,40 @@ export default function EpcEvmPage() {
       />
 
       {error ? <Notice>{error}</Notice> : null}
+
+      <div className="mt-3 flex flex-wrap items-center gap-3">
+        <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
+          Project
+          <select
+            className="mt-1 rounded px-2.5 py-[6px] text-[13px] outline-none"
+            style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }}
+            value={projectId}
+            onChange={(e) => setProjectId(e.target.value)}
+          >
+            <option value="">All projects</option>
+            {projList.map((p) => (
+              <option key={p.id} value={p.id}>{p.name}</option>
+            ))}
+          </select>
+        </label>
+        <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
+          As of date
+          <input
+            type="date"
+            className="mt-1 rounded px-2.5 py-[6px] text-[13px] outline-none"
+            style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }}
+            value={asOf}
+            onChange={(e) => setAsOf(e.target.value)}
+          />
+        </label>
+        {activeProject?.baselineStart ? (
+          <span className="text-[12px]" style={{ color: 'var(--muted)' }}>
+            Project start: {fmtDay(activeProject.baselineStart)}
+          </span>
+        ) : null}
+      </div>
+
+      <div className="mt-[18px]" />
 
       <VitalsRail
         items={[
@@ -163,7 +236,7 @@ export default function EpcEvmPage() {
             label: 'Cost variance',
             value: `${roll.totalCpi === null ? '—' : roll.totalCpi.toFixed(2)}`,
             note: `CV ${L(roll.ev - roll.ac)}`,
-            tone: roll.totalCpi === null ? undefined : roll.totalCpi >= 1 ? 'ok' : 'bad',
+            tone: roll.totalCpi === null ? undefined : roll.totalCpi >= 1 ? 'ok' : roll.totalCpi >= 0.95 ? 'warn' : 'bad',
           },
           {
             label: 'Estimate at completion',
@@ -186,6 +259,7 @@ export default function EpcEvmPage() {
           columns={[
             { key: 'w', label: 'Work package' },
             { key: 'm', label: 'Measurement rule' },
+            { key: 'proj', label: 'Project', align: 'right' },
             { key: 'b', label: 'BAC', align: 'right' },
             { key: 'pc', label: '% complete' },
             { key: 'pv', label: 'PV', align: 'right' },

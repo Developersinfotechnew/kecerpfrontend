@@ -53,7 +53,7 @@ function Card({
   );
 }
 
-const fmt = (d: Date): string => d.toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: '2-digit' });
+const fmt = (d: Date): string => `${d.getUTCFullYear()}-${String(d.getUTCMonth()+1).padStart(2,'0')}-${String(d.getUTCDate()).padStart(2,'0')}`;
 const st = (pct: number): string => (pct >= 100 ? 'done' : pct > 0 ? 'prog' : 'todo');
 
 /** L1 column labels for the width adjuster (client spec 7). Index = th order. */
@@ -78,8 +78,15 @@ export default function ProjectPlannerPage(): React.JSX.Element {
 
   const [roots, setRoots] = useState<PTask[]>([]);
   const [rev, setRev] = useState(0);
-  const [startDate, setStartDate] = useState('');
+  const [startDate, _setStartDateRaw] = useState('');
   const [dw, setDw] = useState(12);
+
+  const safeStartDate = (v: string): void => {
+    if (!v) { _setStartDateRaw(''); return; }
+    if (/^\d{4}-\d{2}-\d{2}$/.test(v)) { _setStartDateRaw(v); return; }
+    const m = v.match(/^(\d{2})[-\/](\d{2})[-\/](\d{4})$/);
+    if (m) { _setStartDateRaw(`${m[3]}-${m[2]}-${m[1]}`); return; }
+  };
   const [criticalOn, setCriticalOn] = useState(true);
   const [sel, setSel] = useState(0);
   /** 'l1' = the client schedule-table format (Task / Descriptions / … / Remarks); 'gantt' = the chart view. */
@@ -214,7 +221,7 @@ export default function ProjectPlannerPage(): React.JSX.Element {
           // project-date seed has no startDate and must keep the project's
           // own start, not reset to the blank (today) fallback.
           const savedStart = String(latest.data.startDate ?? '');
-          if (savedStart) setStartDate(savedStart);
+          if (savedStart) safeStartDate(savedStart);
           setPlanName(String(latest.data.name ?? 'Plan'));
           setPlanRowId(latest.id);
           setApprovedBy(latest.data.status === 'approved' ? String(latest.data.approvedBy ?? 'approved') : null);
@@ -284,7 +291,7 @@ export default function ProjectPlannerPage(): React.JSX.Element {
   useEffect(() => {
     if (!curProject) return;
     const iso = curProject.startDate ? String(curProject.startDate).slice(0, 10) : '';
-    if (iso) setStartDate(iso);
+    if (iso) safeStartDate(iso);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [projectId, curProject?.startDate]);
 
@@ -308,7 +315,7 @@ export default function ProjectPlannerPage(): React.JSX.Element {
       // Same rule as the auto-load: a row with a blank start keeps the
       // current (project-seeded) start instead of resetting to blank.
       const openStart = String(row.data.startDate ?? '');
-      if (openStart) setStartDate(openStart);
+      if (openStart) safeStartDate(openStart);
       setPlanName(String(row.data.name ?? 'Plan'));
       setPlanRowId(row.id);
       setSel(0);
@@ -341,7 +348,7 @@ export default function ProjectPlannerPage(): React.JSX.Element {
       }
       // The register's startDate is required. The engine treats a blank
       // start as "today", so a plan that never set one still saves.
-      const today = new Date().toISOString().slice(0, 10);
+      const today = `${new Date().getFullYear()}-${String(new Date().getMonth()+1).padStart(2,'0')}-${String(new Date().getDate()).padStart(2,'0')}`;
       const body: Record<string, unknown> = {
         data: {
           name: planName,
@@ -466,7 +473,7 @@ export default function ProjectPlannerPage(): React.JSX.Element {
     const planJson = serialize(roots);
     if (lastMirror.current.project === projectId && lastMirror.current.plan === planJson) return;
     try {
-      const iso = (d: Date): string => d.toISOString().slice(0, 10);
+      const iso = (d: Date): string => `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
       // One row per plan task: WBS code from the engine walk, parent link
       // by the parent's code, predecessors as codes, baseline dates and
       // critical flag from the CPM result.
@@ -632,6 +639,12 @@ export default function ProjectPlannerPage(): React.JSX.Element {
         say(`Import found no tasks. ${res2.skipped.slice(0, 3).join(' ') || 'Header needs a Task-number column and a Descriptions column.'}`, 'err');
         return;
       }
+      // Imported sheet carries its own project start — use it so the plan
+      // anchors to the sheet date, not to today. Only overwrite when the
+      // import actually found a date; a blank result means the tab (e.g. L2)
+      // has no project-start cell, and the current startDate (from L1 or the
+      // register) must be preserved.
+      if (res2.projStart) safeStartDate(res2.projStart);
       setRoots(res2.roots);
       setPlanRowId(null);
       pendingCreate.current = true;
@@ -656,7 +669,8 @@ export default function ProjectPlannerPage(): React.JSX.Element {
       const detail =
         res2.phases && res2.tasks ? ` (${res2.phases} phase row${res2.phases === 1 ? '' : 's'} + ${res2.tasks} task row${res2.tasks === 1 ? '' : 's'})` : '';
       const warns = res2.skipped.length ? ` · ${res2.skipped.length} row${res2.skipped.length > 1 ? 's' : ''} with a note: ${res2.skipped.slice(0, 3).join(' · ')}` : '';
-      say(`Imported ${rows} row${rows === 1 ? '' : 's'} into the schedule from ${file.name}${detail}.${warns}`, warns ? 'warn' : 'ok');
+      const diag = res2.projStart ? ` Project start: ${res2.projStart}` : ' (no project start detected)';
+      say(`Imported ${rows} row${rows === 1 ? '' : 's'} into the schedule from ${file.name}${detail}.${warns}${diag}`, warns ? 'warn' : 'ok');
       setSaveState('saving');
       bump();
     } catch (err) {
@@ -1218,7 +1232,7 @@ export default function ProjectPlannerPage(): React.JSX.Element {
             </span>
           ) : null}
           <label>
-            Project start <input type="date" value={startDate} onChange={(e) => setStartDate(e.target.value)} />
+            Project start <input type="date" value={startDate} onChange={(e) => safeStartDate(e.target.value)} />
           </label>
           {view === 'gantt' ? (
             <>
