@@ -71,7 +71,7 @@ function maskAcct(raw: unknown): string {
   return s.length <= 4 ? s : `•••• ${s.slice(-4)}`;
 }
 
-export default function PmcBankDetailsPage() {
+export default function BackofficeBankDetailsPage() {
   const [rows, setRows] = useState<RecordRow[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);

@@ -40,7 +40,7 @@ const DOCS: DocSpec[] = [
   { key: 'moaStatus', label: 'Memorandum of assoc.', verify: 'moaVerify' },
 ];
 
-export default function PmcOrgKycPage() {
+export default function BackofficeOrgKycPage() {
   const [rows, setRows] = useState<RecordRow[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);

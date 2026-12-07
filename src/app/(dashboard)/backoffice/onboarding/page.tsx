@@ -22,7 +22,7 @@ function chipTone(ready: boolean): 'ok' | 'warn' {
   return ready ? 'ok' : 'warn';
 }
 
-export default function PmcOnboardingPage() {
+export default function BackofficeOnboardingPage() {
   const [rows, setRows] = useState<RecordRow[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);

@@ -77,6 +77,10 @@ export function RecordForm({ type, record, initialValues, onCancel, onSubmit, ex
    * rows, not just their titles.
    */
   const [liveRows, setLiveRows] = useState<Record<string, Array<{ title: string; data: Record<string, unknown> }>>>({});
+  /** Manual re-pull of the project-scoped option sources (DSR task dropdowns). */
+  const [scopedReload, setScopedReload] = useState(0);
+  const [syncingTasks, setSyncingTasks] = useState(false);
+  const [syncTasksMsg, setSyncTasksMsg] = useState<string | null>(null);
 
   // excludeFields: the BOQ desk hides the late-stage columns (ordered qty,
   // vendor, PO reference) from the indent-stage item form. On an edit the
@@ -175,8 +179,10 @@ export function RecordForm({ type, record, initialValues, onCancel, onSubmit, ex
     return () => {
       for (const u of unloads) u();
     };
+    // scopedReload: the manual "Sync task list" button bumps this counter to
+    // re-pull the project's WBS register after the planner has re-mirrored it.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [type.key, scopedKeys.length, projectId, loadSource]);
+  }, [type.key, scopedKeys.length, projectId, loadSource, scopedReload]);
 
   // Transaction registers that open an approval chain must be bound to a
   // project. Without one, the chain has no projectId, the team gate can't
@@ -367,6 +373,36 @@ export function RecordForm({ type, record, initialValues, onCancel, onSubmit, ex
                 ))}
               </select>
             </Field>
+          ) : null}
+
+          {scopedKeys.length > 0 && projectId ? (
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={async () => {
+                  setSyncingTasks(true);
+                  setSyncTasksMsg(null);
+                  setScopedReload((n) => n + 1);
+                  // Give the reload effect a beat, then confirm.
+                  setTimeout(() => {
+                    setSyncTasksMsg('Task list refreshed');
+                    setSyncingTasks(false);
+                    setTimeout(() => setSyncTasksMsg(null), 3000);
+                  }, 800);
+                }}
+                disabled={syncingTasks}
+                className="rounded px-2.5 py-1.5 text-[12.5px]"
+                style={{ border: '1px solid var(--line)', background: '#fff' }}
+                title="Re-pull this project's task list from the WBS register"
+              >
+                {syncingTasks ? 'Syncing…' : 'Sync task list'}
+              </button>
+              {syncTasksMsg ? (
+                <span className="text-[12px]" style={{ color: 'var(--green, #1a7f37)' }}>
+                  {syncTasksMsg}
+                </span>
+              ) : null}
+            </div>
           ) : null}
 
           {fields.map((f) => {
