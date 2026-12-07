@@ -129,6 +129,9 @@ export default function ProjectPlannerPage(): React.JSX.Element {
   const pendingCreate = useRef(false);
   /** Last mirrored plan (project + serialized tree) — autosave dedupe. */
   const lastMirror = useRef<{ project: string | null; plan: string }>({ project: null, plan: '' });
+  /** Manual "Sync WBS" button state: busy + a short confirmation line. */
+  const [wbsSyncing, setWbsSyncing] = useState(false);
+  const [wbsSyncMsg, setWbsSyncMsg] = useState<string | null>(null);
   /** Clicking the Critical tasks card filters the table to critical tasks only (toggle). */
   const [critOnly, setCritOnly] = useState(false);
   /** Column-width overrides for the L1 table (client spec 7); null = panel closed. */
@@ -465,13 +468,13 @@ export default function ProjectPlannerPage(): React.JSX.Element {
    * row in place; a dropped task leaves its row untouched. Best-effort — a
    * failed mirror never fails the plan save.
    */
-  const syncWbs = async (): Promise<void> => {
+  const syncWbs = async (force = false): Promise<void> => {
     if (!projectId || !res) return;
     // The mirror is idempotent per plan: autosave fires on every edit, and
     // re-writing 300+ rows each time is wasted traffic with no effect.
     // Only mirror when the serialized plan or the project actually changed.
     const planJson = serialize(roots);
-    if (lastMirror.current.project === projectId && lastMirror.current.plan === planJson) return;
+    if (!force && lastMirror.current.project === projectId && lastMirror.current.plan === planJson) return;
     try {
       const iso = (d: Date): string => `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
       // One row per plan task: WBS code from the engine walk, parent link
@@ -1255,6 +1258,27 @@ export default function ProjectPlannerPage(): React.JSX.Element {
         <div className="tb-right">
           <button type="button" className="p" onClick={() => fileRef.current?.click()}>
             Import Excel
+          </button>
+          <button
+            type="button"
+            className="p"
+            onClick={async () => {
+              setWbsSyncing(true);
+              try {
+                await syncWbs(true);
+                setWbsSyncMsg('WBS register re-synced');
+                setTimeout(() => setWbsSyncMsg(null), 3000);
+              } catch {
+                setWbsSyncMsg('WBS re-sync failed');
+                setTimeout(() => setWbsSyncMsg(null), 4000);
+              } finally {
+                setWbsSyncing(false);
+              }
+            }}
+            disabled={!res || wbsSyncing}
+            title="Force re-mirror this plan into the WBS register (DSR task dropdowns)"
+          >
+            {wbsSyncMsg ?? (wbsSyncing ? 'Syncing…' : 'Sync WBS')}
           </button>
           <button type="button" className="p" onClick={() => downloadExcel()} disabled={!res} title="Excel-compatible .csv (opens in Excel)">
             Excel

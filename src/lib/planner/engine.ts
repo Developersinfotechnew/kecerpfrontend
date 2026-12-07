@@ -217,7 +217,7 @@ export function loadSample(): SamplePlan {
 
   const today = utcDay(`${new Date().getFullYear()}-${String(new Date().getMonth()+1).padStart(2,'0')}-${String(new Date().getDate()).padStart(2,'0')}`);
   const start = new Date(today.getTime() - 25 * DAY);
-  return start.toISOString().slice(0, 10);
+  return { roots, startDate: start.toISOString().slice(0, 10) };
 }
 
 /**
