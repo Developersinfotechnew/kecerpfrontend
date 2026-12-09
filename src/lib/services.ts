@@ -1235,3 +1235,98 @@ export const records = {
     return api(`/records/types/${id}`, { method: 'DELETE' });
   },
 };
+
+// ---------------------------------------------------------------------------
+// Head Office task assign
+//
+// The head-office work-item register: super admin and director assign tasks
+// to employees, the employee updates status and note, management watches.
+//
+//   GET   /admin/ho-tasks          the overview (?mine=1 narrows to the caller)
+//   GET   /admin/ho-tasks/users    the employee picker
+//   POST  /admin/ho-tasks          assign (ho-task:create)
+//   PATCH /admin/ho-tasks/:id      status / note (ho-task:update, ownership
+//                                  checked server side)
+// ---------------------------------------------------------------------------
+
+export type HoTaskStatus = 'open' | 'in_progress' | 'blocked' | 'completed';
+export type HoTaskCategory =
+  | 'operations'
+  | 'documentation'
+  | 'reporting'
+  | 'procurement'
+  | 'site-work'
+  | 'other';
+
+export interface HoTaskUserOption {
+  id: string;
+  name: string;
+  email: string;
+  role: string;
+}
+
+export interface HoTask {
+  id: string;
+  title: string;
+  description: string;
+  assignee: HoTaskUserOption;
+  assignedBy: { id: string; name: string };
+  category: HoTaskCategory;
+  project: { id: string; name: string } | null;
+  linkedRef: string;
+  progress: number;
+  dueDate: string | null;
+  priority: 'low' | 'medium' | 'high';
+  status: HoTaskStatus;
+  updateNote: string;
+  updatedAtBy: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export const hoTasks = {
+  async list(
+    params: {
+      status?: HoTaskStatus | '';
+      category?: HoTaskCategory | '';
+      projectId?: string;
+      assigneeId?: string;
+      search?: string;
+      mine?: boolean;
+    } = {},
+  ): Promise<HoTask[]> {
+    const qs = new URLSearchParams();
+    if (params.status) qs.set('status', params.status);
+    if (params.category) qs.set('category', params.category);
+    if (params.projectId) qs.set('projectId', params.projectId);
+    if (params.assigneeId) qs.set('assignee', params.assigneeId);
+    if (params.search) qs.set('search', params.search);
+    if (params.mine) qs.set('mine', '1');
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return api<HoTask[]>(`/admin/ho-tasks${suffix}`);
+  },
+
+  async users(): Promise<HoTaskUserOption[]> {
+    return api<HoTaskUserOption[]>('/admin/ho-tasks/users');
+  },
+
+  async assign(body: {
+    title: string;
+    description: string;
+    assigneeId: string;
+    projectId?: string | null;
+    linkedRef?: string;
+    category?: HoTaskCategory;
+    dueDate?: string | null;
+    priority?: 'low' | 'medium' | 'high';
+  }): Promise<HoTask> {
+    return api<HoTask>('/admin/ho-tasks', { method: 'POST', body });
+  },
+
+  async update(
+    id: string,
+    body: { status?: HoTaskStatus; updateNote?: string; progress?: number; assigneeId?: string },
+  ): Promise<HoTask> {
+    return api<HoTask>(`/admin/ho-tasks/${id}`, { method: 'PATCH', body });
+  },
+};

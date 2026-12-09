@@ -1,0 +1,639 @@
+'use client';
+
+import { useCallback, useEffect, useMemo, useState } from 'react';
+
+import { useSession } from '@/app/session';
+import { Button, Bar, Chip, DataTable, Notice, PageHead, Panel, VitalsRail } from '@/components/ui';
+import { toast } from '@/components/toast';
+import {
+  hoTasks,
+  projects,
+  type HoTask,
+  type HoTaskCategory,
+  type HoTaskStatus,
+  type HoTaskUserOption,
+  type ProjectOption,
+} from '@/lib/services';
+
+/**
+ * Head Office — Task Assign.
+ *
+ * Super admin and director assign tasks to employees (`ho-task:create`).
+ * The employee updates status, progress and note on their own task
+ * (`ho-task:update`, ownership enforced server side); management sees the
+ * result on the same board. The list scope is role-based: the management
+ * roles get the whole board, everyone else only their own tasks — that is
+ * enforced in ho-task.routes.ts, the UI only hides controls.
+ */
+
+const STATUS_OPTIONS: { value: HoTaskStatus; label: string }[] = [
+  { value: 'open', label: 'Open' },
+  { value: 'in_progress', label: 'In progress' },
+  { value: 'blocked', label: 'Blocked' },
+  { value: 'completed', label: 'Completed' },
+];
+
+const CATEGORY_OPTIONS: { value: HoTaskCategory; label: string }[] = [
+  { value: 'operations', label: 'Operations' },
+  { value: 'documentation', label: 'Documentation' },
+  { value: 'reporting', label: 'Reporting' },
+  { value: 'procurement', label: 'Procurement' },
+  { value: 'site-work', label: 'Site work' },
+  { value: 'other', label: 'Other' },
+];
+
+const STATUS_TONE: Record<HoTaskStatus, 'ok' | 'info' | 'warn' | 'mute'> = {
+  open: 'mute',
+  in_progress: 'info',
+  blocked: 'warn',
+  completed: 'ok',
+};
+
+const PRIORITY_TONE: Record<HoTask['priority'], 'ok' | 'warn' | 'bad'> = {
+  low: 'ok',
+  medium: 'warn',
+  high: 'bad',
+};
+
+function fmtDate(iso: string | null): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '—';
+  return d.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
+}
+
+function fmtDateTime(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '—';
+  return d.toLocaleString('en-IN', {
+    day: '2-digit',
+    month: 'short',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+function isOverdue(t: HoTask): boolean {
+  if (t.status === 'completed' || !t.dueDate) return false;
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+  const due = new Date(t.dueDate);
+  return !Number.isNaN(due.getTime()) && due < today;
+}
+
+const inputCls = 'w-full rounded px-2.5 py-2 text-[13px]';
+const inputStyle = { border: '1px solid var(--line)', background: 'var(--panel)' } as const;
+
+export default function HeadOfficeTasksPage() {
+  const { user, can } = useSession();
+  const canAssign = can('ho-task:create');
+  const canUpdate = can('ho-task:update');
+
+  const [tasks, setTasks] = useState<HoTask[]>([]);
+  const [users, setUsers] = useState<HoTaskUserOption[]>([]);
+  const [projectOpts, setProjectOpts] = useState<ProjectOption[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  // Filters. Status / category / assignee / text run server side.
+  const [statusFilter, setStatusFilter] = useState<HoTaskStatus | ''>('');
+  const [categoryFilter, setCategoryFilter] = useState<HoTaskCategory | ''>('');
+  const [assigneeFilter, setAssigneeFilter] = useState('');
+  const [search, setSearch] = useState('');
+  const [searchInput, setSearchInput] = useState('');
+  const [mineOnly, setMineOnly] = useState(false);
+
+  // Assign form state.
+  const [title, setTitle] = useState('');
+  const [description, setDescription] = useState('');
+  const [assigneeId, setAssigneeId] = useState('');
+  const [projectId, setProjectId] = useState('');
+  const [linkedRef, setLinkedRef] = useState('');
+  const [category, setCategory] = useState<HoTaskCategory>('operations');
+  const [dueDate, setDueDate] = useState('');
+  const [priority, setPriority] = useState<'low' | 'medium' | 'high'>('medium');
+  const [assignBusy, setAssignBusy] = useState(false);
+
+  // Per-row update panel: the task id currently open in its Update slot.
+  const [updating, setUpdating] = useState<string | null>(null);
+  const [updateStatus, setUpdateStatus] = useState<HoTaskStatus>('open');
+  const [updateNote, setUpdateNote] = useState('');
+  const [updateProgress, setUpdateProgress] = useState(0);
+  const [updateBusy, setUpdateBusy] = useState(false);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const [list, picker] = await Promise.all([
+        hoTasks.list({
+          status: statusFilter,
+          category: categoryFilter,
+          assigneeId: assigneeFilter || undefined,
+          search: search || undefined,
+          mine: canAssign ? mineOnly : true,
+        }),
+        canAssign ? hoTasks.users() : Promise.resolve([] as HoTaskUserOption[]),
+      ]);
+      setTasks(list);
+      setUsers(picker);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not load tasks');
+    } finally {
+      setLoading(false);
+    }
+  }, [statusFilter, categoryFilter, assigneeFilter, search, mineOnly, canAssign]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  // The plant picker needs the project master list; it loads once, and only
+  // for users who get the assign panel at all.
+  useEffect(() => {
+    if (!canAssign) return;
+    let alive = true;
+    projects
+      .list()
+      .then((ps) => {
+        if (alive) setProjectOpts(ps);
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, [canAssign]);
+
+  const canEditTask = useCallback(
+    (t: HoTask) =>
+      canUpdate && (String(t.assignee.id) === user?.id || String(t.assignedBy.id) === user?.id),
+    [canUpdate, user],
+  );
+
+  const counts = useMemo(() => {
+    let open = 0;
+    let inProgress = 0;
+    let blocked = 0;
+    let completed = 0;
+    let overdue = 0;
+    for (const t of tasks) {
+      if (t.status === 'open') open += 1;
+      else if (t.status === 'in_progress') inProgress += 1;
+      else if (t.status === 'blocked') blocked += 1;
+      else if (t.status === 'completed') completed += 1;
+      if (isOverdue(t)) overdue += 1;
+    }
+    return { open, inProgress, blocked, completed, overdue };
+  }, [tasks]);
+
+  const pct =
+    counts.open + counts.inProgress + counts.blocked + counts.completed > 0
+      ? Math.round(
+          (counts.completed /
+            (counts.open + counts.inProgress + counts.blocked + counts.completed)) *
+            100,
+        )
+      : 0;
+
+  const onAssign = async () => {
+    if (!title.trim() || !description.trim() || !assigneeId) {
+      toast('Task, description and assignee are required', 'warn');
+      return;
+    }
+    setAssignBusy(true);
+    try {
+      await hoTasks.assign({
+        title: title.trim(),
+        description: description.trim(),
+        assigneeId,
+        projectId: projectId || null,
+        linkedRef: linkedRef.trim(),
+        category,
+        dueDate: dueDate || null,
+        priority,
+      });
+      setTitle('');
+      setDescription('');
+      setAssigneeId('');
+      setProjectId('');
+      setLinkedRef('');
+      setCategory('operations');
+      setDueDate('');
+      setPriority('medium');
+      toast('Task assigned', 'ok');
+      await load();
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Could not assign the task', 'warn');
+    } finally {
+      setAssignBusy(false);
+    }
+  };
+
+  const openUpdate = (t: HoTask) => {
+    setUpdating(t.id);
+    setUpdateStatus(t.status);
+    setUpdateNote(t.updateNote ?? '');
+    setUpdateProgress(t.progress ?? 0);
+  };
+
+  const saveUpdate = async (taskId: string) => {
+    setUpdateBusy(true);
+    try {
+      await hoTasks.update(taskId, {
+        status: updateStatus,
+        updateNote: updateNote,
+        progress: updateStatus === 'completed' ? 100 : updateProgress,
+      });
+      setUpdating(null);
+      toast('Task updated', 'ok');
+      await load();
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Could not update the task', 'warn');
+    } finally {
+      setUpdateBusy(false);
+    }
+  };
+
+  const submitSearch = () => setSearch(searchInput.trim());
+
+  const assigneesInList = useMemo(
+    () =>
+      Array.from(new Map(tasks.map((t) => [t.assignee.id, t.assignee])).values()).sort(
+        (a, b) => a.name.localeCompare(b.name),
+      ),
+    [tasks],
+  );
+
+  return (
+    <>
+      <PageHead
+        title="Task assign"
+        description="Head office work items. Super admin and director assign a task to an employee; the employee updates status, progress and note; management sees the result on the board."
+        actions={
+          canAssign ? (
+            <Button variant="primary" onClick={() => setMineOnly(!mineOnly)}>
+              {mineOnly ? 'All tasks' : 'My tasks'}
+            </Button>
+          ) : null
+        }
+      />
+
+      {error ? <Notice>{error}</Notice> : null}
+
+      <VitalsRail
+        items={[
+          { label: 'Open', value: String(counts.open) },
+          { label: 'In progress', value: String(counts.inProgress) },
+          {
+            label: 'Blocked',
+            value: String(counts.blocked),
+            tone: counts.blocked ? 'warn' : undefined,
+          },
+          {
+            label: 'Completed',
+            value: String(counts.completed),
+            unit: `${pct}%`,
+            pct,
+            tone: pct >= 60 ? 'ok' : 'warn',
+          },
+          {
+            label: 'Overdue',
+            value: String(counts.overdue),
+            tone: counts.overdue ? 'bad' : 'ok',
+            note: 'due before today',
+          },
+        ]}
+      />
+
+      {canAssign ? (
+        <Panel title="Assign a task" sub="Super admin or director only">
+          <div className="grid gap-3 md:grid-cols-2 lg:grid-cols-3">
+            <label className="block text-[11.5px]" style={{ color: 'var(--muted)' }}>
+              Task title
+              <input
+                value={title}
+                onChange={(e) => setTitle(e.target.value)}
+                placeholder="Short, one-line title"
+                maxLength={200}
+                className={`${inputCls} mt-1`}
+                style={inputStyle}
+              />
+            </label>
+            <label className="block text-[11.5px]" style={{ color: 'var(--muted)' }}>
+              Assign to
+              <select
+                value={assigneeId}
+                onChange={(e) => setAssigneeId(e.target.value)}
+                className={`${inputCls} mt-1`}
+                style={inputStyle}
+              >
+                <option value="">Select employee…</option>
+                {users.map((u) => (
+                  <option key={u.id} value={u.id}>
+                    {u.name} — {u.role}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="block text-[11.5px]" style={{ color: 'var(--muted)' }}>
+              Category
+              <select
+                value={category}
+                onChange={(e) => setCategory(e.target.value as HoTaskCategory)}
+                className={`${inputCls} mt-1`}
+                style={inputStyle}
+              >
+                {CATEGORY_OPTIONS.map((o) => (
+                  <option key={o.value} value={o.value}>
+                    {o.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="block text-[11.5px]" style={{ color: 'var(--muted)' }}>
+              Plant (optional)
+              <select
+                value={projectId}
+                onChange={(e) => setProjectId(e.target.value)}
+                className={`${inputCls} mt-1`}
+                style={inputStyle}
+              >
+                <option value="">Head office only</option>
+                {projectOpts.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.code} — {p.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="block text-[11.5px]" style={{ color: 'var(--muted)' }}>
+              Linked ref (register / drawing / document)
+              <input
+                value={linkedRef}
+                onChange={(e) => setLinkedRef(e.target.value)}
+                placeholder="e.g. BOQ-0042, DRG-HV-010"
+                maxLength={120}
+                className={`${inputCls} mt-1`}
+                style={inputStyle}
+              />
+            </label>
+            <div className="grid grid-cols-2 gap-3">
+              <label className="block text-[11.5px]" style={{ color: 'var(--muted)' }}>
+                Due date
+                <input
+                  type="date"
+                  value={dueDate}
+                  onChange={(e) => setDueDate(e.target.value)}
+                  className={`${inputCls} mt-1`}
+                  style={inputStyle}
+                />
+              </label>
+              <label className="block text-[11.5px]" style={{ color: 'var(--muted)' }}>
+                Priority
+                <select
+                  value={priority}
+                  onChange={(e) => setPriority(e.target.value as 'low' | 'medium' | 'high')}
+                  className={`${inputCls} mt-1`}
+                  style={inputStyle}
+                >
+                  <option value="low">Low</option>
+                  <option value="medium">Medium</option>
+                  <option value="high">High</option>
+                </select>
+              </label>
+            </div>
+            <label className="block text-[11.5px] md:col-span-2" style={{ color: 'var(--muted)' }}>
+              What is to be done, and to what finish?
+              <textarea
+                value={description}
+                onChange={(e) => setDescription(e.target.value)}
+                rows={2}
+                className={`${inputCls} mt-1`}
+                style={inputStyle}
+              />
+            </label>
+            <div className="flex items-end">
+              <Button variant="primary" disabled={assignBusy} onClick={() => void onAssign()}>
+                {assignBusy ? 'Assigning…' : 'Assign task'}
+              </Button>
+            </div>
+          </div>
+        </Panel>
+      ) : null}
+
+      <Panel
+        title={canAssign ? 'Tasks' : 'My tasks'}
+        sub={`${tasks.length} shown${loading ? ' · loading…' : ''}`}
+        bodyless
+        actions={
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              value={searchInput}
+              onChange={(e) => setSearchInput(e.target.value)}
+              onKeyDown={(e) => e.key === 'Enter' && submitSearch()}
+              placeholder="Search title, note, ref…"
+              className="rounded px-2.5 py-1.5 text-[12.5px] w-[190px]"
+              style={inputStyle}
+            />
+            <select
+              value={statusFilter}
+              onChange={(e) => setStatusFilter(e.target.value as HoTaskStatus | '')}
+              className="rounded px-2 py-1.5 text-[12.5px]"
+              style={inputStyle}
+            >
+              <option value="">All statuses</option>
+              {STATUS_OPTIONS.map((o) => (
+                <option key={o.value} value={o.value}>
+                  {o.label}
+                </option>
+              ))}
+            </select>
+            <select
+              value={categoryFilter}
+              onChange={(e) => setCategoryFilter(e.target.value as HoTaskCategory | '')}
+              className="rounded px-2 py-1.5 text-[12.5px]"
+              style={inputStyle}
+            >
+              <option value="">All categories</option>
+              {CATEGORY_OPTIONS.map((o) => (
+                <option key={o.value} value={o.value}>
+                  {o.label}
+                </option>
+              ))}
+            </select>
+            {canAssign ? (
+              <select
+                value={assigneeFilter}
+                onChange={(e) => setAssigneeFilter(e.target.value)}
+                className="rounded px-2 py-1.5 text-[12.5px]"
+                style={inputStyle}
+              >
+                <option value="">All employees</option>
+                {assigneesInList.map((u) => (
+                  <option key={u.id} value={u.id}>
+                    {u.name}
+                  </option>
+                ))}
+              </select>
+            ) : null}
+          </div>
+        }
+      >
+        <DataTable
+          columns={[
+            { key: 'title', label: 'Task' },
+            { key: 'assignee', label: 'Assignee' },
+            { key: 'by', label: 'Assigned by' },
+            { key: 'category', label: 'Category' },
+            { key: 'project', label: 'Plant / ref' },
+            { key: 'due', label: 'Due' },
+            { key: 'priority', label: 'Priority' },
+            { key: 'status', label: 'Status' },
+            { key: 'progress', label: 'Progress' },
+            { key: 'note', label: 'Latest update' },
+            { key: 'updated', label: 'Updated' },
+            { key: 'actions', label: '', align: 'right' },
+          ]}
+          rows={tasks.map((t) => [
+            <div key="title" className="pr-4 min-w-[220px]">
+              <div className="flex items-center gap-2 font-medium">
+                {t.title}
+                {isOverdue(t) ? <Chip tone="bad">overdue</Chip> : null}
+              </div>
+              <div className="text-[11.5px]" style={{ color: 'var(--muted)' }}>
+                {t.description}
+              </div>
+            </div>,
+            <div key="assignee" className="pr-3">
+              {t.assignee.name}
+              <div className="text-[11px]" style={{ color: 'var(--faint)' }}>
+                {t.assignee.role}
+              </div>
+            </div>,
+            <span key="by">{t.assignedByName}</span>,
+            <span key="category" className="text-[12px]" style={{ color: 'var(--muted)' }}>
+              {CATEGORY_OPTIONS.find((o) => o.value === t.category)?.label ?? t.category}
+            </span>,
+            <div key="project" className="pr-3">
+              {t.project ? (
+                <>{t.project.name}</>
+              ) : (
+                <span style={{ color: 'var(--faint)' }}>Head office</span>
+              )}
+              {t.linkedRef ? (
+                <div className="text-[11px]" style={{ color: 'var(--faint)' }}>
+                  ref: {t.linkedRef}
+                </div>
+              ) : null}
+            </div>,
+            <span key="due">{fmtDate(t.dueDate)}</span>,
+            <Chip key="priority" tone={PRIORITY_TONE[t.priority]}>
+              {t.priority}
+            </Chip>,
+            <div key="status">
+              <Chip tone={STATUS_TONE[t.status]}>
+                {STATUS_OPTIONS.find((o) => o.value === t.status)?.label ?? t.status}
+              </Chip>
+            </div>,
+            <div key="progress" className="pr-3 min-w-[90px]">
+              <Bar
+                pct={t.status === 'completed' ? 100 : t.progress ?? 0}
+                tone={
+                  t.status === 'blocked' ? 'bad' : t.progress >= 60 ? 'ok' : 'warn'
+                }
+              />
+              <div className="mt-0.5 text-[11px]" style={{ color: 'var(--faint)' }}>
+                {t.status === 'completed' ? 100 : (t.progress ?? 0)}%
+              </div>
+            </div>,
+            <div key="note" className="max-w-[280px] text-[12px]" style={{ color: 'var(--muted)' }}>
+              {t.updateNote ? (
+                <>
+                  {t.updateNote}
+                  {t.updatedAtBy ? (
+                    <span style={{ color: 'var(--faint)' }}> — {t.updatedAtBy}</span>
+                  ) : null}
+                </>
+              ) : (
+                '—'
+              )}
+            </div>,
+            <span key="updated" className="text-[11.5px]" style={{ color: 'var(--faint)' }}>
+              {fmtDateTime(t.updatedAt)}
+            </span>,
+            <div key="actions">
+              {canEditTask(t) ? (
+                <Button
+                  variant="small"
+                  onClick={() => (updating === t.id ? setUpdating(null) : openUpdate(t))}
+                >
+                  {updating === t.id ? 'Cancel' : 'Update'}
+                </Button>
+              ) : null}
+            </div>,
+          ])}
+        />
+
+        {tasks.map((t) =>
+          updating === t.id ? (
+            <div
+              key={t.id}
+              className="border-t px-4 py-3"
+              style={{ borderColor: 'var(--line-2)', background: 'var(--panel-2)' }}
+            >
+              <div className="mb-2 text-[12px] font-semibold" style={{ color: 'var(--muted)' }}>
+                Update “{t.title}” — {t.assignee.name}
+              </div>
+              <div className="flex flex-wrap items-end gap-3">
+                <label className="text-[11.5px]" style={{ color: 'var(--muted)' }}>
+                  Status
+                  <select
+                    value={updateStatus}
+                    onChange={(e) => setUpdateStatus(e.target.value as HoTaskStatus)}
+                    className="mt-1 block rounded px-2 py-1.5 text-[13px]"
+                    style={inputStyle}
+                  >
+                    {STATUS_OPTIONS.map((o) => (
+                      <option key={o.value} value={o.value}>
+                        {o.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="text-[11.5px]" style={{ color: 'var(--muted)' }}>
+                  Progress
+                  <input
+                    type="range"
+                    min={0}
+                    max={100}
+                    step={5}
+                    value={updateStatus === 'completed' ? 100 : updateProgress}
+                    disabled={updateStatus === 'completed'}
+                    onChange={(e) => setUpdateProgress(Number(e.target.value))}
+                    className="mt-1 block w-[160px]"
+                  />
+                </label>
+                <div className="text-[11.5px] w-[34px] text-right" style={{ color: 'var(--muted)' }}>
+                  {updateStatus === 'completed' ? 100 : updateProgress}%
+                </div>
+                <label className="grow text-[11.5px]" style={{ color: 'var(--muted)' }}>
+                  Update note
+                  <input
+                    value={updateNote}
+                    onChange={(e) => setUpdateNote(e.target.value)}
+                    placeholder="Where is it now?"
+                    className="mt-1 block min-w-[280px] rounded px-2.5 py-1.5 text-[13px]"
+                    style={inputStyle}
+                  />
+                </label>
+                <Button variant="primary" disabled={updateBusy} onClick={() => void saveUpdate(t.id)}>
+                  {updateBusy ? 'Saving…' : 'Save update'}
+                </Button>
+              </div>
+            </div>
+          ) : null,
+        )}
+      </Panel>
+    </>
+  );
+}
