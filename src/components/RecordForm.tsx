@@ -3,8 +3,19 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { projects as projectService, records, uploads as uploadService } from '@/lib/services';
+import { latestPlanJson } from '@/lib/planner/plan';
 import type { RecordField, RecordRow, RecordType } from '@/lib/types';
 import { Button } from '@/components/ui';
+
+/** The project planner's plan tasks, as table-cell options. */
+interface PlannerOptions {
+  /** The plan's root task names — a table row's main task. */
+  roots: string[];
+  /** Main task name -> the sub task names under it. */
+  children: Record<string, string[]>;
+  /** Every non-root task name, the sub-task list's dead-end fallback. */
+  fallback: string[];
+}
 
 /**
  * Create-or-edit form for one record, driven entirely by its type's fields.
@@ -32,6 +43,13 @@ interface RecordFormProps {
    */
   initialValues?: Record<string, unknown>;
   /**
+   * Open a create on a specific project (the DSR raise-requirement tab
+   * carries the report's own project into the purchase requirement). On an
+   * edit the record's project still wins; on a plain create this stays ''
+   * and the picker decides.
+   */
+  initialProjectId?: string;
+  /**
    * Field keys to leave off this form (the BOQ desk's item form hides the
    * late-stage columns — ordered qty, vendor, PO reference — which belong
    * to the RFQ / PO screens). Hidden fields still save: a value the form
@@ -50,7 +68,7 @@ interface RecordFormProps {
   onSubmit: (body: Record<string, unknown>) => Promise<void>;
 }
 
-export function RecordForm({ type, record, initialValues, onCancel, onSubmit, excludeFields, deriveFrom }: RecordFormProps) {
+export function RecordForm({ type, record, initialValues, initialProjectId, onCancel, onSubmit, excludeFields, deriveFrom }: RecordFormProps) {
   const [values, setValues] = useState<Record<string, unknown>>({});
   const [projectId, setProjectId] = useState<string>('');
   const [projects, setProjects] = useState<{ id: string; name: string }[]>([]);
@@ -184,6 +202,76 @@ export function RecordForm({ type, record, initialValues, onCancel, onSubmit, ex
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [type.key, scopedKeys.length, projectId, loadSource, scopedReload]);
 
+  // The DSR plan-tasks table: its task pickers read the project planner's
+  // plan JSON, not the WBS register — roots of the plan are the main
+  // tasks, each root's direct children are its sub tasks. Loaded for the
+  // record's project; the "Sync task list" button's scopedReload re-pulls
+  // it. No project picked or no plan saved for it = null, and the table's
+  // task cells show a hint instead of a dead dropdown.
+  const plannerTables = fields.filter(
+    (f) => f.type === 'table' && (f.tableColumnSpecs ?? []).some((s) => s.optionsFrom === 'planner'),
+  );
+  const [plannerTasks, setPlannerTasks] = useState<{
+    roots: string[];
+    children: Record<string, string[]>;
+    fallback: string[];
+  } | null>(null);
+
+  useEffect(() => {
+    if (plannerTables.length === 0) return;
+    let cancelled = false;
+    if (!projectId) {
+      setPlannerTasks(null);
+      return;
+    }
+    void (async () => {
+      try {
+        const page = await records.list('project_planner', { projectId, limit: 50 });
+        const json = latestPlanJson(page.items);
+        if (cancelled) return;
+        if (!json) {
+          setPlannerTasks(null);
+          return;
+        }
+        const nodes: Array<{ id: number; p: number | null; name: string }> = JSON.parse(json);
+        const byId = new Map<number, (typeof nodes)[number]>();
+        for (const n of nodes) byId.set(n.id, n);
+        const roots: string[] = [];
+        for (const n of nodes) {
+          const name = String(n.name ?? '').trim();
+          if (!name) continue;
+          if (n.p === null || !byId.has(n.p)) {
+            if (!roots.includes(name)) roots.push(name);
+          }
+        }
+        const rootSet = new Set(roots);
+        const children: Record<string, string[]> = {};
+        const fallback: string[] = [];
+        for (const n of nodes) {
+          const name = String(n.name ?? '').trim();
+          if (!name || n.p === null) continue;
+          const parent = byId.get(n.p);
+          const parentName = parent ? String(parent.name ?? '').trim() : '';
+          if (rootSet.has(parentName)) {
+            const list = (children[parentName] ??= []);
+            if (!list.includes(name)) list.push(name);
+          } else if (!fallback.includes(name)) {
+            // A task nested under a sub task: not a main level, so it is
+            // not in the roots list — the sub-cell fallback offers it.
+            fallback.push(name);
+          }
+        }
+        setPlannerTasks({ roots, children, fallback });
+      } catch {
+        if (!cancelled) setPlannerTasks(null);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [type.key, projectId, scopedReload, plannerTables.length]);
+
   // Transaction registers that open an approval chain must be bound to a
   // project. Without one, the chain has no projectId, the team gate can't
   // bind it to a plant, and it leaks into every approver's queue. For the
@@ -215,7 +303,7 @@ export function RecordForm({ type, record, initialValues, onCancel, onSubmit, ex
         }
       }
       setValues(initial);
-      setProjectId('');
+      setProjectId(initialProjectId ?? '');
     }
     setPending({});
     // fields is derived from type and is stable for a given type.
@@ -375,7 +463,7 @@ export function RecordForm({ type, record, initialValues, onCancel, onSubmit, ex
             </Field>
           ) : null}
 
-          {scopedKeys.length > 0 && projectId ? (
+          {(scopedKeys.length > 0 || plannerTables.length > 0) && projectId ? (
             <div className="flex items-center gap-2">
               <button
                 type="button"
@@ -393,7 +481,7 @@ export function RecordForm({ type, record, initialValues, onCancel, onSubmit, ex
                 disabled={syncingTasks}
                 className="rounded px-2.5 py-1.5 text-[12.5px]"
                 style={{ border: '1px solid var(--line)', background: '#fff' }}
-                title="Re-pull this project's task list from the WBS register"
+                title="Re-pull this project's task list from the planner and WBS register"
               >
                 {syncingTasks ? 'Syncing…' : 'Sync task list'}
               </button>
@@ -470,6 +558,7 @@ export function RecordForm({ type, record, initialValues, onCancel, onSubmit, ex
               <Input
                 field={{ ...shown, options: mergedOptions }}
                 value={values[f.key]}
+                planner={plannerTasks ?? undefined}
                 onChange={(v) => {
                   set(f.key, v);
                   // Derived fields (the BOQ line's amount / rate): fill from
@@ -588,6 +677,8 @@ interface InputProps {
   field: RecordField;
   value: unknown;
   onChange: (value: unknown) => void;
+  /** The project planner's plan tasks, for planner-fed table cells. */
+  planner?: PlannerOptions;
   /** Files chosen in this session but not yet uploaded: one for a `file`
    * field, a batch for a `files` field (the DSR's site photos). */
   pending?: File | File[];
@@ -608,6 +699,7 @@ function Input({
   field,
   value,
   onChange,
+  planner,
   pending,
   uploading,
   onPick,
@@ -696,6 +788,10 @@ function Input({
           columns={field.tableColumns ?? []}
           value={Array.isArray(value) ? (value as Array<Record<string, unknown>>) : []}
           onChange={(rows) => onChange(rows)}
+          specs={field.tableColumnSpecs}
+          planner={(field.tableColumnSpecs ?? []).some((s) => s.optionsFrom === 'planner')
+            ? (planner ?? { roots: [], children: {}, fallback: [] })
+            : undefined}
         />
       );
 
@@ -1151,15 +1247,24 @@ function FileInput({
  * per key; each cell is a free input so the same editor serves any table
  * (activities done, hindrances, or a future one). The value is an array of
  * row objects; add and remove rows in place.
+ *
+ * A field's tableColumnSpecs upgrades a cell from free text: a 'select'
+ * cell is an input fed by a datalist of the project planner's plan tasks
+ * (the main-task cell lists the plan's roots, the sub-task cell lists the
+ * picked main task's children), and a 'percent' cell is a 0-100 number.
  */
 function TableInput({
   columns,
   value,
   onChange,
+  specs,
+  planner,
 }: {
   columns: string[];
   value: Array<Record<string, unknown>>;
   onChange: (rows: Array<Record<string, unknown>>) => void;
+  specs?: NonNullable<RecordField['tableColumnSpecs']>;
+  planner?: PlannerOptions;
 }) {
   if (columns.length === 0) {
     return (
@@ -1168,9 +1273,65 @@ function TableInput({
       </p>
     );
   }
+  const specByKey = new Map((specs ?? []).map((s) => [s.key, s]));
 
-  function setCell(rowIdx: number, col: string, cell: string): void {
-    onChange(value.map((r, i) => (i === rowIdx ? { ...r, [col]: cell } : r)));
+  /** The options a planner cell lists: roots for a main-task cell, the
+   * children of the row's picked main task for a sub-task cell, and the
+   * whole non-root list as a dead-end fallback when the main task has no
+   * children yet. Every list ends with "Others": the engineer types the
+   * task name that is not in this project's plan yet. */
+  function cellOptions(col: string, row: Record<string, unknown>): string[] {
+    const spec = specByKey.get(col);
+    if (!spec || spec.type !== 'select' || !spec.optionsFrom) return [];
+    if (spec.optionsFrom !== 'planner' || !planner) return [];
+    let opts: string[];
+    if (spec.level === 'root') opts = planner.roots;
+    else {
+      // child level: follow the row's main task.
+      const parent = spec.parentCell ? String(row[spec.parentCell] ?? '') : '';
+      if (parent && (planner.children[parent] ?? []).length > 0) {
+        opts = planner.children[parent] ?? [];
+      } else if (parent) {
+        opts = planner.fallback;
+      } else {
+        opts = [];
+      }
+    }
+    return [...opts, 'Others'];
+  }
+
+  function setCell(rowIdx: number, col: string, cell: unknown): void {
+    const next = value.map((r, i) => (i === rowIdx ? { ...r, [col]: cell } : r));
+    // Linked planner cell: when the main task changes, the sub task picked
+    // against the old one is orphaned. Keep it only when it still lists in
+    // the new main task's children; otherwise clear it.
+    for (const s of specs ?? []) {
+      if (
+        s.type === 'select' &&
+        s.optionsFrom === 'planner' &&
+        s.parentCell === col &&
+        next[rowIdx]
+      ) {
+        const kept = String(next[rowIdx][s.key] ?? '');
+        if (kept && !cellOptions(s.key, { [col]: cell }).includes(kept)) {
+          next[rowIdx] = { ...next[rowIdx], [s.key]: '' };
+        }
+      }
+    }
+    // Quantity columns drive the % cell: with both on the row, % converts
+    // as actual / estimated × 100 (capped at 100). That converted number
+    // is what certifies the plan task when the report is approved.
+    if (col === 'qtyEstimated' || col === 'qtyActual') {
+      const est = Number(next[rowIdx]?.qtyEstimated);
+      const act = Number(next[rowIdx]?.qtyActual);
+      if (Number.isFinite(est) && est > 0 && Number.isFinite(act)) {
+        next[rowIdx] = {
+          ...next[rowIdx],
+          percentComplete: String(Math.min(100, Math.round((act / est) * 100))),
+        };
+      }
+    }
+    onChange(next);
   }
 
   function addRow(): void {
@@ -1183,6 +1344,44 @@ function TableInput({
     onChange(value.filter((_, i) => i !== rowIdx));
   }
 
+  // A spec'd table (the DSR plan tasks) stacks into one card per row: the
+  // task pickers read full-width, the quantity trio gets its own line. The
+  // five columns side by side would not fit the form panel, and a task
+  // picker that wide hid half of the screen behind its datalist.
+  if (specs && specs.length > 0) {
+    return (
+      <div>
+        <div className="flex flex-col gap-2">
+          {value.map((row, rowIdx) => (
+            <SpecRowCard
+              key={rowIdx}
+              index={rowIdx + 1}
+              row={row}
+              columns={columns}
+              specs={specs}
+              planner={planner}
+              onCell={(c, v) => setCell(rowIdx, c, v)}
+              onRemove={() => removeRow(rowIdx)}
+            />
+          ))}
+          <button
+            type="button"
+            onClick={addRow}
+            className="w-full rounded-md px-3 py-2 text-[12.5px] font-medium"
+            style={{ border: '1.5px dashed var(--line)', background: 'var(--panel-2, #f9faf8)', color: 'var(--ink)' }}
+          >
+            + Add task
+          </button>
+        </div>
+        {value.length === 0 ? (
+          <p className="mt-1.5 m-0 text-[11.5px]" style={{ color: 'var(--faint)' }}>
+            No tasks yet.
+          </p>
+        ) : null}
+      </div>
+    );
+  }
+
   return (
     <div>
       <div className="grid gap-1.5" style={{ gridTemplateColumns: `48px ${columns.map(() => '1fr').join(' ')} 32px` }}>
@@ -1193,7 +1392,7 @@ function TableInput({
             className="text-[10.5px] font-semibold uppercase tracking-wide"
             style={{ color: 'var(--muted)' }}
           >
-            {c.replace(/([A-Z])/g, ' $1').toLowerCase()}
+            {specByKey.get(c)?.label ?? c.replace(/([A-Z])/g, ' $1').toLowerCase()}
           </span>
         ))}
         <span />
@@ -1204,6 +1403,8 @@ function TableInput({
             index={rowIdx + 1}
             row={row}
             columns={columns}
+            specs={specs}
+            planner={planner}
             onCell={(c, v) => setCell(rowIdx, c, v)}
             onRemove={() => removeRow(rowIdx)}
           />
@@ -1229,33 +1430,280 @@ function TableInput({
   );
 }
 
-function TableRow({
+const TASK_CELL_CLASS = 'w-full rounded px-2 py-1.5 text-[12.5px]';
+
+/**
+ * One spec'd table row as a card (the DSR plan task): the task pickers are
+ * full-width selects, the quantity trio its own line. A select lists the
+ * planner's tasks plus "Others"; picking Others turns the cell into the
+ * engineer's own task name. A saved value that matches no option keeps its
+ * own option so an old typed name never vanishes from the form.
+ */
+function SpecRowCard({
   index,
   row,
   columns,
+  specs,
+  planner,
   onCell,
   onRemove,
 }: {
   index: number;
   row: Record<string, unknown>;
   columns: string[];
+  specs: NonNullable<RecordField['tableColumnSpecs']>;
+  planner?: PlannerOptions;
   onCell: (col: string, v: string) => void;
   onRemove: () => void;
 }) {
+  const specByKey = new Map(specs.map((s) => [s.key, s]));
+  const cellVal = (c: string): string =>
+    row[c] === undefined || row[c] === null ? '' : String(row[c]);
+
+  // The task pickers, the quantity inputs and the % read, in that order.
+  const selectCols = columns.filter((c) => specByKey.get(c)?.type === 'select');
+  const numberCols = columns.filter((c) => {
+    const t = specByKey.get(c)?.type;
+    return t === 'number' || t === 'percent';
+  });
+  const freeCols = columns.filter((c) => !specByKey.get(c) || specByKey.get(c)!.type === 'text');
+
+  /** The option list of a task cell: the planner tier the spec declares,
+   * "Others", and the saved value when it matches nothing (a name the
+   * engineer typed for an earlier report). */
+  function taskOptions(specKey: string): string[] {
+    const spec = specByKey.get(specKey);
+    if (!spec || spec.type !== 'select' || !planner) return ['Others'];
+    let opts: string[];
+    if (spec.level === 'root') opts = planner.roots;
+    else {
+      const parent = spec.parentCell ? cellVal(spec.parentCell) : '';
+      opts = parent ? (planner.children[parent] ?? []) : [];
+      if (opts.length === 0 && parent) opts = planner.fallback;
+    }
+    const list = [...opts, 'Others'];
+    const saved = cellVal(specKey);
+    if (saved && saved !== 'Others' && !list.includes(saved)) list.unshift(saved);
+    return list;
+  }
+
+  return (
+    <div
+      style={{ border: '1px solid var(--line)', background: 'var(--panel)', borderRadius: 6, padding: 10 }}
+    >
+      <div className="flex items-center justify-between" style={{ marginBottom: 8 }}>
+        <span className="text-[11px] font-semibold uppercase tracking-wide" style={{ color: 'var(--muted)' }}>
+          Task {index}
+        </span>
+        <button
+          type="button"
+          onClick={onRemove}
+          className="text-[15px] leading-none"
+          style={{ color: 'var(--muted)' }}
+          aria-label={`Remove task ${index}`}
+        >
+          ×
+        </button>
+      </div>
+
+      <div className="grid gap-2">
+        {selectCols.map((c) => {
+          const spec = specByKey.get(c)!;
+          const val = cellVal(c);
+          const label = spec.label ?? c;
+          if (val === 'Others') {
+            return (
+              <div key={c}>
+                <span className="mb-0.5 block text-[11px] font-medium" style={{ color: 'var(--muted)' }}>
+                  {label} (other)
+                </span>
+                <input
+                  value=""
+                  onChange={(e) => onCell(c, e.target.value)}
+                  placeholder="Type the task name…"
+                  className={TASK_CELL_CLASS}
+                  style={{ border: '1px solid var(--line)', background: '#fff' }}
+                />
+              </div>
+            );
+          }
+          return (
+            <div key={c}>
+              <span className="mb-0.5 block text-[11px] font-medium" style={{ color: 'var(--muted)' }}>
+                {label}
+                {planner ? null : (
+                  <span style={{ color: 'var(--faint)' }}> · save a plan first to pick</span>
+                )}
+              </span>
+              <select
+                value={val}
+                onChange={(e) => onCell(c, e.target.value)}
+                className={TASK_CELL_CLASS}
+                style={{ border: '1px solid var(--line)', background: '#fff' }}
+              >
+                <option value="">—</option>
+                {taskOptions(c).map((o) => (
+                  <option key={o} value={o}>{o}</option>
+                ))}
+              </select>
+            </div>
+          );
+        })}
+
+        {numberCols.length > 0 ? (
+          <div className="grid gap-2" style={{ gridTemplateColumns: `repeat(${Math.max(1, numberCols.length)}, 1fr)` }}>
+            {numberCols.map((c) => {
+              const spec = specByKey.get(c)!;
+              const isPct = spec.type === 'percent';
+              // The % cell converts itself from the quantity pair (capped at
+              // 100) — say so, so the engineer reads it as derived, not as
+              // a third number to type.
+              const auto = isPct && numberCols.includes('qtyEstimated') && numberCols.includes('qtyActual');
+              const est = Number(row.qtyEstimated);
+              const act = Number(row.qtyActual);
+              const derived = auto && Number.isFinite(est) && est > 0 && Number.isFinite(act);
+              return (
+                <div key={c}>
+                  <span className="mb-0.5 flex items-center gap-1 text-[11px] font-medium" style={{ color: 'var(--muted)' }}>
+                    {spec.label ?? c}
+                    {derived ? (
+                      <span className="rounded px-1 text-[10px]" style={{ background: 'var(--accent-soft, #eef1f7)', color: 'var(--accent)' }}>
+                        from qty
+                      </span>
+                    ) : null}
+                  </span>
+                  <input
+                    type="number"
+                    min={spec.min}
+                    max={spec.max}
+                    step={isPct ? '0.1' : '1'}
+                    value={cellVal(c)}
+                    onChange={(e) => onCell(c, e.target.value)}
+                    className={`${TASK_CELL_CLASS} num`}
+                    style={{ border: '1px solid var(--line)', background: '#fff', color: derived ? 'var(--accent)' : undefined }}
+                  />
+                </div>
+              );
+            })}
+          </div>
+        ) : null}
+
+        {freeCols.map((c) => (
+          <div key={c}>
+            <span className="mb-0.5 block text-[11px] font-medium" style={{ color: 'var(--muted)' }}>
+              {specByKey.get(c)?.label ?? c.replace(/([A-Z])/g, ' $1').toLowerCase()}
+            </span>
+            <input
+              value={cellVal(c)}
+              onChange={(e) => onCell(c, e.target.value)}
+              className={TASK_CELL_CLASS}
+              style={{ border: '1px solid var(--line)', background: '#fff' }}
+            />
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function TableRow({
+  index,
+  row,
+  columns,
+  onCell,
+  onRemove,
+  specs,
+  planner,
+}: {
+  index: number;
+  row: Record<string, unknown>;
+  columns: string[];
+  specs?: NonNullable<RecordField['tableColumnSpecs']>;
+  planner?: PlannerOptions;
+  onCell: (col: string, v: string) => void;
+  onRemove: () => void;
+}) {
+  const specByKey = new Map((specs ?? []).map((s) => [s.key, s]));
   return (
     <>
       <span className="num text-[11.5px]" style={{ color: 'var(--faint)', paddingTop: '4px' }}>
         {index}
       </span>
-      {columns.map((c) => (
-        <input
-          key={c}
-          value={row[c] === undefined || row[c] === null ? '' : String(row[c])}
-          onChange={(e) => onCell(c, e.target.value)}
-          className="rounded px-1.5 py-1 text-[12px]"
-          style={{ border: '1px solid var(--line)', background: 'var(--panel)' }}
-        />
-      ))}
+      {columns.map((c) => {
+        const spec = specByKey.get(c);
+        if (spec?.type === 'select') {
+          // Planner cell: list = the plan's roots (main task) or the picked
+          // main task's children (sub task). Free text stays allowed, so a
+          // plan that is not saved yet never dead-ends the form.
+          const opts = (() => {
+            if (spec.optionsFrom !== 'planner' || !planner) return [];
+            if (spec.level === 'root') return planner.roots;
+            const parent = spec.parentCell ? String(row[spec.parentCell] ?? '') : '';
+            const kids = parent ? (planner.children[parent] ?? []) : [];
+            return kids.length > 0 ? kids : parent ? planner.fallback : [];
+          })();
+          const missing = spec.optionsFrom === 'planner' && !planner;
+          const rawVal = row[c] === undefined || row[c] === null ? '' : String(row[c]);
+          // "Others" picked: the task is not in this project's plan, so the
+          // cell turns into the engineer's own task name. Free text stays
+          // the stored value; the approval sync stamps it by that name.
+          if (rawVal === 'Others') {
+            return (
+              <input
+                key={c}
+                value=""
+                onChange={(e) => onCell(c, e.target.value)}
+                placeholder="Type task name…"
+                className="rounded px-1.5 py-1 text-[12px]"
+                style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--accent)' }}
+              />
+            );
+          }
+          // The datalist must sit beside the input (an <input> is a void
+          // element and drops children), but only one of the two may be the
+          // grid cell — a block wrapper holds both so the row keeps one
+          // item per column.
+          return (
+            <span key={c} style={{ display: 'block' }}>
+              <input
+                list={`dl-${index}-${c}`}
+                value={rawVal}
+                onChange={(e) => onCell(c, e.target.value)}
+                placeholder={missing ? 'Save a plan first' : 'Pick…'}
+                className="w-full rounded px-1.5 py-1 text-[12px]"
+                style={{ border: '1px solid var(--line)', background: 'var(--panel)' }}
+              />
+              <datalist id={`dl-${index}-${c}`}>
+                {opts.map((o) => <option key={o} value={o} />)}
+              </datalist>
+            </span>
+          );
+        }
+        if (spec?.type === 'number' || spec?.type === 'percent') {
+          return (
+            <input
+              key={c}
+              type="number"
+              min={spec.min}
+              max={spec.max}
+              step={spec.type === 'percent' ? '0.1' : '1'}
+              value={row[c] === undefined || row[c] === null ? '' : String(row[c])}
+              onChange={(e) => onCell(c, e.target.value)}
+              className="rounded px-1.5 py-1 num text-[12px]"
+              style={{ border: '1px solid var(--line)', background: 'var(--panel)' }}
+            />
+          );
+        }
+        return (
+          <input
+            key={c}
+            value={row[c] === undefined || row[c] === null ? '' : String(row[c])}
+            onChange={(e) => onCell(c, e.target.value)}
+            className="rounded px-1.5 py-1 text-[12px]"
+            style={{ border: '1px solid var(--line)', background: 'var(--panel)' }}
+          />
+        );
+      })}
       <button
         type="button"
         onClick={onRemove}

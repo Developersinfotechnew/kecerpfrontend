@@ -130,6 +130,24 @@ export interface RecordField {
   sortOrder: number;
   /** CR-11: row keys for a table field. Absent for every other type. */
   tableColumns?: string[];
+  /**
+   * Cell editors for a table field's rows, one spec per row key. A key
+   * without a spec gets a free-text cell. A 'select' cell is fed from the
+   * project planner's plan JSON — `level` picks the node tier (root = main
+   * task, child = sub task) and `parentCell` links a child cell to the
+   * sibling cell holding the picked root.
+   */
+  tableColumnSpecs?: Array<{
+    key: string;
+    label?: string;
+    type: 'text' | 'select' | 'number' | 'percent';
+    optionsFrom?: string;
+    optionsFromScope?: string;
+    level?: 'root' | 'child';
+    parentCell?: string;
+    min?: number;
+    max?: number;
+  }>;
 }
 
 export interface RecordType {

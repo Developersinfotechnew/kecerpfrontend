@@ -904,6 +904,33 @@ export default function RegisterBody() {
                     const value = r.data[c.key];
                     if (value === undefined || value === null || value === '') return '—';
                     if (typeof value === 'number') return value.toLocaleString();
+                    // A `table` value is an array of row objects. In the
+                    // list view it reads as one line per row — main task
+                    // first, its sub task and % — so the register shows the
+                    // day's task list at a glance without opening the form.
+                    // Guarded on the declared type: a `files` value is also
+                    // an array and keeps its own link rendering below.
+                    if (c.type === 'table' && Array.isArray(value)) {
+                      const lines = value
+                        .filter((row) => row && typeof row === 'object')
+                        .map((row) => {
+                          const o = row as Record<string, unknown>;
+                          const main = String(o.mainTask ?? o.activity ?? '').trim();
+                          const sub = String(o.subTask ?? '').trim();
+                          const pct = String(o.percentComplete ?? o.qtyDone ?? '').trim();
+                          return [main, sub ? `${main ? '·' : ''}${sub}` : '', pct ? `${pct}%` : '']
+                            .filter((s) => s !== '')
+                            .join(' ');
+                        })
+                        .filter((s) => s !== '');
+                      if (lines.length === 0) return '—';
+                      return (
+                        <span key={c.key} className="text-xs" style={{ color: 'var(--muted)' }}>
+                          {lines.slice(0, 3).join(' · ')}
+                          {lines.length > 3 ? ` +${lines.length - 3}` : ''}
+                        </span>
+                      );
+                    }
                     // Date columns: a stored value is either a bare day
                     // (2026-10-30) or a full ISO instant (…T00:00:00.000Z)
                     // from a datetime pick. Both read as 30 Oct 2026.

@@ -28,6 +28,13 @@ export default function EpcDsrPage() {
   const [editing, setEditing] = useState<RecordRow | null>(null);
   const [filter, setFilter] = useState('');
   const [projectId, setProjectId] = useState('');
+  // Raise-requirement tab (client): one DSR row raises the purchase
+  // requirement it is linked to. The PR form opens pre-filled with the
+  // report's project, its activity as the item, and the DSR's ref as the
+  // back-reference.
+  const [prType, setPrType] = useState<RecordType | null>(null);
+  const [prOpen, setPrOpen] = useState(false);
+  const [prPrefill, setPrPrefill] = useState<{ item: string; dsrRef: string; project: string | null } | null>(null);
 
   const { isApproved, hasChain, inApproval, openDetail, detail, setDetail, detailBusy } =
     useRowApprovals(DSR_KEY, rows);
@@ -36,11 +43,13 @@ export default function EpcDsrPage() {
     setLoading(true);
     setError(null);
     try {
-      const [typeRes, page] = await Promise.all([
+      const [typeRes, page, prRes] = await Promise.all([
         records.type(DSR_KEY),
         records.list(DSR_KEY, projectId ? { projectId, limit: 300 } : { limit: 300 }),
+        records.type('purchase_requirements').catch(() => null),
       ]);
       setType(typeRes);
+      setPrType(prRes);
       setRows(page.items);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not load DSR');
@@ -55,11 +64,29 @@ export default function EpcDsrPage() {
 
   // Show approved rows read-only, but PM can still edit approved rows
   // (the backend enforces the same exception — client log item 5).
+  const planTaskLines = (r: RecordRow): string[] => {
+    const lines: string[] = [];
+    if (Array.isArray(r.data.planTasks)) {
+      for (const row of r.data.planTasks as Array<Record<string, unknown>>) {
+        const main = String(row.mainTask ?? '').trim();
+        const sub = String(row.subTask ?? '').trim();
+        const pct = String(row.percentComplete ?? '').trim();
+        lines.push([main, sub ? `${main ? '·' : ''}${sub}` : '', pct ? `${pct}%` : ''].filter((s) => s !== '').join(' '));
+      }
+    }
+    // Legacy rows kept their single-pick fields.
+    for (const k of ['planTask', 'subTask'] as const) {
+      const v = String(r.data[k] ?? '').trim();
+      if (v) lines.push(v);
+    }
+    return lines.filter((s) => s !== '');
+  };
+
   const visible = useMemo(() => {
     if (!filter.trim()) return rows;
     const q = filter.trim().toLowerCase();
     return rows.filter((r) =>
-      [r.ref, r.data.activity, r.data.item, r.data.status, r.data.planTask, r.data.subTask]
+      [r.ref, r.data.activity, r.data.item, r.data.status, r.data.planTask, r.data.subTask, ...planTaskLines(r)]
         .map((v) => String(v ?? '').toLowerCase())
         .some((v) => v.includes(q)),
     );
@@ -83,11 +110,22 @@ export default function EpcDsrPage() {
         if (f.key === 'status') {
           const s = String(v ?? '');
           cells.push(<Chip key={f.key} tone={STATUS_TONE[s] ?? 'mute'}>{s || '—'}</Chip>);
-        } else if (f.key === 'percentComplete') {
-          cells.push(<span key={f.key} className="num">{String(v ?? '')}%</span>);
         } else if (f.key === 'images') {
           const imgs: string[] = Array.isArray(v) ? v : v ? [String(v)] : [];
           cells.push(imgs.length > 0 ? <span key={f.key} className="text-xs" style={{ color: 'var(--muted)' }}>{imgs.length} photo{imgs.length > 1 ? 's' : ''}</span> : '—');
+        } else if (f.key === 'planTasks') {
+          // The day's task list: one line per main task, its % first. The
+          // full table lives in the form; the register reads the top level
+          // at a glance.
+          const lines = planTaskLines(r);
+          cells.push(
+            lines.length > 0 ? (
+              <span key={f.key} className="text-xs" style={{ color: 'var(--muted)' }}>
+                {lines.slice(0, 3).join(' · ')}
+                {lines.length > 3 ? ` +${lines.length - 3}` : ''}
+              </span>
+            ) : '—',
+          );
         } else {
           cells.push(<span key={f.key}>{String(v ?? '') || '—'}</span>);
         }
@@ -108,6 +146,17 @@ export default function EpcDsrPage() {
           {approved || chain || inApproval(r.ref) ? (
             <Button variant="primary" className={cls} disabled={detailBusy} onClick={() => void openDetail(r.ref)}>Details</Button>
           ) : null}
+          <Button
+            variant="small"
+            className={cls}
+            disabled={!prType}
+            onClick={() => {
+              setPrPrefill({ item: String(r.data.activity ?? '').trim(), dsrRef: r.ref, project: r.projectId });
+              setPrOpen(true);
+            }}
+          >
+            Raise requirement
+          </Button>
         </span>,
       );
       return cells;
@@ -168,6 +217,22 @@ export default function EpcDsrPage() {
             }
             setFormOpen(false);
             setEditing(null);
+            void load();
+          }}
+        />
+      ) : null}
+
+      {prOpen && prType && prPrefill ? (
+        <RecordForm
+          type={prType}
+          record={null}
+          initialValues={{ item: prPrefill.item, dsrRef: prPrefill.dsrRef, raisedBy: 'Site DSR' }}
+          initialProjectId={prPrefill.project ?? undefined}
+          onCancel={() => { setPrOpen(false); setPrPrefill(null); }}
+          onSubmit={async (body) => {
+            await records.create('purchase_requirements', body);
+            setPrOpen(false);
+            setPrPrefill(null);
             void load();
           }}
         />
