@@ -510,7 +510,7 @@ export default function HeadOfficeTasksPage() {
                 {t.assignee.role}
               </div>
             </div>,
-            <span key="by">{t.assignedByName}</span>,
+            <span key="by">{t.assignedBy.name}</span>,
             <span key="category" className="text-[12px]" style={{ color: 'var(--muted)' }}>
               {CATEGORY_OPTIONS.find((o) => o.value === t.category)?.label ?? t.category}
             </span>,
