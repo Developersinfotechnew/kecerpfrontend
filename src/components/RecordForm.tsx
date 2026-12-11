@@ -13,6 +13,8 @@ interface PlannerOptions {
   roots: string[];
   /** Main task name -> the sub task names under it. */
   children: Record<string, string[]>;
+  /** Sub task name -> the activity / third-level names under it. */
+  grandchildren: Record<string, string[]>;
   /** Every non-root task name, the sub-task list's dead-end fallback. */
   fallback: string[];
 }
@@ -214,6 +216,7 @@ export function RecordForm({ type, record, initialValues, initialProjectId, onCa
   const [plannerTasks, setPlannerTasks] = useState<{
     roots: string[];
     children: Record<string, string[]>;
+    grandchildren: Record<string, string[]>;
     fallback: string[];
   } | null>(null);
 
@@ -246,7 +249,9 @@ export function RecordForm({ type, record, initialValues, initialProjectId, onCa
         }
         const rootSet = new Set(roots);
         const children: Record<string, string[]> = {};
+        const grandchildren: Record<string, string[]> = {};
         const fallback: string[] = [];
+        const subTaskSet = new Set<string>();
         for (const n of nodes) {
           const name = String(n.name ?? '').trim();
           if (!name || n.p === null) continue;
@@ -255,13 +260,15 @@ export function RecordForm({ type, record, initialValues, initialProjectId, onCa
           if (rootSet.has(parentName)) {
             const list = (children[parentName] ??= []);
             if (!list.includes(name)) list.push(name);
+            subTaskSet.add(name);
+          } else if (subTaskSet.has(parentName)) {
+            const list = (grandchildren[parentName] ??= []);
+            if (!list.includes(name)) list.push(name);
           } else if (!fallback.includes(name)) {
-            // A task nested under a sub task: not a main level, so it is
-            // not in the roots list — the sub-cell fallback offers it.
             fallback.push(name);
           }
         }
-        setPlannerTasks({ roots, children, fallback });
+        setPlannerTasks({ roots, children, grandchildren, fallback });
       } catch {
         if (!cancelled) setPlannerTasks(null);
       }
@@ -1286,8 +1293,10 @@ function TableInput({
     if (spec.optionsFrom !== 'planner' || !planner) return [];
     let opts: string[];
     if (spec.level === 'root') opts = planner.roots;
-    else {
-      // child level: follow the row's main task.
+    else if (spec.level === 'grandchild') {
+      const parent = spec.parentCell ? String(row[spec.parentCell] ?? '') : '';
+      opts = parent ? (planner.grandchildren[parent] ?? []) : [];
+    } else {
       const parent = spec.parentCell ? String(row[spec.parentCell] ?? '') : '';
       if (parent && (planner.children[parent] ?? []).length > 0) {
         opts = planner.children[parent] ?? [];
@@ -1476,7 +1485,10 @@ function SpecRowCard({
     if (!spec || spec.type !== 'select' || !planner) return ['Others'];
     let opts: string[];
     if (spec.level === 'root') opts = planner.roots;
-    else {
+    else if (spec.level === 'grandchild') {
+      const parent = spec.parentCell ? cellVal(spec.parentCell) : '';
+      opts = parent ? (planner.grandchildren[parent] ?? []) : [];
+    } else {
       const parent = spec.parentCell ? cellVal(spec.parentCell) : '';
       opts = parent ? (planner.children[parent] ?? []) : [];
       if (opts.length === 0 && parent) opts = planner.fallback;

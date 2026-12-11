@@ -70,8 +70,10 @@ export default function EpcDsrPage() {
       for (const row of r.data.planTasks as Array<Record<string, unknown>>) {
         const main = String(row.mainTask ?? '').trim();
         const sub = String(row.subTask ?? '').trim();
+        const activity = String(row.activity ?? '').trim();
         const pct = String(row.percentComplete ?? '').trim();
-        lines.push([main, sub ? `${main ? '·' : ''}${sub}` : '', pct ? `${pct}%` : ''].filter((s) => s !== '').join(' '));
+        const task = [main, sub ? `${main ? '·' : ''}${sub}` : '', activity ? `${sub ? '·' : ''}${activity}` : ''].filter((s) => s !== '').join('');
+        lines.push([task, pct ? `${pct}%` : ''].filter((s) => s !== '').join(' '));
       }
     }
     // Legacy rows kept their single-pick fields.
@@ -86,7 +88,7 @@ export default function EpcDsrPage() {
     if (!filter.trim()) return rows;
     const q = filter.trim().toLowerCase();
     return rows.filter((r) =>
-      [r.ref, r.data.activity, r.data.item, r.data.status, r.data.planTask, r.data.subTask, ...planTaskLines(r)]
+      [r.ref, r.data.activity, r.data.item, r.data.status, r.data.planTask, r.data.subTask, ...planTaskLines(r), ...(Array.isArray(r.data.planTasks) ? r.data.planTasks.flatMap((pt) => [pt.activity, pt.subTask, pt.mainTask].map((v) => String(v ?? '')).filter((s) => s !== '') as string[]) : [])]
         .map((v) => String(v ?? '').toLowerCase())
         .some((v) => v.includes(q)),
     );
