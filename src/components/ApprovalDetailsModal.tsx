@@ -2,6 +2,7 @@
 
 import { useState } from 'react';
 import type { RecordApprovalState } from '@/lib/services';
+import { approvals } from '@/lib/services';
 import { StepTracker } from '@/components/StepTracker';
 import { Lightbox } from '@/components/Lightbox';
 
@@ -23,6 +24,8 @@ export function ApprovalDetailsModal({
   onClose: () => void;
 }) {
   const [lightbox, setLightbox] = useState<{ src: string; name: string } | null>(null);
+  const [syncing, setSyncing] = useState(false);
+  const [syncMsg, setSyncMsg] = useState<string | null>(null);
 
   const r = state.record;
   const statusWord =
@@ -31,6 +34,20 @@ export function ApprovalDetailsModal({
         ? 'Returned — waiting on resubmission'
         : 'Pending'
       : state.status.charAt(0).toUpperCase() + state.status.slice(1);
+
+  const isDsr = r.typeKey === 'dsr_entries' && state.status === 'approved';
+  const handleSync = async () => {
+    setSyncing(true);
+    setSyncMsg(null);
+    try {
+      const res = await approvals.syncDsrToPlanning(r.ref);
+      setSyncMsg(res.message || 'Synced successfully');
+    } catch (err: unknown) {
+      setSyncMsg(err instanceof Error ? err.message : 'Sync failed');
+    } finally {
+      setSyncing(false);
+    }
+  };
 
   return (
     <div
@@ -102,6 +119,30 @@ export function ApprovalDetailsModal({
             </div>
           ) : null}
 
+          {isDsr ? (
+            <div className="mt-4">
+              <button
+                type="button"
+                onClick={handleSync}
+                disabled={syncing}
+                className="rounded px-3 py-1.5 text-[12.5px] font-medium"
+                style={{
+                  background: 'var(--accent)',
+                  color: '#fff',
+                  opacity: syncing ? 0.6 : 1,
+                  cursor: syncing ? 'not-allowed' : 'pointer',
+                }}
+              >
+                {syncing ? 'Syncing…' : 'Sync to Planning & Tasks'}
+              </button>
+              {syncMsg ? (
+                <span className="ml-3 text-[12px]" style={{ color: syncMsg.includes('fail') || syncMsg.includes('error') ? 'red' : 'green' }}>
+                  {syncMsg}
+                </span>
+              ) : null}
+            </div>
+          ) : null}
+
           <div className="mt-4">
             <div
               className="mb-1.5 text-[11px] font-semibold uppercase tracking-wide"
@@ -164,7 +205,17 @@ export function ApprovalDetailsModal({
                       </span>
                     </span>
                   ) : (
-                    <span className="min-w-0 break-words">{f.value}</span>
+                    <span className="min-w-0 break-words">
+                      {Array.isArray(f.value) ? f.value.map((row, ri) => {
+                        if (!row || typeof row !== 'object') return null;
+                        const o = row as Record<string, unknown>;
+                        const main = String(o.mainTask ?? o.activity ?? '').trim();
+                        const sub = String(o.subTask ?? '').trim();
+                        const pct = String(o.percentComplete ?? o.qtyDone ?? '').trim();
+                        const parts = [main, sub ? `${main ? '·' : ''}${sub}` : '', pct ? `${pct}%` : ''].filter((s) => s !== '');
+                        return parts.length ? <div key={ri}>{parts.join(' ')}</div> : null;
+                      }) : String(f.value ?? '')}
+                    </span>
                   )}
                 </div>
               );

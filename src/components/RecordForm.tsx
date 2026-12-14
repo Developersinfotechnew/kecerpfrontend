@@ -236,7 +236,14 @@ export function RecordForm({ type, record, initialValues, initialProjectId, onCa
           setPlannerTasks(null);
           return;
         }
-        const nodes: Array<{ id: number; p: number | null; name: string }> = JSON.parse(json);
+        let nodes: Array<{ id: number; p: number | null; name: string }>;
+        try {
+          nodes = JSON.parse(json);
+        } catch (err) {
+          console.error('RecordForm: failed to parse plan JSON', err);
+          setPlannerTasks(null);
+          return;
+        }
         const byId = new Map<number, (typeof nodes)[number]>();
         for (const n of nodes) byId.set(n.id, n);
         const roots: string[] = [];
@@ -797,8 +804,20 @@ function Input({
           onChange={(rows) => onChange(rows)}
           specs={field.tableColumnSpecs}
           planner={(field.tableColumnSpecs ?? []).some((s) => s.optionsFrom === 'planner')
-            ? (planner ?? { roots: [], children: {}, fallback: [] })
+            ? (planner ?? { roots: [], children: {}, grandchildren: {}, fallback: [] })
             : undefined}
+          onInjectTask={async (level, parentName, taskName): Promise<string> => {
+            const result = await records.injectPlannerTask({
+              projectId: projectId || '',
+              name: taskName,
+              level,
+              parentName: parentName ?? undefined,
+            });
+            // Bump the form's scopedReload so the planner task loader re-fetches
+            // the updated plan and the new task appears in every dropdown.
+            setScopedReload((n) => n + 1);
+            return result.name;
+          }}
         />
       );
 
@@ -1266,12 +1285,14 @@ function TableInput({
   onChange,
   specs,
   planner,
+  onInjectTask,
 }: {
   columns: string[];
   value: Array<Record<string, unknown>>;
   onChange: (rows: Array<Record<string, unknown>>) => void;
   specs?: NonNullable<RecordField['tableColumnSpecs']>;
   planner?: PlannerOptions;
+  onInjectTask?: (level: 'root' | 'child' | 'grandchild', parentName: string | null, name: string) => Promise<string>;
 }) {
   if (columns.length === 0) {
     return (
@@ -1281,6 +1302,12 @@ function TableInput({
     );
   }
   const specByKey = new Map((specs ?? []).map((s) => [s.key, s]));
+
+  // Track inline-add state per cell. When the engineer picks "Others" we
+  // show a text field; typing and pressing Enter (or blurring) calls the
+  // inject endpoint to add the task to the plan.
+  const [addName, setAddName] = useState('');
+  const [addBusy, setAddBusy] = useState(false);
 
   /** The options a planner cell lists: roots for a main-task cell, the
    * children of the row's picked main task for a sub-task cell, and the
@@ -1371,6 +1398,9 @@ function TableInput({
               planner={planner}
               onCell={(c, v) => setCell(rowIdx, c, v)}
               onRemove={() => removeRow(rowIdx)}
+              onInjectTask={onInjectTask}
+              onSetAddName={setAddName}
+              addBusy={addBusy}
             />
           ))}
           <button
@@ -1416,6 +1446,7 @@ function TableInput({
             planner={planner}
             onCell={(c, v) => setCell(rowIdx, c, v)}
             onRemove={() => removeRow(rowIdx)}
+            onInjectTask={onInjectTask}
           />
         ))}
 
@@ -1456,6 +1487,9 @@ function SpecRowCard({
   planner,
   onCell,
   onRemove,
+  onInjectTask,
+  onSetAddName,
+  addBusy,
 }: {
   index: number;
   row: Record<string, unknown>;
@@ -1464,12 +1498,14 @@ function SpecRowCard({
   planner?: PlannerOptions;
   onCell: (col: string, v: string) => void;
   onRemove: () => void;
+  onInjectTask?: (level: 'root' | 'child' | 'grandchild', parentName: string | null, name: string) => Promise<string>;
+  onSetAddName: (v: string) => void;
+  addBusy: boolean;
 }) {
   const specByKey = new Map(specs.map((s) => [s.key, s]));
   const cellVal = (c: string): string =>
     row[c] === undefined || row[c] === null ? '' : String(row[c]);
 
-  // The task pickers, the quantity inputs and the % read, in that order.
   const selectCols = columns.filter((c) => specByKey.get(c)?.type === 'select');
   const numberCols = columns.filter((c) => {
     const t = specByKey.get(c)?.type;
@@ -1477,9 +1513,6 @@ function SpecRowCard({
   });
   const freeCols = columns.filter((c) => !specByKey.get(c) || specByKey.get(c)!.type === 'text');
 
-  /** The option list of a task cell: the planner tier the spec declares,
-   * "Others", and the saved value when it matches nothing (a name the
-   * engineer typed for an earlier report). */
   function taskOptions(specKey: string): string[] {
     const spec = specByKey.get(specKey);
     if (!spec || spec.type !== 'select' || !planner) return ['Others'];
@@ -1523,41 +1556,58 @@ function SpecRowCard({
           const spec = specByKey.get(c)!;
           const val = cellVal(c);
           const label = spec.label ?? c;
-          if (val === 'Others') {
-            return (
-              <div key={c}>
-                <span className="mb-0.5 block text-[11px] font-medium" style={{ color: 'var(--muted)' }}>
-                  {label} (other)
-                </span>
-                <input
-                  value=""
-                  onChange={(e) => onCell(c, e.target.value)}
-                  placeholder="Type the task name…"
-                  className={TASK_CELL_CLASS}
-                  style={{ border: '1px solid var(--line)', background: '#fff' }}
-                />
-              </div>
-            );
-          }
+          const isOther = val === 'Others';
+          const parentName = spec.parentCell ? cellVal(spec.parentCell) : null;
+
+          const commitOthers = async (text: string): Promise<void> => {
+            if (!text || !onInjectTask) { onCell(c, text); return; }
+            try {
+              const name = await onInjectTask(spec.level, parentName || null, text);
+              onCell(c, name);
+            } catch {
+              onCell(c, text);
+            }
+          };
+
           return (
             <div key={c}>
-              <span className="mb-0.5 block text-[11px] font-medium" style={{ color: 'var(--muted)' }}>
-                {label}
+              <span className="mb-0.5 block text-[11px] font-medium" style={{ color: isOther ? 'var(--accent)' : 'var(--muted)' }}>
+                {label}{isOther ? ' — adding to plan' : ''}
                 {planner ? null : (
                   <span style={{ color: 'var(--faint)' }}> · save a plan first to pick</span>
                 )}
               </span>
-              <select
-                value={val}
-                onChange={(e) => onCell(c, e.target.value)}
-                className={TASK_CELL_CLASS}
-                style={{ border: '1px solid var(--line)', background: '#fff' }}
-              >
-                <option value="">—</option>
-                {taskOptions(c).map((o) => (
-                  <option key={o} value={o}>{o}</option>
-                ))}
-              </select>
+              {isOther ? (
+                <input
+                  autoFocus
+                  placeholder={`Add ${label.toLowerCase()}…`}
+                  className={TASK_CELL_CLASS}
+                  style={{ border: '1px solid var(--accent)', background: '#fff' }}
+                  onBlur={(e) => void commitOthers(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      const target = e.target as HTMLInputElement;
+                      target.blur();
+                    }
+                    if (e.key === 'Escape') {
+                      onCell(c, '');
+                    }
+                  }}
+                  onChange={(e) => onSetAddName(e.target.value)}
+                />
+              ) : (
+                <select
+                  value={val}
+                  onChange={(e) => onCell(c, e.target.value)}
+                  className={TASK_CELL_CLASS}
+                  style={{ border: '1px solid var(--line)', background: '#fff' }}
+                >
+                  <option value="">—</option>
+                  {taskOptions(c).map((o) => (
+                    <option key={o} value={o}>{o}</option>
+                  ))}
+                </select>
+              )}
             </div>
           );
         })}
@@ -1656,18 +1706,31 @@ function TableRow({
           })();
           const missing = spec.optionsFrom === 'planner' && !planner;
           const rawVal = row[c] === undefined || row[c] === null ? '' : String(row[c]);
-          // "Others" picked: the task is not in this project's plan, so the
-          // cell turns into the engineer's own task name. Free text stays
-          // the stored value; the approval sync stamps it by that name.
+          // "Others" picked: let the engineer add it to the plan inline.
           if (rawVal === 'Others') {
             return (
               <input
                 key={c}
                 value=""
-                onChange={(e) => onCell(c, e.target.value)}
-                placeholder="Type task name…"
+                onChange={(e) => {
+                  const v = e.target.value;
+                  if (v && onInjectTask) {
+                    const spec = specByKey.get(c);
+                    const parentName = spec?.parentCell ? String(row[spec.parentCell] ?? '') : null;
+                    const level = spec?.level ?? 'child';
+                    void onInjectTask(level, parentName || null, v).then((name) => {
+                      onCell(c, name);
+                    }).catch(() => {
+                      onCell(c, v);
+                    });
+                  } else {
+                    onCell(c, v);
+                  }
+                }}
+                placeholder="Type new task name to add to plan…"
                 className="rounded px-1.5 py-1 text-[12px]"
-                style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--accent)' }}
+                style={{ border: '1px solid var(--accent)', background: '#fff', color: 'var(--accent)' }}
+                autoFocus
               />
             );
           }

@@ -778,6 +778,16 @@ export const approvals = {
     });
   },
 
+  /**
+   * Manually re-trigger DSR → Planning sync. Used when the automatic sync
+   * failed (e.g. storage quota was full at approval time).
+   */
+  async syncDsrToPlanning(dsrRef: string): Promise<{ ok: boolean; message: string }> {
+    return api(`/workflow/dsr-entries/${encodeURIComponent(dsrRef)}/sync-planning`, {
+      method: 'POST',
+    });
+  },
+
   /** The 13-row approval matrix. Gated on admin:view. */
   async matrix(): Promise<ApprovalMatrixRow[]> {
     return api<ApprovalMatrixRow[]>('/workflow/admin/matrix');
@@ -1170,6 +1180,24 @@ export const records = {
 
   async create(key: string, body: Record<string, unknown>): Promise<{ id: string; ref: string }> {
     return api(`/records/${key}`, { method: 'POST', body });
+  },
+
+  /**
+   * Inject a new task into the project's latest saved plan. Called when the
+   * engineer picks "Others" in a planner-fed dropdown and confirms a new
+   * task name — the backend appends it to the plan JSON so it appears in
+   * all planner dropdowns going forward.
+   */
+  async injectPlannerTask(args: {
+    projectId: string;
+    name: string;
+    level: 'root' | 'child' | 'grandchild';
+    parentName?: string;
+  }): Promise<{ name: string; id: number }> {
+    return api('/records/project_planner/inject-task', {
+      method: 'POST',
+      body: args,
+    });
   },
 
   /**
