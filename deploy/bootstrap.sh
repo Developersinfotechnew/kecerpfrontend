@@ -105,7 +105,9 @@ if ! command -v mongod >/dev/null 2>&1; then
 https://repo.mongodb.org/apt/ubuntu ${APT_CODENAME}/mongodb-org/8.0 multiverse" \
       > /etc/apt/sources.list.d/mongodb-org-8.0.list
     pkg_refresh
-    pkg mongodb-org-server mongodb-org-tools
+    # The shell is mongodb-org-mongosh on the apt repo (mongodb-mongosh is
+    # the dnf name); mongodb-org-tools only carries mongodump/mongorestore.
+    pkg mongodb-org-server mongodb-org-tools mongodb-org-mongosh
   else
     cat > /etc/yum.repos.d/mongodb-org-8.0.repo <<'EOF'
 [mongodb-org-8.0]
@@ -117,6 +119,11 @@ enabled=1
 EOF
     pkg mongodb-org-server mongodb-mongosh mongodb-database-tools
   fi
+fi
+# Self-heal on re-runs: mongod may already be present (install skipped) but
+# mongosh missing — mongodb-mongosh is the 8.0+ apt/dnf package name.
+if ! command -v mongosh >/dev/null 2>&1; then
+  [ "$DISTRO" = apt ] && pkg mongodb-org-mongosh || pkg mongodb-mongosh
 fi
 # The stock unit starts mongod with the config file; add the replica set and
 # a loopback bind via a drop-in, so mongod never listens on the public NIC.
