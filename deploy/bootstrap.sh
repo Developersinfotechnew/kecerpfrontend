@@ -231,8 +231,8 @@ if [ -n "$EXPORT_URI" ]; then
   mongodump --uri "$EXPORT_URI" --db "$SOURCE_DB" --archive="$F" --gzip
   if [ -n "$BUCKET" ]; then
     command -v aws >/dev/null 2>&1 || pkg awscli
-    aws s3 cp "$F" "s3://$BUCKET/mongo/restore/kec_erp.archive.gz"
-    echo "stored the migration dump at s3://$BUCKET/mongo/restore/"
+    aws s3 cp "$F" "s3://$BUCKET/mongo/restore/kec_erp.archive.gz" \
+      || echo "WARNING: S3 copy failed (attach the kec-erp S3 role to the instance). The local dump at $F is kept."
   fi
   mongorestore --archive="$F" --gzip --nsFrom="${SOURCE_DB}\..*" --nsTo="${DEST_DB}\..*"
   echo "restored the source database into '$DEST_DB'"
