@@ -747,7 +747,7 @@ export function CmpTab({
             ))}
           </select>
           {view ? <Chip tone={TECH_TONE[techState(view)] ?? 'mute'}>{techState(view)}</Chip> : null}
-          {onOpenRfq ? <Button variant="small" onClick={onOpenRfq}>Open RFQ</Button> : null}
+          {onOpenRfq ? <Button variant="primary" onClick={onOpenRfq}>Open RFQ</Button> : null}
         </div>
       </Panel>
 
