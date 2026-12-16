@@ -15,7 +15,9 @@ import {
   linesOf,
   qtyf,
 } from '@/components/IndentDialog';
-import { RFQ_DEFAULT_TERMS, RfqFormBody } from '@/components/RfqFormBody';
+import { RFQ_DEFAULT_TERMS, RfqFormBody, type RfqSupplierRow, type RfqTermRow } from '@/components/RfqFormBody';
+import { CmpTab } from '@/components/CmpStatement';
+import { supplierContact, suppliersOf, termsOf } from '@/lib/comparative';
 import { Button, Chip, DataTable, Grid, KpiGrid, Notice, PageHead, Panel } from '@/components/ui';
 import type { ChipTone } from '@/components/ui';
 import { toast } from '@/components/toast';
@@ -104,7 +106,7 @@ export default function EpcBoqIndentPage() {
   const mayProcCreate = can('procurement:create');
   const mayProcDelete = can('procurement:delete');
 
-  const [tab, setTab] = useState<'ov' | 'boq' | 'pr' | 'rfq' | 'pt'>('ov');
+  const [tab, setTab] = useState<'ov' | 'boq' | 'pr' | 'rfq' | 'cmp' | 'pt'>('ov');
   const [boqType, setBoqType] = useState<RecordType | null>(null);
   const [boq, setBoq] = useState<RecordRow[]>([]);
   const [indents, setIndents] = useState<RecordRow[]>([]);
@@ -151,6 +153,10 @@ export default function EpcBoqIndentPage() {
   const [rfqDeliverySite, setRfqDeliverySite] = useState('');
   const [rfqSubject, setRfqSubject] = useState('');
   const [rfqTerms, setRfqTerms] = useState('');
+  /* The RFQ's invited suppliers and their quote terms — the columns the
+     Comparative statement tab builds its grids from. */
+  const [rfqSupList, setRfqSupList] = useState<RfqSupplierRow[]>([]);
+  const [rfqTermRows, setRfqTermRows] = useState<Record<string, RfqTermRow>>({});
 
   /* lifted Quote form state */
   const [quoteForm, setQuoteForm] = useState<RecordRow | 'new' | null>(null);
@@ -242,9 +248,11 @@ export default function EpcBoqIndentPage() {
     setRfqLoading(false);
   }, []);
 
-  /* RFQ tab loads independently so a missing register does not blank the desk. */
+  /* RFQ + comparative tabs load independently so a missing register does not
+     blank the desk; the comparative statement is built from the RFQ and quote
+     registers. */
   useEffect(() => {
-    if (tab === 'rfq') void reloadRfqs();
+    if (tab === 'rfq' || tab === 'cmp') void reloadRfqs();
   }, [tab, reloadRfqs]);
 
   /**
@@ -491,6 +499,8 @@ export default function EpcBoqIndentPage() {
     setRfqStatus('Not yet issued');
     setRfqErr('');
     setRfqLines({});
+    setRfqSupList([]);
+    setRfqTermRows({});
     if (kind === 'boq') {
       // Prefill at the live balance: units already indented come off it.
       // A lump-sum line still holding its one unit prefills at 1.
@@ -703,6 +713,7 @@ export default function EpcBoqIndentPage() {
             ['boq', 'BOQ'],
             ['pr', 'Indents / PR'],
             ['rfq', 'RFQ'],
+            ['cmp', 'Comparative statement'],
             ['pt', 'Print and export'],
           ] as const
         ).map(([k, label]) => (
@@ -831,6 +842,10 @@ export default function EpcBoqIndentPage() {
               setRfqSubject={setRfqSubject}
               rfqTerms={rfqTerms}
               setRfqTerms={setRfqTerms}
+              rfqSupList={rfqSupList}
+              setRfqSupList={setRfqSupList}
+              rfqTermRows={rfqTermRows}
+              setRfqTermRows={setRfqTermRows}
               onNewRfq={() => openRfqFrom('new')}
               quoteForm={quoteForm}
               setQuoteForm={setQuoteForm}
@@ -868,6 +883,16 @@ export default function EpcBoqIndentPage() {
               setQRank={setQRank}
               quoteBusy={quoteBusy}
               setQuoteBusy={setQuoteBusy}
+            />
+          ) : null}
+
+          {tab === 'cmp' ? (
+            <CmpTab
+              rfqs={rfqs}
+              quotes={quotes}
+              boq={boq}
+              indented={indented}
+              onOpenRfq={() => setTab('rfq')}
             />
           ) : null}
 
@@ -1553,6 +1578,10 @@ function RfqTab({
   setRfqSubject,
   rfqTerms,
   setRfqTerms,
+  rfqSupList,
+  setRfqSupList,
+  rfqTermRows,
+  setRfqTermRows,
   onNewRfq,
   quoteForm,
   setQuoteForm,
@@ -1629,6 +1658,10 @@ function RfqTab({
   setRfqSubject: (v: string) => void;
   rfqTerms: string;
   setRfqTerms: (v: string) => void;
+  rfqSupList: RfqSupplierRow[];
+  setRfqSupList: (v: RfqSupplierRow[]) => void;
+  rfqTermRows: Record<string, RfqTermRow>;
+  setRfqTermRows: (v: Record<string, RfqTermRow>) => void;
   onNewRfq: () => void;
   quoteForm: RecordRow | 'new' | null;
   setQuoteForm: (v: RecordRow | 'new' | null) => void;
@@ -1766,6 +1799,12 @@ function RfqTab({
     // it lands in outLines or is dropped — never re-added from storage.
     const stored = rfqForm !== 'new' && rfqForm ? linesOf(rfqForm) : [];
     const carried = stored.filter((c) => !(c.boqRef in rfqLines));
+    // The RFQ's invited suppliers and quote terms: the columns the
+    // comparative statement builds its grids from.
+    const supOut = rfqSupList.map((s) => ({ s: s.name.trim(), contact: s.contact, phone: s.phone })).filter((x) => x.s);
+    const termsOut = Object.entries(rfqTermRows)
+      .map(([s, t]) => ({ s, pay: t.pay, days: t.days, valid: t.valid, gst: t.gst, freight: t.freight }))
+      .filter((x) => x.s);
     setRfqBusy(true);
     setRfqErr('');
     const headRef = outLines[0].boqRef;
@@ -1775,10 +1814,12 @@ function RfqTab({
         prRef: rfqPrRef,
         boqRef: headRef,
         dueDate: rfqDueDate || undefined,
-        vendorsInvited: Number(rfqVendorsInvited) || 0,
+        vendorsInvited: supOut.length > 0 ? supOut.length : Number(rfqVendorsInvited) || 0,
         remarks: rfqRemarks,
         status: rfqStatus,
         lines: [...outLines, ...carried.filter((c) => !outLines.some((o) => o.boqRef === c.boqRef))],
+        suppliers: supOut,
+        supTerms: termsOut,
         rfqDate: rfqDate || undefined,
         deliverySite: rfqDeliverySite,
         subject: rfqSubject,
@@ -1867,6 +1908,16 @@ function RfqTab({
     const init: Record<string, string> = {};
     for (const l of linesOf(r)) init[l.boqRef] = String(l.qty);
     setRfqLines(init);
+    // Invite-list and quote terms back into the editors.
+    const ss = suppliersOf(r);
+    setRfqSupList(ss.map((s) => {
+      const c = supplierContact(r, s);
+      return { name: s, contact: c.contact, phone: c.phone };
+    }));
+    const tt = termsOf(r);
+    const initTerms: Record<string, RfqTermRow> = {};
+    for (const [s, t] of tt) initTerms[s] = { pay: t.pay ?? '', days: t.days ?? '', valid: t.valid ?? '', gst: t.gst ?? '', freight: t.freight ?? '' };
+    setRfqTermRows(initTerms);
     setRfqForm(r);
   }
 
@@ -2115,6 +2166,8 @@ function RfqTab({
                 deliverySite={rfqDeliverySite} setDeliverySite={setRfqDeliverySite}
                 subject={rfqSubject} setSubject={setRfqSubject}
                 rfqTerms={rfqTerms} setRfqTerms={setRfqTerms}
+                suppliers={rfqSupList} setSuppliers={setRfqSupList}
+                terms={rfqTermRows} setTerms={setRfqTermRows}
                 sourceNote={rfqPrRef ? `Source: indent ${rfqPrRef}` : 'Source: BOQ balances'}
               />
               <div className="mt-4 flex justify-end gap-2">
