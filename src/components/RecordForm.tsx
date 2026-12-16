@@ -573,6 +573,8 @@ export function RecordForm({ type, record, initialValues, initialProjectId, onCa
                 field={{ ...shown, options: mergedOptions }}
                 value={values[f.key]}
                 planner={plannerTasks ?? undefined}
+                projectId={projectId}
+                onScopeBump={() => setScopedReload((n) => n + 1)}
                 onChange={(v) => {
                   set(f.key, v);
                   // Derived fields (the BOQ line's amount / rate): fill from
@@ -707,6 +709,12 @@ interface InputProps {
    * set the value to null — a null value would still be shadowed by the
    * pending File and uploaded anyway. */
   onClear: () => void;
+  /** The project the enclosing RecordForm is bound to; planner-fed table
+   * cells inject their "Others" tasks into that project's plan. */
+  projectId: string;
+  /** Bumps the form's scopedReload counter so project-scoped source lists
+   * re-fetch after an in-place planner task injection. */
+  onScopeBump: () => void;
 }
 
 function Input({
@@ -720,6 +728,8 @@ function Input({
   onPickMany,
   onRemoveFile,
   onClear,
+  projectId,
+  onScopeBump,
 }: InputProps) {
   const str = value === null || value === undefined ? '' : String(value);
   const pendingFiles = pending ? (Array.isArray(pending) ? pending : [pending]) : [];
@@ -808,14 +818,14 @@ function Input({
             : undefined}
           onInjectTask={async (level, parentName, taskName): Promise<string> => {
             const result = await records.injectPlannerTask({
-              projectId: projectId || '',
+              projectId,
               name: taskName,
               level,
               parentName: parentName ?? undefined,
             });
             // Bump the form's scopedReload so the planner task loader re-fetches
             // the updated plan and the new task appears in every dropdown.
-            setScopedReload((n) => n + 1);
+            onScopeBump();
             return result.name;
           }}
         />
