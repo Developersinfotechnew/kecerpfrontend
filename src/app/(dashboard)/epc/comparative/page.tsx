@@ -2038,6 +2038,9 @@ interface RfqTabProps {
 function RfqTab(p: RfqTabProps) {
   const rfq = p.rfqs.find((r) => r.id === p.selId);
   const showList = rfq === undefined && p.rfqForm === null;
+  // Local const so the `view` narrowing survives into the .map() callbacks
+  // below — narrowing `p.view` (a property access) is not kept across them.
+  const view = p.view;
 
   return (
     <div className="space-y-4">
@@ -2105,7 +2108,7 @@ function RfqTab(p: RfqTabProps) {
         </Panel>
       )}
 
-      {rfq && p.view && !p.rfqForm ? (
+      {rfq && view && !p.rfqForm ? (
         <>
           {/* status strip */}
           <Panel bodyless>
@@ -2123,7 +2126,7 @@ function RfqTab(p: RfqTabProps) {
               </select>
               <Chip tone={RFQ_STATUS_TONE[p.status] ?? 'mute'}>{p.status || '—'}</Chip>
               <span className="text-[12px]" style={{ color: 'var(--muted)' }}>
-                {p.view.sups.length} supplier(s) · {p.view.lines.length} item(s)
+                {view.sups.length} supplier(s) · {view.lines.length} item(s)
               </span>
             </div>
           </Panel>
@@ -2135,31 +2138,31 @@ function RfqTab(p: RfqTabProps) {
                 Type rates straight into the table (all vendors side by side), paste a column of rates for one vendor, or import the rate sheet with one column per vendor. Quotes save to the RFQ quotes register.
               </p>
               <div className="overflow-x-auto rounded" style={CELL_BORDER}>
-                <table className="w-full border-collapse text-[12.5px]" style={{ minWidth: 560 + p.view.sups.length * 110 }}>
+                <table className="w-full border-collapse text-[12.5px]" style={{ minWidth: 560 + view.sups.length * 110 }}>
                   <thead style={{ background: 'var(--panel-2)' }}>
                     <tr>
                       <th className="px-2 py-1 text-left" style={TH}>Item no</th>
                       <th className="px-2 py-1 text-left" style={{ ...TH, minWidth: 180 }}>Description</th>
                       <th className="px-2 py-1 text-right" style={TH}>Qty</th>
                       <th className="px-2 py-1 text-right" style={TH}>BOQ rate</th>
-                      {p.view.sups.map((s) => (
+                      {view.sups.map((s) => (
                         <th key={s} className="num px-2 py-1 text-right" style={TH}>{s}</th>
                       ))}
                       <th className="px-2 py-1 text-right" style={TH}>Lowest</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {p.view.lines.map((l) => {
+                    {view.lines.map((l) => {
                       const b = p.boqByRef.get(l.boqRef);
-                      const lo = lowestOf(p.view, l.boqRef, false);
+                      const lo = lowestOf(view, l.boqRef, false);
                       return (
                         <tr key={l.boqRef}>
                           <td className="num px-2 py-1" style={CELL_BORDER}>{l.boqRef}</td>
                           <td className="px-2 py-1" style={CELL_BORDER}>{b ? String(b.data.description ?? '') : l.boqRef}</td>
                           <td className="num px-2 py-1 text-right" style={CELL_BORDER}>{qtyf(l.qty)}</td>
                           <td className="num px-2 py-1 text-right" style={CELL_BORDER}>{b ? inr(lineRate(b)) : '—'}</td>
-                          {p.view.sups.map((s) => {
-                            const stored = qrate(p.view, s, l.boqRef);
+                          {view.sups.map((s) => {
+                            const stored = qrate(view, s, l.boqRef);
                             const draft = p.rateDraft[s]?.[l.boqRef] ?? '';
                             const isLo = lo !== null && draft !== '' && Number(draft) === lo.rate;
                             return (
@@ -2199,7 +2202,7 @@ function RfqTab(p: RfqTabProps) {
                     onChange={(e) => p.setPasteSup(e.target.value)}
                   >
                     <option value="">— pick a supplier —</option>
-                    {p.view.sups.map((s) => (
+                    {view.sups.map((s) => (
                       <option key={s}>{s}</option>
                     ))}
                   </select>
