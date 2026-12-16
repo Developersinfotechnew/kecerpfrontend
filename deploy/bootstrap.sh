@@ -68,8 +68,8 @@ fi
 [ -n "$APT_CODENAME" ] || APT_CODENAME=noble
 echo "distro: $DISTRO${APT_CODENAME:+ (apt codename pinned: $APT_CODENAME)}"
 
-pkg_refresh() { [ "$DISTRO" = apt ] && DEBIAN_FRONTEND=noninteractive apt-get -y update || dnf -q makecache; }
-pkg()         { [ "$DISTRO" = apt ] && DEBIAN_FRONTEND=noninteractive apt-get -y install "$@" || dnf -y -q install "$@"; }
+pkg_refresh() { if [ "$DISTRO" = apt ]; then DEBIAN_FRONTEND=noninteractive apt-get -y update; else dnf -q makecache; fi; }
+pkg()         { if [ "$DISTRO" = apt ]; then DEBIAN_FRONTEND=noninteractive apt-get -y install "$@"; else dnf -y -q install "$@"; fi; }
 
 # --- 0. swap (t2.micro/t3.micro have 1–2 GB; the next build needs headroom) -
 if [ -z "$(swapon --show=NAME)" ]; then
@@ -105,9 +105,9 @@ if ! command -v mongod >/dev/null 2>&1; then
 https://repo.mongodb.org/apt/ubuntu ${APT_CODENAME}/mongodb-org/8.0 multiverse" \
       > /etc/apt/sources.list.d/mongodb-org-8.0.list
     pkg_refresh
-    # The shell is mongodb-org-mongosh on the apt repo (mongodb-mongosh is
-    # the dnf name); mongodb-org-tools only carries mongodump/mongorestore.
-    pkg mongodb-org-server mongodb-org-tools mongodb-org-mongosh
+    # The shell is mongodb-mongosh on the apt repo (same name on dnf);
+    # mongodb-org-tools only carries mongodump/mongorestore.
+    pkg mongodb-org-server mongodb-org-tools mongodb-mongosh
   else
     cat > /etc/yum.repos.d/mongodb-org-8.0.repo <<'EOF'
 [mongodb-org-8.0]
@@ -121,21 +121,38 @@ EOF
   fi
 fi
 # Self-heal on re-runs: mongod may already be present (install skipped) but
-# mongosh missing — mongodb-mongosh is the 8.0+ apt/dnf package name.
+# mongosh missing.
 if ! command -v mongosh >/dev/null 2>&1; then
-  [ "$DISTRO" = apt ] && pkg mongodb-org-mongosh || pkg mongodb-mongosh
+  pkg mongodb-mongosh
 fi
 # The stock unit starts mongod with the config file; add the replica set and
 # a loopback bind via a drop-in, so mongod never listens on the public NIC.
+# Flags are hardcoded on ExecStart (no Environment= indirection — systemd
+# does not reliably expand ${MONGOD_OPTS} here, and a literal pass-through
+# made mongod refuse to start, surfacing later as ECONNREFUSED on 27017).
 mkdir -p /etc/systemd/system/mongod.service.d
 cat > /etc/systemd/system/mongod.service.d/kec.conf <<'EOF'
 [Service]
-Environment=MONGOD_OPTS=--replSet rs0 --bind_ip 127.0.0.1
 ExecStart=
-ExecStart=/usr/bin/mongod --config /etc/mongod.conf ${MONGOD_OPTS}
+ExecStart=/usr/bin/mongod --config /etc/mongod.conf --replSet rs0 --bind_ip 127.0.0.1
 EOF
 systemctl daemon-reload
-systemctl enable --now mongod
+systemctl enable mongod
+# Wait until mongod accepts connections on 27017 before rs.initiate — a
+# fresh or crashed mongod needs a few seconds, and a connection-refused
+# here used to abort the whole bootstrap with no diagnostics.
+mongod_up() { mongosh --quiet --eval 'db.adminCommand({ping:1}).ok' >/dev/null 2>&1; }
+systemctl start mongod || true
+for _ in $(seq 1 60); do
+  mongod_up && break
+  sleep 1
+done
+if ! mongod_up; then
+  echo "ERROR: mongod is not accepting connections on 127.0.0.1:27017 after 60s." >&2
+  echo "---- systemctl status mongod ----"; systemctl status mongod --no-pager -l || true
+  echo "---- mongod.log (last 30 lines) ----"; tail -30 /var/log/mongodb/mongod.log 2>/dev/null || journalctl -u mongod -n 30 --no-pager
+  exit 1
+fi
 # Initiate the single-node cluster only when it is not one yet.
 if ! mongosh --quiet --eval 'rs.status().ok' >/dev/null 2>&1; then
   mongosh --quiet --eval 'rs.initiate({ _id: "rs0", members: [ { _id: 0, host: "127.0.0.1:27017" } ] })' >/dev/null
@@ -148,7 +165,7 @@ echo "mongo: $(mongosh --quiet --eval 'rs.status().myState' 2>/dev/null || echo 
 
 # --- 3. Redis (loopback only; the distro unit already binds 127.0.0.1) -------
 if ! command -v redis-server >/dev/null 2>&1; then
-  [ "$DISTRO" = apt ] && pkg redis-server || pkg redis
+  if [ "$DISTRO" = apt ]; then pkg redis-server; else pkg redis; fi
 fi
 if [ "$DISTRO" = apt ]; then
   systemctl enable --now redis-server
