@@ -1572,7 +1572,7 @@ function SpecRowCard({
           const commitOthers = async (text: string): Promise<void> => {
             if (!text || !onInjectTask) { onCell(c, text); return; }
             try {
-              const name = await onInjectTask(spec.level, parentName || null, text);
+              const name = await onInjectTask(spec.level ?? 'child', parentName || null, text);
               onCell(c, name);
             } catch {
               onCell(c, text);
@@ -1686,6 +1686,7 @@ function TableRow({
   onRemove,
   specs,
   planner,
+  onInjectTask,
 }: {
   index: number;
   row: Record<string, unknown>;
@@ -1694,6 +1695,7 @@ function TableRow({
   planner?: PlannerOptions;
   onCell: (col: string, v: string) => void;
   onRemove: () => void;
+  onInjectTask?: (level: 'root' | 'child' | 'grandchild', parentName: string | null, name: string) => Promise<string>;
 }) {
   const specByKey = new Map((specs ?? []).map((s) => [s.key, s]));
   return (
