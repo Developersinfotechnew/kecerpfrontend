@@ -43,18 +43,30 @@ DEST_DB=${DEST_DB:-kec_erp}
 [ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 1; }
 
 # --- distro detection --------------------------------------------------------
+# The MongoDB 8 and Node 22 apt repos publish only for LTS releases. On a
+# non-LTS codename (resolute = 26.04) we pin to noble — a later-LTS with a
+# superset of the runtime libraries — so the packages resolve.
+APT_CODENAME=""
 if [ -r /.amzn ]; then
   DISTRO=dnf
 elif [ -r /etc/debian_version ]; then
   . /etc/os-release
-  case "$VERSION_CODENAME" in
-    jammy|noble) DISTRO=apt ;;
-    *) echo "Ubuntu $VERSION_CODENAME unsupported — need 22.04/24.04 or Amazon Linux 2023" >&2; exit 1 ;;
+  case "$ID" in
+    ubuntu)
+      DISTRO=apt
+      APT_CODENAME="${VERSION_CODENAME:-noble}"
+      [ "$APT_CODENAME" = resolute ] && APT_CODENAME=noble
+      ;;
+    *)
+      echo "only Amazon Linux 2023 or Ubuntu are supported" >&2
+      exit 1
+      ;;
   esac
 else
   echo "unknown distro" >&2; exit 1
 fi
-echo "distro: $DISTRO"
+[ -n "$APT_CODENAME" ] || APT_CODENAME=noble
+echo "distro: $DISTRO${APT_CODENAME:+ (apt codename pinned: $APT_CODENAME)}"
 
 pkg_refresh() { [ "$DISTRO" = apt ] && DEBIAN_FRONTEND=noninteractive apt-get -y update || dnf -q makecache; }
 pkg()         { [ "$DISTRO" = apt ] && DEBIAN_FRONTEND=noninteractive apt-get -y install "$@" || dnf -y -q install "$@"; }
@@ -90,7 +102,7 @@ if ! command -v mongod >/dev/null 2>&1; then
     curl -fsSL https://www.mongodb.org/static/pgp/server-8.0.asc \
       | gpg --dearmor -o /etc/apt/trusted.gpg.d/mongodb-org-8.0.gpg
     echo "deb [ arch=$(dpkg --print-architecture) signed-by=/etc/apt/trusted.gpg.d/mongodb-org-8.0.gpg ] \
-https://repo.mongodb.org/apt/ubuntu ${VERSION_CODENAME}/mongodb-org/8.0 multiverse" \
+https://repo.mongodb.org/apt/ubuntu ${APT_CODENAME}/mongodb-org/8.0 multiverse" \
       > /etc/apt/sources.list.d/mongodb-org-8.0.list
     pkg_refresh
     pkg mongodb-org-server mongodb-org-tools
@@ -144,7 +156,7 @@ if [ -n "$DOMAIN" ]; then
       curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' \
         | gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
       echo "deb [signed-by=/usr/share/keyrings/caddy-stable-archive-keyring.gpg] \
-https://dl.cloudsmith.io/public/caddy/stable/deb-amd64 $(lsb_release -cs 2>/dev/null || echo jammy) main" \
+https://dl.cloudsmith.io/public/caddy/stable/deb-amd64 ${APT_CODENAME:-noble} main" \
         > /etc/apt/sources.list.d/caddy-stable.list
       pkg_refresh
       pkg caddy

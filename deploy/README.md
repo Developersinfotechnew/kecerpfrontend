@@ -13,8 +13,10 @@ Internet ──► Caddy (HTTPS, :443)            [only when DOMAIN is set]
 The browser sees a single origin, so the `httpOnly` refresh cookie
 (`sameSite=lax`) behaves exactly as it does behind Vercel's `/api` proxy.
 
-Works on **Amazon Linux 2023** (the AMI actually in use) and **Ubuntu
-22.04/24.04**. The bootstrap auto-detects `dnf` vs `apt`.
+Works on **Amazon Linux 2023** and **Ubuntu 22.04/24.04/26.04**. The
+bootstrap auto-detects `dnf` vs `apt`; on Ubuntu it pins the apt codename
+to an LTS (26.04 "resolute" → `noble`) because the MongoDB 8 and Node 22
+repos only publish for LTS releases.
 
 ## Cost (ap-south-1, new account — free tier applies)
 
