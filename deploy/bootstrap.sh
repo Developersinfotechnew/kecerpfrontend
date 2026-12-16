@@ -265,13 +265,20 @@ if [ -n "$EXPORT_URI" ]; then
   F=/var/backups/kec-mongo/initial.archive.gz
   echo "pulling mongodump from the source database..."
   mongodump --uri "$EXPORT_URI" --db "$SOURCE_DB" --archive="$F" --gzip
-  if [ -n "$BUCKET" ]; then
-    command -v aws >/dev/null 2>&1 || pkg awscli
-    aws s3 cp "$F" "s3://$BUCKET/mongo/restore/kec_erp.archive.gz" \
-      || echo "WARNING: S3 copy failed (attach the kec-erp S3 role to the instance). The local dump at $F is kept."
-  fi
-  mongorestore --archive="$F" --gzip --nsFrom="${SOURCE_DB}\..*" --nsTo="${DEST_DB}\..*"
+  command -v aws >/dev/null 2>&1 || pkg awscli
+  # Whole-database remap via mongorestore's plain '*' glob. The older
+  # '\..*' escaped-dot form did not match its glob syntax and silently
+  # no-opped, leaving the data in SOURCE_DB instead of DEST_DB.
+  mongorestore --archive="$F" --gzip --nsFrom "$SOURCE_DB.*" --nsTo "$DEST_DB.*"
   echo "restored the source database into '$DEST_DB'"
+  if [ -n "$BUCKET" ]; then
+    # Keep the S3 one-shot archive in DEST_DB namespace so RESTORE=1
+    # (which restores without remapping) stays consistent on a clean box.
+    F2=/var/backups/kec-mongo/restore-target.archive.gz
+    mongodump --db "$DEST_DB" --archive="$F2" --gzip
+    aws s3 cp "$F2" "s3://$BUCKET/mongo/restore/kec_erp.archive.gz" \
+      || echo "WARNING: S3 copy failed (attach the kec-erp S3 role to the instance). The local dump at $F2 is kept."
+  fi
 elif [ "$RESTORE" = 1 ]; then
   [ -n "$BUCKET" ] || { echo "RESTORE=1 needs BUCKET set" >&2; exit 1; }
   command -v aws >/dev/null 2>&1 || pkg awscli
