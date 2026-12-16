@@ -1098,9 +1098,12 @@ export default function EpcComparativePage() {
       ...Q.flatMap((s) => [`${s} (₹/unit)`, `${s} amount`]),
       'Lowest', 'Awarded to',
     ];
+    // flatMap would infer string[] here and break the 'left' | 'right'
+    // literal type, so the supplier-cell alignments come from a typed const.
+    const SUPPLIER_COL_ALIGNS: Array<'left' | 'right'> = ['right', 'right'];
     const aligns: Array<'left' | 'right'> = [
       'left', 'left', 'left', 'left', 'right',
-      ...Q.flatMap(() => ['right', 'right']),
+      ...Q.flatMap(() => SUPPLIER_COL_ALIGNS),
       'right', 'left',
     ];
     const lineRows = view.lines.map((l, i) => {
