@@ -69,8 +69,13 @@ export const fmtDay = (v: unknown): string => {
   return d.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
 };
 
-/** Today as YYYY-MM-DD for <input type="date">. */
-const todayIso = (): string => new Date().toISOString().slice(0, 10);
+/** Today as YYYY-MM-DD for <input type="date"> — built from local date pieces.
+ *  toISOString() is UTC, so at UTC+5:30 the first 5:30 of the morning would
+ *  save yesterday's date. */
+const todayIso = (): string => {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+};
 
 /**
  * A failed save, in words the operator can act on.
@@ -90,8 +95,10 @@ function explain(e: unknown): string {
   return e instanceof Error && e.message ? e.message : 'Could not save the indent';
 }
 
-/** A stored date as YYYY-MM-DD, or empty string when absent. */
-const isoDay = (v: unknown): string => {
+/** A stored date as YYYY-MM-DD, or empty string when absent. <input
+ *  type="date"> only speaks this shape, so every screen that loads a stored
+ *  date into one trims through this. */
+export const isoDay = (v: unknown): string => {
   if (v === null || v === undefined || String(v).trim() === '') return '';
   const s = String(v);
   // Backend may return ISO timestamp or already-trimmed date.
@@ -368,14 +375,14 @@ export function IndentDialog({
             <table className="w-full border-collapse text-[12.5px]">
               <thead style={{ background: 'var(--panel-2)' }}>
                 <tr>
-                  {['Item no', 'Description', 'BOQ qty', 'Balance', 'Rate', 'Indent qty', 'Amount'].map((h, i) => (
+                  {['Item no', 'Description', 'Unit', 'BOQ qty', 'Balance', 'Rate', 'Indent qty', 'Amount'].map((h, i) => (
                     <th
                       key={i}
                       className="px-2 py-1 text-[11px] font-semibold"
                       style={{
                         border: '1px solid var(--line)',
                         color: 'var(--muted)',
-                        textAlign: i >= 2 ? 'right' : 'left',
+                        textAlign: i >= 3 ? 'right' : 'left',
                         textTransform: 'uppercase',
                         letterSpacing: '.04em',
                       }}
@@ -388,7 +395,7 @@ export function IndentDialog({
               <tbody>
                 {shown.length === 0 ? (
                   <tr>
-                    <td colSpan={7} className="px-3 py-6 text-center" style={{ color: 'var(--muted)' }}>
+                    <td colSpan={8} className="px-3 py-6 text-center" style={{ color: 'var(--muted)' }}>
                       {boq.length === 0 ? 'Add BOQ items first.' : 'No items match the filter.'}
                     </td>
                   </tr>
@@ -407,6 +414,7 @@ export function IndentDialog({
                       <tr key={b.id}>
                         <td className="num px-2 py-1.5" style={{ border: '1px solid var(--line)', color: 'var(--muted)' }}>{b.ref}</td>
                         <td className="px-2 py-1.5" style={{ border: '1px solid var(--line)' }}>{String(b.data.description ?? '')}</td>
+                        <td className="px-2 py-1.5" style={{ border: '1px solid var(--line)' }}>{String(b.data.unit ?? '')}</td>
                         <td className="num px-2 py-1.5 text-right" style={{ border: '1px solid var(--line)' }}>
                           <span title={lump ? 'Lump-sum line: no BOQ qty, so it carries one unit priced at the whole amount.' : 'BOQ qty'}>
                             {hasQ ? qtyf(Number(b.data.quantity) || 0) : lump ? 'lump sum' : '—'}

@@ -84,6 +84,16 @@ export default function EpcDsrPage() {
     return lines.filter((s) => s !== '');
   };
 
+  /** Format a stored date (ISO or date-string) for a register cell, or an
+   *  em dash when empty; keeps the raw value if it is not a parseable date. */
+  const fmtDay = (v: unknown): string => {
+    if (v === null || v === undefined || String(v).trim() === '') return '—';
+    const d = new Date(String(v));
+    return Number.isNaN(d.getTime())
+      ? String(v)
+      : d.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
+  };
+
   const visible = useMemo(() => {
     if (!filter.trim()) return rows;
     const q = filter.trim().toLowerCase();
@@ -116,34 +126,65 @@ export default function EpcDsrPage() {
           const imgs: string[] = Array.isArray(v) ? v : v ? [String(v)] : [];
           cells.push(imgs.length > 0 ? <span key={f.key} className="text-xs" style={{ color: 'var(--muted)' }}>{imgs.length} photo{imgs.length > 1 ? 's' : ''}</span> : '—');
         } else if (f.key === 'planTasks') {
-          // The day's task list: one line per main task, its % first. The
-          // full table lives in the form; the register reads the top level
-          // at a glance.
-          const lines = planTaskLines(r);
+          // The day's task list as its own mini-table: one row per task, with
+          // main / sub / activity / quantity / % as separate columns, not a
+          // run-on string. Full editing still lives in the form.
+          const rows: Array<Record<string, unknown>> = Array.isArray(v)
+            ? (v as Array<Record<string, unknown>>).filter((x) => x && typeof x === 'object')
+            : [];
+          const show = rows.slice(0, 4);
           cells.push(
-            lines.length > 0 ? (
-              <span key={f.key} className="text-xs" style={{ color: 'var(--muted)' }}>
-                {lines.slice(0, 3).join(' · ')}
-                {lines.length > 3 ? ` +${lines.length - 3}` : ''}
-              </span>
+            show.length > 0 ? (
+              <div key={f.key} className="text-xs" style={{ color: 'var(--muted)' }}>
+                {/* Hug its content instead of stretching across the wide
+                    register column — that stretch is what opened the big
+                    gaps between Main / Sub / Activity. */}
+                <table style={{ borderCollapse: 'collapse', width: 'fit-content' }}>
+                  <tbody>
+                    {show.map((row, i) => {
+                      const main = String(row.mainTask ?? '').trim();
+                      const sub = String(row.subTask ?? '').trim();
+                      const act = String(row.activity ?? '').trim();
+                      const est = String(row.qtyEstimated ?? '').trim();
+                      const actQty = String(row.qtyActual ?? '').trim();
+                      const qty = [est, actQty].filter((s) => s !== '').join(' → ');
+                      const pct = String(row.percentComplete ?? '').trim();
+                      return (
+                        <tr key={i} style={{ color: 'var(--text)' }}>
+                          <td style={{ padding: '1px 8px 1px 0', whiteSpace: 'nowrap' }}>{main || '—'}</td>
+                          <td style={{ padding: '1px 8px 1px 0', whiteSpace: 'nowrap' }}>{sub || '—'}</td>
+                          <td style={{ padding: '1px 8px 1px 0', whiteSpace: 'nowrap' }}>{act || '—'}</td>
+                          <td style={{ padding: '1px 8px 1px 0', whiteSpace: 'nowrap' }}>{qty || '—'}</td>
+                          <td style={{ padding: '1px 0', whiteSpace: 'nowrap' }}>{pct !== '' ? `${pct}%` : '—'}</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+                {rows.length > 4 ? <div style={{ marginTop: 2 }}>+{rows.length - 4} more</div> : null}
+              </div>
             ) : '—',
           );
+        } else if (f.type === 'date') {
+          cells.push(<span key={f.key} className="num whitespace-nowrap">{fmtDay(v)}</span>);
         } else {
-          cells.push(<span key={f.key}>{String(v ?? '') || '—'}</span>);
+          cells.push(<span key={f.key} className="whitespace-nowrap">{String(v ?? '') || '—'}</span>);
         }
       }
       cells.push(<span key="ref" className="num">{r.ref}</span>);
       const approved = isApproved(r.ref);
       const chain = hasChain(r.ref);
-      // Fixed min-width + centred label so Edit and Details render the same
-      // size box, whichever one a row shows.
-      const cls = 'small whitespace-nowrap min-w-[84px] justify-center';
+      // Fixed equal width, no-wrap, centred — one line, whichever subset a
+      // row shows. w-[120px] is just wide enough for "Raise requirement"
+      // (the longest label) with no slack, so all three buttons stay
+      // compact; the shorter ones pad out to match, not grow.
+      const cls = 'small whitespace-nowrap w-[120px] justify-center';
       // Same row rule the other registers follow: while the chain is in
       // flight, or once it approves, the row shows Details — the submit
       // already sent the report into approval, and a settled report is a
       // fact to read, not to change.
       cells.push(
-        <span key="actions" className="flex flex-wrap items-center justify-end gap-1.5">
+        <span key="actions" className="flex flex-nowrap items-center justify-end gap-1.5" style={{ minWidth: 270 }}>
           {!approved && !inApproval(r.ref) ? <Button variant="primary" className={cls} onClick={() => { setEditing(r); setFormOpen(true); }}>Edit</Button> : null}
           {approved || chain || inApproval(r.ref) ? (
             <Button variant="primary" className={cls} disabled={detailBusy} onClick={() => void openDetail(r.ref)}>Details</Button>
@@ -198,6 +239,7 @@ export default function EpcDsrPage() {
       ) : (
         <Panel>
           <DataTable
+            dense
             columns={cols}
             rows={rowsData}
             empty="No daily site reports yet."

@@ -563,10 +563,13 @@ export function DataTable({
   columns,
   rows,
   empty = 'Nothing to show.',
+  dense,
 }: {
   columns: Column[];
   rows: ReactNode[][];
   empty?: string;
+  /** Tighter cells for wide registers: less row height, narrower column gaps. */
+  dense?: boolean;
 }) {
   if (!rows.length) {
     return (
@@ -578,13 +581,17 @@ export function DataTable({
 
   return (
     <div className="overflow-x-auto">
-      <table className="w-full border-collapse">
+      <table className={dense ? 'border-collapse text-[12px]' : 'w-full border-collapse'}>
         <thead>
           <tr>
             {columns.map((c) => (
               <th
                 key={c.key}
-                className="px-4 py-[9px] text-[11.5px] font-semibold whitespace-nowrap"
+                className={
+                  dense
+                    ? 'px-2.5 py-[7px] text-[11.5px] font-semibold whitespace-nowrap'
+                    : 'px-4 py-[9px] text-[11.5px] font-semibold whitespace-nowrap'
+                }
                 style={{
                   textAlign: c.align ?? 'left',
                   color: 'var(--muted)',
@@ -603,7 +610,11 @@ export function DataTable({
               {row.map((cell, ci) => (
                 <td
                   key={ci}
-                  className="px-4 py-2.5 align-middle text-[13px]"
+                  className={
+                    dense
+                      ? 'px-2.5 py-[5px] align-middle text-[12px]'
+                      : 'px-4 py-2.5 align-middle text-[13px]'
+                  }
                   style={{
                     textAlign: columns[ci]?.align ?? 'left',
                     borderBottom:

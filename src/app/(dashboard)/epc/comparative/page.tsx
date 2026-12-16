@@ -1,0 +1,2300 @@
+'use client';
+
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type ReactNode,
+} from 'react';
+
+import { RFQ_DEFAULT_TERMS, RfqFormBody, type RfqSupplierRow, type RfqTermRow } from '@/components/RfqFormBody';
+import { BOQ_KEY, IND_KEY, counts, fmtDay, inr, isoDay, linesOf, qtyf } from '@/components/IndentDialog';
+import {
+  Button, Chip, DataTable, Notice, PageHead, Panel, type ChipTone,
+} from '@/components/ui';
+import { toast } from '@/components/toast';
+import {
+  AWD_KEY, CST_KEY, awardedTotal, awardsOf, clearChecks, commStats, criteriaOf,
+  defaultCriteria, decisionsOf, isCleared, lowestOf, marksOf, qrate, remarksOf,
+  supplierContact, suppliersOf, termsOf, techResult, techState, viewOf,
+  type ClearCheck, type CstCriterion, type RfqView, type SupplierStats,
+} from '@/lib/comparative';
+import { lineRate } from '@/lib/boq-price';
+import { openPrintReport } from '@/lib/print-report';
+import { records } from '@/lib/services';
+import { parseXlsxGrid } from '@/lib/xlsx-parse';
+import { useSession } from '@/app/session';
+import type { RecordRow } from '@/lib/types';
+
+/**
+ * Comparative statement — the client's "BOQ Indent Desk" two-stage comparison
+ * of an RFQ's quotations, ported onto the live registers:
+ *
+ *   1. Technical evaluation: marks against weighted criteria, a recorded
+ *      decision per supplier, then a named clearance. Everything locks.
+ *   2. Commercial comparison: only the qualified suppliers, ranked on the
+ *      landed total (basic + GST + freight), with L1/L2 and per-item awards.
+ *
+ * Nothing is stored as a snapshot: the numbers are derived from
+ * rfq_registers (suppliers + terms), rfq_quotes (the rates) and the
+ * comparative_statements row (marks, decisions, clearance). award_lines
+ * carry the awarded vendor and rate — exactly what the PO module inherits.
+ * The print formats and CSV exports mirror the desk's print-and-export tab.
+ */
+
+const RFQ_KEY = 'rfq_registers';
+const QUOTE_KEY = 'rfq_quotes';
+const PO_KEY = 'purchase_orders';
+
+const RFQ_STATUSES = [
+  'Not yet issued', 'RFQ issued', 'Awaiting offers', 'Offers received',
+  'Technical evaluation', 'Commercial evaluation', 'PO placed', 'Closed',
+];
+
+const RFQ_STATUS_TONE: Record<string, ChipTone> = {
+  'Not yet issued': 'mute',
+  'RFQ issued': 'info',
+  'Awaiting offers': 'warn',
+  'Offers received': 'warn',
+  'Technical evaluation': 'warn',
+  'Commercial evaluation': 'warn',
+  'PO placed': 'ok',
+  Closed: 'ok',
+};
+
+const TECH_TONE: Record<string, ChipTone> = {
+  Cleared: 'ok',
+  'In evaluation': 'warn',
+  'Not started': 'mute',
+};
+
+const INP = 'mt-1 w-full rounded px-2.5 py-[6px] text-[13px] outline-none';
+const INP_STYLE: CSSProperties = { border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' };
+const CELL_BORDER: CSSProperties = { border: '1px solid var(--line)' };
+const TH: CSSProperties = { border: '1px solid var(--line)', color: 'var(--muted)', textTransform: 'uppercase', letterSpacing: '.04em', fontSize: 11, fontWeight: 600 };
+const TH_STYLE: CSSProperties = { ...TH, background: 'var(--panel-2)' };
+const TERM_INPUT: CSSProperties = { ...INP_STYLE, width: 92, marginTop: 0, padding: '3px 6px' };
+
+/** Today as YYYY-MM-DD from LOCAL date pieces. toISOString() is UTC: at
+ *  UTC+5:30 the first 5:30 of the morning would report yesterday. */
+function todayIso(): string {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+function addDaysIso(base: string, days: number): string {
+  const d = new Date(`${base}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().slice(0, 10);
+}
+
+/** The desk's date format, dd-mm-yyyy: the `rfqDate` field is free text and
+ *  prints exactly as the operator typed it — no ISO conversion. */
+function todayDmy(): string {
+  const d = new Date();
+  return String(d.getDate()).padStart(2, '0') + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getFullYear());
+}
+
+/** Same escaping as the BOQ Indent Desk's CSV download. */
+function downloadCsv(name: string, rows: (string | number)[][]): void {
+  const csv = rows
+    .map((r) =>
+      r
+        .map((c) => {
+          const s = String(c ?? '');
+          return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+        })
+        .join(','),
+    )
+    .join('\n');
+  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+/** RFC-4180 CSV, the same grid shape parseXlsxGrid returns. */
+function parseCsvText(text: string): string[][] {
+  const grid: string[][] = [];
+  let cell = '';
+  let row: string[] = [];
+  let inQ = false;
+  const first = text.split('\n')[0] ?? '';
+  const tabs = first.split('\t').length;
+  const commas = first.split(',').length;
+  const semis = first.split(';').length;
+  const delim = tabs > semis && tabs > commas ? '\t' : semis > commas ? ';' : ',';
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (inQ) {
+      if (c === '"') {
+        if (text[i + 1] === '"') {
+          cell += '"';
+          i++;
+        } else inQ = false;
+      } else cell += c;
+      continue;
+    }
+    if (c === '"') {
+      inQ = true;
+      continue;
+    }
+    if (c === delim) {
+      row.push(cell);
+      cell = '';
+      continue;
+    }
+    if (c === '\n') {
+      row.push(cell);
+      grid.push(row);
+      row = [];
+      cell = '';
+      continue;
+    }
+    if (c === '\r') continue;
+    cell += c;
+  }
+  if (cell !== '' || row.length > 0) {
+    row.push(cell);
+    grid.push(row);
+  }
+  return grid.filter((r) => r.some((c) => c.trim() !== ''));
+}
+
+type CstTable = Array<Record<string, unknown>>;
+
+function asRows(v: unknown): CstTable {
+  if (!Array.isArray(v)) return [];
+  return v.filter((r): r is Record<string, unknown> => r !== null && typeof r === 'object' && !Array.isArray(r));
+}
+
+function mergeMark(rows: unknown, s: string, c: string, v: number | null): unknown {
+  const list = asRows(rows);
+  const i = list.findIndex((r) => String(r.s ?? '') === s && String(r.c ?? '') === c);
+  if (v === null) {
+    if (i >= 0) list.splice(i, 1);
+  } else if (i >= 0) {
+    list[i] = { s, c, v };
+  } else {
+    list.push({ s, c, v });
+  }
+  return list;
+}
+
+function mergeDecide(rows: unknown, s: string, decision: string, remark: string): unknown {
+  const list = asRows(rows);
+  const i = list.findIndex((r) => String(r.supplier ?? '') === s);
+  const entry = { supplier: s, decision, remark };
+  if (i >= 0) list[i] = entry;
+  else list.push(entry);
+  return list;
+}
+
+function mergeTerm(rows: unknown, s: string, key: string, value: string): unknown {
+  const list = asRows(rows);
+  const i = list.findIndex((r) => String(r.s ?? '') === s);
+  if (i >= 0) list[i] = { ...list[i], [key]: value };
+  else list.push({ s, [key]: value });
+  return list;
+}
+
+/** The L1 supplier of a stats map, or null when nobody quoted every item. */
+function l1Of(stats: Map<string, SupplierStats>): string | null {
+  const hit = [...stats.entries()].find(([, x]) => x.rank === 1);
+  return hit ? hit[0] : null;
+}
+
+export default function EpcComparativePage() {
+  const { can } = useSession();
+  const mayCreate = can('procurement:create');
+  const mayBoq = can('boq:update');
+
+  const [tab, setTab] = useState<'cst' | 'rfq'>('cst');
+
+  /* registers */
+  const [rfqs, setRfqs] = useState<RecordRow[]>([]);
+  const [quotes, setQuotes] = useState<RecordRow[]>([]);
+  const [boq, setBoq] = useState<RecordRow[]>([]);
+  const [indents, setIndents] = useState<RecordRow[]>([]);
+  const [csts, setCsts] = useState<RecordRow[]>([]);
+  const [awards, setAwards] = useState<RecordRow[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  /* the selected RFQ and its statement */
+  const [selId, setSelId] = useState('');
+  const [cstView, setCstView] = useState<'tech' | 'comm'>('tech');
+
+  /* RFQ form (create / edit items, suppliers, terms) */
+  const [rfqForm, setRfqForm] = useState<RecordRow | 'new' | null>(null);
+  const [formBusy, setFormBusy] = useState(false);
+  const [formErr, setFormErr] = useState('');
+  const [fItem, setFItem] = useState('');
+  const [fPrRef, setFPrRef] = useState('');
+  const [fDueDate, setFDueDate] = useState('');
+  const [fVendorsInvited, setFVendorsInvited] = useState('0');
+  const [fRemarks, setFRemarks] = useState('');
+  const [fStatus, setFStatus] = useState('Not yet issued');
+  const [fLines, setFLines] = useState<Record<string, string>>({});
+  const [fFilter, setFFilter] = useState('');
+  /* The desk's New RFQ dialog head fields: date, delivery site, subject and
+     the terms printed on the RFQ. */
+  const [fRfqDate, setFRfqDate] = useState('');
+  const [fDeliverySite, setFDeliverySite] = useState('');
+  const [fSubject, setFSubject] = useState('');
+  const [fRfqTerms, setFRfqTerms] = useState(RFQ_DEFAULT_TERMS);
+  const [supList, setSupList] = useState<RfqSupplierRow[]>([]);
+  const [termRows, setTermRows] = useState<Record<string, RfqTermRow>>({});
+
+  /* rate entry: the grid, the paste box and the sheet import */
+  const [rateDraft, setRateDraft] = useState<Record<string, Record<string, string>>>({});
+  const [pasteSup, setPasteSup] = useState('');
+  const [pasteText, setPasteText] = useState('');
+  const importRef = useRef<HTMLInputElement>(null);
+
+  const boqByRef = useMemo(() => new Map(boq.map((b) => [b.ref, b])), [boq]);
+
+  /* The same indent balance the RFQ form body prefills from. */
+  const indented = useMemo(() => {
+    const byRef = new Map<string, number>();
+    for (const p of indents) {
+      if (!counts(p)) continue;
+      for (const l of linesOf(p)) byRef.set(l.boqRef, (byRef.get(l.boqRef) ?? 0) + l.qty);
+    }
+    return byRef;
+  }, [indents]);
+
+  /* Live selections for the form body's footer. */
+  const [nSel, selValue] = useMemo(() => {
+    let n = 0;
+    let t = 0;
+    for (const [ref, v] of Object.entries(fLines)) {
+      const qn = Number(v) || 0;
+      if (qn <= 0) continue;
+      n += 1;
+      t += qn * lineRate(boqByRef.get(ref));
+    }
+    return [n, t];
+  }, [fLines, boqByRef]);
+
+  /* ------------------------------------------------------------------ */
+  /*  Load                                                               */
+  /* ------------------------------------------------------------------ */
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    const failed: string[] = [];
+    try {
+      setRfqs((await records.list(RFQ_KEY, { limit: 500 })).items);
+    } catch (err) {
+      failed.push(`RFQ register — ${err instanceof Error ? err.message : 'could not load'} — if the register is missing, restart the backend so the catalogue sync seeds it`);
+    }
+    try {
+      setQuotes((await records.list(QUOTE_KEY, { limit: 500 })).items);
+    } catch {
+      setQuotes([]);
+    }
+    try {
+      const [bPage, iPage] = await Promise.all([
+        records.list(BOQ_KEY, { limit: 500 }),
+        records.list(IND_KEY, { limit: 500 }),
+      ]);
+      setBoq(bPage.items);
+      setIndents(iPage.items);
+    } catch {
+      setBoq([]);
+      setIndents([]);
+    }
+    try {
+      setCsts((await records.list(CST_KEY, { limit: 500 })).items);
+    } catch (err) {
+      failed.push(`Statements — ${err instanceof Error ? err.message : 'could not load'} — if the register is missing, restart the backend so the catalogue sync seeds it`);
+    }
+    try {
+      setAwards((await records.list(AWD_KEY, { limit: 500 })).items);
+    } catch {
+      setAwards([]);
+    }
+    if (failed.length > 0) setError(failed.join(' · '));
+    setLoading(false);
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  /* ------------------------------------------------------------------ */
+  /*  The selected RFQ's live view                                       */
+  /* ------------------------------------------------------------------ */
+
+  const rfq = useMemo(() => rfqs.find((r) => r.id === selId) ?? null, [rfqs, selId]);
+  const cstRow = useMemo(
+    () => (rfq ? csts.find((c) => String(c.data.rfqRef ?? '') === rfq.ref) : undefined),
+    [csts, rfq],
+  );
+  const view = useMemo(() => (rfq ? viewOf(rfq, quotes, cstRow) : null), [rfq, quotes, cstRow]);
+  const viewAwards = useMemo(
+    () => (rfq ? awardsOf(awards, rfq.ref) : new Map<string, string>()),
+    [awards, rfq],
+  );
+  const stats = useMemo(
+    () => (view ? commStats(view, boqByRef) : new Map<string, SupplierStats>()),
+    [view, boqByRef],
+  );
+  const cleared = view ? isCleared(view.cst) : false;
+
+  function selectRfq(id: string, forceComm?: boolean) {
+    setSelId(id);
+    const r = rfqs.find((x) => x.id === id);
+    const c = r ? csts.find((x) => String(x.data.rfqRef ?? '') === r.ref) : undefined;
+    setCstView(forceComm === true || isCleared(c) ? 'comm' : 'tech');
+  }
+
+  /* ------------------------------------------------------------------ */
+  /*  Statement persistence                                              */
+  /* ------------------------------------------------------------------ */
+
+  async function saveCst(mut: (d: Record<string, unknown>) => void): Promise<boolean> {
+    if (!rfq || !view || busy) return false;
+    setBusy(true);
+    const base: Record<string, unknown> = cstRow
+      ? { ...cstRow.data }
+      : {
+          rfqRef: rfq.ref,
+          rfqNo: String(rfq.data.item ?? rfq.ref),
+          // The RFQ's own subject when it has one; remarks on old rows.
+          subject: String(rfq.data.subject ?? rfq.data.remarks ?? ''),
+          cutoff: 60,
+          criteria: defaultCriteria().map((c) => ({ ...c })),
+          status: 'In progress',
+        };
+    const draft = structuredClone(base);
+    mut(draft);
+    try {
+      if (cstRow) await records.update(CST_KEY, cstRow.id, { data: draft });
+      else await records.create(CST_KEY, { data: draft });
+      await load();
+      return true;
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Could not save the statement', 'warn', 8000);
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  /** The desk's rule: after clearance the technical inputs are locked; the
+   *  sub-views read `cleared` directly. */
+
+  function onCstField(key: string, value: string | boolean): void {
+    void saveCst((d) => {
+      const prefix = ['criterionName:', 'criterionMax:', 'criterionMin:', 'criterionMust:']
+        .find((pfx) => key.startsWith(pfx));
+      if (prefix) {
+        const cid = key.slice(prefix.length);
+        const list = asRows(d.criteria);
+        const i = list.findIndex((c) => String(c.id ?? '') === cid);
+        if (i < 0) return;
+        if (prefix === 'criterionName:') list[i] = { ...list[i], name: String(value) };
+        else if (prefix === 'criterionMax:') list[i] = { ...list[i], max: Number(value) || 0 };
+        else if (prefix === 'criterionMin:') list[i] = { ...list[i], min: Number(value) || 0 };
+        else list[i] = { ...list[i], must: value === true };
+        d.criteria = list;
+        return;
+      }
+      if (key === 'cutoff') d.cutoff = Number(value) || 0;
+      else d[key] = value; // clearedBy, clearanceRemark, …
+    });
+  }
+
+  async function addCriterion(): Promise<void> {
+    if (!view) return;
+    await saveCst((d) => {
+      const list = asRows(d.criteria);
+      list.push({ id: `x${Date.now()}`, name: 'New criterion', max: 10, min: 0, must: false });
+      d.criteria = list;
+    });
+  }
+
+  async function removeCriterion(id: string): Promise<void> {
+    if (!view) return;
+    await saveCst((d) => {
+      d.criteria = asRows(d.criteria).filter((c) => String(c.id ?? '') !== id);
+      d.marks = asRows(d.marks).filter((m) => String(m.c ?? '') !== id);
+    });
+  }
+
+  async function applyRecommended(): Promise<void> {
+    if (!view || cleared) return;
+    await saveCst((d) => {
+      const list = asRows(d.decision);
+      for (const s of view.sups) {
+        const res = techResult(view, s);
+        const rec = res.auto === 'Qualified' ? 'Qualified' : res.auto === 'Not qualified' ? 'Disqualified' : '';
+        if (!rec) continue;
+        const i = list.findIndex((r) => String(r.supplier ?? '') === s);
+        const cur = i >= 0 ? list[i] : undefined;
+        const remark =
+          res.fails.length > 0 && rec === 'Disqualified'
+            ? String(cur?.remark ?? '') || `Failed mandatory: ${res.fails.join(', ')}`
+            : String(cur?.remark ?? '');
+        const entry = { supplier: s, decision: rec, remark };
+        if (i >= 0) list[i] = entry;
+        else list.push(entry);
+      }
+      d.decision = list;
+    });
+  }
+
+  async function clearTech(): Promise<void> {
+    if (!view) return;
+    const bad = clearChecks(view).filter((c) => !c.ok);
+    if (bad.length > 0) {
+      toast(`Cannot clear yet: ${bad[0].label}${bad[0].detail ? ` (${bad[0].detail})` : ''}`, 'warn', 10000);
+      return;
+    }
+    const okSave = await saveCst((d) => {
+      d.cleared = true;
+      d.clearedOn = todayIso();
+      d.status = 'Cleared';
+    });
+    if (okSave && rfq) {
+      await records.update(RFQ_KEY, rfq.id, { data: { status: 'Commercial evaluation' } }).catch(() => undefined);
+      setCstView('comm');
+      toast('Technical evaluation cleared. Commercial comparison is open.', 'ok');
+    }
+  }
+
+  async function reopenTech(): Promise<void> {
+    if (!view || !rfq) return;
+    if (!window.confirm('Reopen the technical evaluation? Recorded awards for this RFQ will be removed.')) return;
+    await saveCst((d) => {
+      d.cleared = false;
+      d.clearanceRemark = '';
+      d.status = 'In progress';
+    });
+    for (const a of awards) {
+      if (String(a.data.rfqRef ?? '') === rfq.ref) {
+        await records.remove(AWD_KEY, a.id).catch(() => undefined);
+      }
+    }
+    await records.update(RFQ_KEY, rfq.id, { data: { status: 'Offers received' } }).catch(() => undefined);
+    setCstView('tech');
+    toast('Technical evaluation reopened. Awards were removed.', 'ok');
+    await load();
+  }
+
+  /* ------------------------------------------------------------------ */
+  /*  Commercial stage actions                                          */
+  /* ------------------------------------------------------------------ */
+
+  /** Write one award line (upsert). An empty supplier removes it. */
+  async function applyAward(boqRef: string, supplier: string): Promise<void> {
+    if (!view || !rfq) return;
+    const line = view.lines.find((l) => l.boqRef === boqRef);
+    if (!line) return;
+    const rate = supplier ? qrate(view, supplier, boqRef) : 0;
+    const existing = awards.find(
+      (a) => String(a.data.rfqRef ?? '') === rfq.ref && String(a.data.boqRef ?? '') === boqRef,
+    );
+    const payload: Record<string, unknown> = {
+      rfqRef: rfq.ref,
+      rfqNo: String(rfq.data.item ?? rfq.ref),
+      boqRef,
+      item: String(boqByRef.get(boqRef)?.data.description ?? boqRef),
+      qty: line.qty,
+      vendor: supplier,
+    };
+    if (supplier && rate > 0) {
+      payload.awardedRate = rate;
+      payload.amount = Math.round(rate * line.qty * 100) / 100;
+    }
+    try {
+      if (!supplier) {
+        if (existing) await records.remove(AWD_KEY, existing.id);
+      } else if (existing) {
+        await records.update(AWD_KEY, existing.id, { data: payload });
+      } else {
+        await records.create(AWD_KEY, { data: payload });
+      }
+      await load();
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Could not save the award', 'warn');
+    }
+  }
+
+  async function awardAll(mode: 'lowest' | 'l1'): Promise<void> {
+    if (!view || !rfq) return;
+    if (!cleared) {
+      toast('Technical clearance is pending. Clear it in the technical tab first.', 'warn');
+      return;
+    }
+    const chosen = new Map<string, string>();
+    if (mode === 'l1') {
+      const l1 = l1Of(stats);
+      if (!l1) {
+        toast('No supplier quoted every item, so there is no L1 to award everything to.', 'warn', 8000);
+        return;
+      }
+      for (const l of view.lines) {
+        if (qrate(view, l1, l.boqRef) > 0) chosen.set(l.boqRef, l1);
+      }
+    } else {
+      for (const l of view.lines) {
+        const lo = lowestOf(view, l.boqRef, true);
+        if (lo) chosen.set(l.boqRef, lo.supplier);
+      }
+    }
+    if (chosen.size === 0) {
+      toast('No qualified supplier has rates to award.', 'warn');
+      return;
+    }
+    await Promise.all([...chosen.entries()].map(([b, s]) => applyAward(b, s)));
+    toast(`Awarded ${chosen.size} item(s).`, 'ok');
+  }
+
+  /** CR-6: write the awarded supplier's rate back into the BOQ register. */
+  async function updateBoqRates(): Promise<void> {
+    if (!view || !rfq) return;
+    if (!mayBoq) {
+      toast('You do not have BOQ update rights.', 'warn');
+      return;
+    }
+    let n = 0;
+    for (const l of view.lines) {
+      const s = viewAwards.get(l.boqRef);
+      if (!s) continue;
+      const rate = qrate(view, s, l.boqRef);
+      if (!(rate > 0)) continue;
+      const bRow = boqByRef.get(l.boqRef);
+      if (!bRow) continue;
+      try {
+        await records.update(BOQ_KEY, bRow.id, { data: { rate: String(Math.round(rate)) } });
+        n++;
+      } catch {
+        // One failed line is reported in the total; the rest stand.
+      }
+    }
+    await load();
+    toast(n > 0 ? `Updated ${n} BOQ rate(s) from the awarded quotes.` : 'Award some items first.', n > 0 ? 'ok' : 'warn', 8000);
+  }
+
+  /** The PO handoff: one PO per awarded item, writing poRef back. */
+  async function createPos(): Promise<void> {
+    if (!view || !rfq) return;
+    if (!mayCreate) {
+      toast('You do not have PO create rights.', 'warn');
+      return;
+    }
+    const missing = awards.filter(
+      (a) => String(a.data.rfqRef ?? '') === rfq.ref && !String(a.data.poRef ?? '').trim(),
+    );
+    if (missing.length === 0) {
+      toast('Every awarded item already has a PO reference.', 'warn');
+      return;
+    }
+    let n = 0;
+    for (const a of missing) {
+      const rate = Number(a.data.awardedRate ?? 0);
+      const qty = Number(a.data.qty ?? 0);
+      const vendor = String(a.data.vendor ?? '').trim();
+      if (!vendor || !(rate > 0)) continue;
+      try {
+        const created = await records.create(PO_KEY, {
+          data: {
+            vendor,
+            item: String(a.data.item ?? '').trim() || String(a.data.boqRef ?? ''),
+            value: Math.round((rate * qty) / 100000 * 100) / 100, // ₹L
+            prRef: String(rfq.data.prRef ?? rfq.ref),
+          },
+        });
+        await records.update(AWD_KEY, a.id, { data: { poRef: created.ref } });
+        n++;
+      } catch (err) {
+        toast(err instanceof Error ? err.message : 'Could not create the PO', 'warn', 10000);
+        return;
+      }
+    }
+    await load();
+    toast(`Created ${n} PO(s) from ${missing.length} awarded item(s).`, 'ok', 10000);
+  }
+
+  /** GST/freight etc. live on the RFQ (supTerms); the grid edits in place. */
+  async function setTerm(s: string, key: 'pay' | 'days' | 'valid' | 'gst' | 'freight', value: string): Promise<void> {
+    if (!rfq) return;
+    try {
+      const next = mergeTerm(asRows(rfq.data.supTerms), s, key, value);
+      await records.update(RFQ_KEY, rfq.id, { data: { supTerms: next } });
+      await load();
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Could not save the terms', 'warn');
+    }
+  }
+
+  /* ------------------------------------------------------------------ */
+  /*  RFQ form: open / save                                              */
+  /* ------------------------------------------------------------------ */
+
+  function nextRfqNo(): string {
+    let mx = 0;
+    for (const r of rfqs) {
+      const m = /(\d+)$/.exec(String(r.data.item ?? ''));
+      if (m) mx = Math.max(mx, Number(m[1]));
+    }
+    return `RFQ-${new Date().getFullYear()}-${String(mx + 1).padStart(3, '0')}`;
+  }
+
+  function openRfqForm(row: RecordRow | 'new') {
+    setRfqForm(row);
+    setFormErr('');
+    setFFilter('');
+    setRateDraft({});
+    setPasteSup('');
+    setPasteText('');
+    if (row === 'new') {
+      setFItem(nextRfqNo());
+      setFPrRef('');
+      // Desk defaults: a seven-day quotation window, today's date (dd-mm-yyyy
+      // text), the standard terms printed on every RFQ.
+      setFDueDate(addDaysIso(todayIso(), 7));
+      setFRfqDate(todayDmy());
+      setFDeliverySite('');
+      setFSubject('');
+      setFRfqTerms(RFQ_DEFAULT_TERMS);
+      setFVendorsInvited('0');
+      setFRemarks('');
+      setFStatus('Not yet issued');
+      setFLines({});
+      setSupList([]);
+      setTermRows({});
+      return;
+    }
+    setFItem(String(row.data.item ?? ''));
+    setFPrRef(String(row.data.prRef ?? ''));
+    setFDueDate(isoDay(row.data.dueDate));
+    setFVendorsInvited(String(row.data.vendorsInvited ?? '0'));
+    setFRemarks(String(row.data.remarks ?? ''));
+    setFStatus(String(row.data.status ?? 'Not yet issued'));
+    setFRfqDate(String(row.data.rfqDate ?? ''));
+    setFDeliverySite(String(row.data.deliverySite ?? ''));
+    setFSubject(String(row.data.subject ?? ''));
+    setFRfqTerms(String(row.data.rfqTerms ?? RFQ_DEFAULT_TERMS));
+    const init: Record<string, string> = {};
+    for (const l of linesOf(row)) init[l.boqRef] = String(l.qty);
+    setFLines(init);
+    // Suppliers and terms back into the editors.
+    const ss = suppliersOf(row);
+    setSupList(ss.map((s) => {
+      const c = supplierContact(row, s);
+      return { name: s, contact: c.contact, phone: c.phone };
+    }));
+    const tt = termsOf(row);
+    const initTerms: Record<string, RfqTermRow> = {};
+    for (const [s, t] of tt) initTerms[s] = { pay: t.pay ?? '', days: t.days ?? '', valid: t.valid ?? '', gst: t.gst ?? '', freight: t.freight ?? '' };
+    setTermRows(initTerms);
+  }
+
+  async function saveRfq(): Promise<void> {
+    if (!mayCreate) {
+      setFormErr('You do not have procurement create rights for RFQs.');
+      return;
+    }
+    const outLines = Object.entries(fLines)
+      .map(([boqRef, v]) => ({ boqRef, qty: Number(v) || 0 }))
+      .filter((l) => l.qty > 0);
+    if (outLines.length === 0) {
+      setFormErr('Enter a quantity above zero for at least one item.');
+      return;
+    }
+    if (!fItem.trim()) {
+      setFormErr('RFQ number is required before saving.');
+      return;
+    }
+    const stored = rfqForm !== 'new' && rfqForm ? linesOf(rfqForm) : [];
+    const carried = stored.filter((c) => !(c.boqRef in fLines));
+    const supOut = supList.map((s) => ({ s: s.name.trim(), contact: s.contact, phone: s.phone })).filter((x) => x.s);
+    const termsOut = Object.entries(termRows)
+      .map(([s, t]) => ({ s, pay: t.pay, days: t.days, valid: t.valid, gst: t.gst, freight: t.freight }))
+      .filter((x) => x.s);
+    setFormBusy(true);
+    setFormErr('');
+    const data: Record<string, unknown> = {
+      item: fItem.trim(),
+      prRef: fPrRef,
+      boqRef: outLines[0].boqRef,
+      dueDate: fDueDate || undefined,
+      vendorsInvited: supOut.length > 0 ? supOut.length : Number(fVendorsInvited) || 0,
+      remarks: fRemarks,
+      lines: [...outLines, ...carried],
+      suppliers: supOut,
+      supTerms: termsOut,
+      rfqDate: fRfqDate || undefined,
+      deliverySite: fDeliverySite,
+      subject: fSubject,
+      rfqTerms: fRfqTerms,
+    };
+    try {
+      if (rfqForm === 'new') {
+        const created = await records.create(RFQ_KEY, { data: { ...data, status: 'Not yet issued' } });
+        setSelId(created.id);
+      } else if (rfqForm) {
+        await records.update(RFQ_KEY, rfqForm.id, { data: { ...data, status: fStatus } });
+      }
+      setRfqForm(null);
+      await load();
+    } catch (e) {
+      setFormErr(e instanceof Error ? e.message : 'Could not save the RFQ');
+      return;
+    } finally {
+      setFormBusy(false);
+    }
+  }
+
+  /** Inline status change on the detail strip. */
+  async function setRfqStatusWord(status: string): Promise<void> {
+    if (!rfq) return;
+    try {
+      await records.update(RFQ_KEY, rfq.id, { data: { status } });
+      await load();
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Status update failed', 'warn');
+    }
+  }
+
+  /* ------------------------------------------------------------------ */
+  /*  Rate entry: the grid, the paste box, the sheet import             */
+  /* ------------------------------------------------------------------ */
+
+  async function saveRateGrid(): Promise<void> {
+    if (!rfq || !view) return;
+    const rows: Record<string, unknown>[] = [];
+    for (const [s, items] of Object.entries(rateDraft)) {
+      for (const [b, v] of Object.entries(items)) {
+        const rate = Number(v);
+        if (!(rate > 0)) continue;
+        const line = view.lines.find((l) => l.boqRef === b);
+        const bRow = boqByRef.get(b);
+        rows.push({
+          rfqRef: rfq.ref,
+          boqRef: b,
+          boqItemDesc: bRow ? String(bRow.data.description ?? '') : '',
+          boqUnit: bRow ? String(bRow.data.unit ?? '') : '',
+          boqQty: line?.qty ?? 0,
+          vendor: s,
+          unitRate: rate,
+          quantity: line?.qty ?? 0,
+          totalAmount: Math.round(rate * (line?.qty ?? 0) * 100) / 100,
+          status: 'Received',
+        });
+      }
+    }
+    if (rows.length === 0) {
+      toast('Enter some rates in the grid first.', 'warn');
+      return;
+    }
+    try {
+      await records.createBulk(QUOTE_KEY, { rows });
+      setRateDraft({});
+      await load();
+      toast(`Saved ${rows.length} quote rate(s).`, 'ok');
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Could not save the rates', 'warn', 8000);
+    }
+  }
+
+  /** Paste a column of rates (Excel → copy one column): one per RFQ line. */
+  async function applyPaste(): Promise<void> {
+    if (!rfq || !view) return;
+    const sup = pasteSup || view.sups[0] || '';
+    if (!sup) {
+      toast('Add a supplier to the RFQ first.', 'warn');
+      return;
+    }
+    const lines = pasteText.replace(/\s+$/, '').split(/\r?\n/);
+    const rows: Record<string, unknown>[] = [];
+    view.lines.forEach((l, i) => {
+      if (i >= lines.length) return;
+      const cells = lines[i].split('\t');
+      const rate = Number(cells[cells.length - 1]);
+      if (!(rate > 0)) return;
+      const bRow = boqByRef.get(l.boqRef);
+      rows.push({
+        rfqRef: rfq.ref,
+        boqRef: l.boqRef,
+        boqItemDesc: bRow ? String(bRow.data.description ?? '') : '',
+        boqUnit: bRow ? String(bRow.data.unit ?? '') : '',
+        boqQty: l.qty,
+        vendor: sup,
+        unitRate: rate,
+        quantity: l.qty,
+        totalAmount: Math.round(rate * l.qty * 100) / 100,
+        status: 'Received',
+      });
+    });
+    if (rows.length === 0) {
+      toast('Paste rates in the item order, one per line.', 'warn');
+      return;
+    }
+    try {
+      await records.createBulk(QUOTE_KEY, { rows });
+      setPasteText('');
+      await load();
+      toast(`Applied ${rows.length} rates for ${sup}.`, 'ok');
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Could not apply the pasted rates', 'warn', 8000);
+    }
+  }
+
+  /** The desk's rate sheet: item columns + one rate column per vendor, with
+   *  the vendor term rows (payment, delivery, validity, GST, freight). A
+   *  vendor name not yet on the RFQ is added, like the desk does. */
+  async function importRateSheet(file: File): Promise<void> {
+    if (!rfq || !view) return;
+    const current = view;
+    try {
+      let grid: string[][] = [];
+      const ext = file.name.toLowerCase();
+      if (ext.endsWith('.xlsx') || ext.endsWith('.xls')) {
+        grid = await parseXlsxGrid(await file.arrayBuffer());
+      } else {
+        grid = parseCsvText(await file.text());
+      }
+      // Heading row: the first of the top 25 rows that names an item and a description.
+      let hi = -1;
+      for (let i = 0; i < Math.min(grid.length, 25); i++) {
+        const cells = grid[i].map((c) => String(c ?? '').trim().toLowerCase());
+        if (cells.some((c) => /^(item\s*no|item\s*code|code|item)\b/.test(c)) && cells.some((c) => /desc|particular/.test(c))) {
+          hi = i;
+          break;
+        }
+      }
+      if (hi < 0) {
+        toast('No heading row with an item and a description was found.', 'warn');
+        return;
+      }
+      const hr = grid[hi];
+      const reserved = /^(sl|sr|s\.?\s?no|item\s*no|item\s*code|code|item|description|particulars?|unit|uom|qty|quantity|boq rate|budget rate|amount|total)\b/i;
+      let ci = -1;
+      let di = -1;
+      const supCols: { i: number; name: string }[] = [];
+      for (let i = 0; i < hr.length; i++) {
+        const x = String(hr[i] ?? '').trim();
+        if (!x || reserved.test(x)) continue;
+        if (/^(item\s*no|item\s*code|code|item)\b/i.test(x) && ci < 0) ci = i;
+        else if (/desc|particular/i.test(x) && di < 0) di = i;
+        else supCols.push({ i, name: x });
+      }
+      if (supCols.length === 0) {
+        toast('No supplier columns found. Put each supplier name in a heading cell.', 'warn');
+        return;
+      }
+      // Match the sheet's item rows to the RFQ's lines (by BOQ ref or description).
+      const lineFinder = (code: string, desc: string): string | null => {
+        const c = code.trim().toLowerCase();
+        const d = desc.trim().toLowerCase();
+        for (const l of current.lines) {
+          if (c && l.boqRef.toLowerCase() === c) return l.boqRef;
+          const bRow = boqByRef.get(l.boqRef);
+          if (d && bRow && String(bRow.data.description ?? '').trim().toLowerCase() === d) return l.boqRef;
+        }
+        return null;
+      };
+      const rows: Record<string, unknown>[] = [];
+      const newSups: string[] = [];
+      const termPatches: Record<string, string>[] = [];
+      const labelKeys: [RegExp, 'pay' | 'days' | 'valid' | 'gst' | 'freight'][] = [
+        [/payment/i, 'pay'],
+        [/deliver/i, 'days'],
+        [/validity|valid/i, 'valid'],
+        [/^gst\b/i, 'gst'],
+        [/freight/i, 'freight'],
+      ];
+      let ok = 0;
+      for (let i = hi + 1; i < grid.length; i++) {
+        const row = grid[i];
+        const code = ci >= 0 ? String(row[ci] ?? '').trim() : '';
+        const desc = di >= 0 ? String(row[di] ?? '').trim() : '';
+        if (!code) {
+          // A term row: 'Payment terms', 'GST (%)' etc. in the description column.
+          for (const [re, key] of labelKeys) {
+            if (!re.test(desc)) continue;
+            for (const sc of supCols) {
+              const val = String(row[sc.i] ?? '').trim();
+              if (val !== '') termPatches.push({ s: sc.name, [key]: val });
+            }
+          }
+          continue;
+        }
+        const boqRef = lineFinder(code, desc);
+        const line = boqRef ? current.lines.find((l) => l.boqRef === boqRef) : undefined;
+        const bRow = boqRef ? boqByRef.get(boqRef) : undefined;
+        for (const sc of supCols) {
+          if (!current.sups.includes(sc.name)) newSups.push(sc.name);
+          const rate = Number(String(row[sc.i] ?? '').replace(/,/g, ''));
+          if (!(rate > 0) || !boqRef) continue;
+          rows.push({
+            rfqRef: rfq.ref,
+            boqRef,
+            boqItemDesc: bRow ? String(bRow.data.description ?? '') : desc,
+            boqUnit: bRow ? String(bRow.data.unit ?? '') : '',
+            boqQty: line?.qty ?? 0,
+            vendor: sc.name,
+            unitRate: rate,
+            quantity: line?.qty ?? 0,
+            totalAmount: Math.round(rate * (line?.qty ?? 0) * 100) / 100,
+            status: 'Received',
+          });
+          ok++;
+        }
+      }
+      try {
+        if (rows.length > 0) await records.createBulk(QUOTE_KEY, { rows });
+        if (newSups.length > 0) {
+          const merged = [...suppliersOf(rfq), ...newSups.filter((s) => !suppliersOf(rfq).includes(s))];
+          await records.update(RFQ_KEY, rfq.id, { data: { suppliers: merged.map((s) => ({ s, contact: '', phone: '' })) } });
+        }
+        if (termPatches.length > 0) {
+          const cur = termsOf(rfq);
+          const next: Record<string, unknown>[] = [];
+          for (const p of termPatches) {
+            const s = p.s;
+            const base = { ...(cur.get(s) ?? {}) };
+            for (const [k, v] of Object.entries(p)) {
+              if (k !== 's' && v !== '') base[k] = v;
+            }
+            next.push({ s, ...base });
+          }
+          await records.update(RFQ_KEY, rfq.id, { data: { supTerms: next } });
+        }
+        await load();
+        toast(`Imported ${ok} rate cell(s) from ${supCols.length} supplier column(s).`, 'ok', 8000);
+      } catch (err) {
+        toast(err instanceof Error ? err.message : 'Could not import the rate sheet', 'warn', 8000);
+      }
+    } catch {
+      toast('Could not read that file. Pick the .xlsx or CSV rate sheet.', 'warn');
+    }
+  }
+
+  /* ------------------------------------------------------------------ */
+  /*  Print formats and CSV export                                       */
+  /* ------------------------------------------------------------------ */
+
+  function rfqMeta(): string[] {
+    if (!view || !rfq) return [];
+    const meta = [
+      `RFQ no: ${String(rfq.data.item ?? rfq.ref)}`,
+      `Date: ${String(rfq.data.rfqDate ?? todayDmy())}`,
+      `Last date for quotation: ${fmtDay(rfq.data.dueDate)}`,
+      `Source: ${String(rfq.data.prRef ?? '') || 'BOQ'}`,
+      `Suppliers: ${view.sups.join(', ') || '—'}`,
+    ];
+    const site = String(rfq.data.deliverySite ?? '').trim();
+    const subj = String(rfq.data.subject ?? '').trim();
+    // Desk's rfqMeta order: Source (indent ref) first, then site, then subject.
+    if (subj) meta.splice(4, 0, `Subject: ${subj}`);
+    if (site) meta.splice(4, 0, `Delivery site: ${site}`);
+    return meta;
+  }
+
+  function printRfqDoc(): void {
+    if (!view || !rfq) return;
+    openPrintReport({
+      title: 'Request for Quotation',
+      sub: String(rfq.data.item ?? rfq.ref),
+      meta: rfqMeta(),
+      tables: [
+        {
+          title: 'Items',
+          head: ['Sl', 'Item no', 'Description', 'Unit', 'Qty', 'Rate (₹)', 'Amount (₹)'],
+          aligns: ['left', 'left', 'left', 'left', 'right', 'right', 'right'],
+          rows: view.lines.map((l, i) => {
+            const b = boqByRef.get(l.boqRef);
+            return [
+              String(i + 1),
+              l.boqRef,
+              b ? String(b.data.description ?? '') : l.boqRef,
+              b ? String(b.data.unit ?? '') : '',
+              String(l.qty),
+              '',
+              '',
+            ];
+          }),
+        },
+      ],
+      notes: `Terms: ${String(rfq.data.rfqTerms ?? rfq.data.remarks ?? '') || '—'}`,
+      signatures: ['Issued by', 'Authorised signatory', 'Supplier signature and seal'],
+    });
+  }
+
+  function printTcs(): void {
+    if (!view || !rfq) return;
+    const crits = criteriaOf(view.cst);
+    const marks = marksOf(view.cst);
+    const decs = decisionsOf(view.cst);
+    const r = view.cst;
+    openPrintReport({
+      title: 'Technical Comparative Statement',
+      sub: `${String(rfq.data.item ?? rfq.ref)} — ${String(rfq.data.remarks ?? '')}`,
+      meta: [...rfqMeta(), `Qualifying score: ${String(r?.data.cutoff ?? 60)}%`],
+      tables: [
+        {
+          title: 'Evaluation',
+          head: ['Sl', 'Criterion', 'Max', 'Mandatory (min)', ...view.sups],
+          aligns: ['left', 'left', 'right', 'left', ...view.sups.map(() => 'right' as const)],
+          rows: [
+            ...crits.map((c, i) => {
+              const row: string[] = [
+                String(i + 1),
+                c.name,
+                String(c.max),
+                c.must ? `Yes (${c.min})` : 'No',
+              ];
+              for (const s of view.sups) {
+                const v = marks.get(s)?.get(c.id);
+                row.push(v === undefined ? '-' : String(v));
+              }
+              return row;
+            }),
+            ['', 'Total marks', '', '', ...view.sups.map((s) => {
+              const x = techResult(view, s);
+              return `${x.total} / ${x.max}`;
+            })],
+            ['', 'Score %', '', '', ...view.sups.map((s) => `${techResult(view, s).pct.toFixed(1)}%`)],
+            ['', 'Mandatory criteria', '', '', ...view.sups.map((s) => {
+              const x = techResult(view, s);
+              return x.fails.length > 0 ? 'Fail' : x.all ? 'Pass' : '-';
+            })],
+            ['', 'Recommended result', '', '', ...view.sups.map((s) => techResult(view, s).auto)],
+            ['', 'Decision', '', '', ...view.sups.map((s) => decs.get(s) ?? 'Pending')],
+          ],
+        },
+      ],
+      notes: cleared
+        ? `Technical evaluation cleared by ${String(r?.data.clearedBy ?? '')} on ${String(r?.data.clearedOn ?? '')}.${String(r?.data.clearanceRemark ?? '')}`
+        : 'Technical clearance pending. Commercial comparison is not released.',
+      signatures: ['Prepared by', 'Technical member', 'Approved by'],
+    });
+  }
+
+  function printCcs(): void {
+    if (!view || !rfq) return;
+    if (!cleared) {
+      toast('Commercial comparison is released only after technical clearance.', 'warn');
+      return;
+    }
+    const Q = [...stats.keys()];
+    const terms = view.terms;
+    const head = [
+      'Sl', 'Item no', 'Description', 'Unit', 'Qty',
+      ...Q.flatMap((s) => [`${s} (₹/unit)`, `${s} amount`]),
+      'Lowest', 'Awarded to',
+    ];
+    const aligns: Array<'left' | 'right'> = [
+      'left', 'left', 'left', 'left', 'right',
+      ...Q.flatMap(() => ['right', 'right']),
+      'right', 'left',
+    ];
+    const lineRows = view.lines.map((l, i) => {
+      const b = boqByRef.get(l.boqRef);
+      const lo = lowestOf(view, l.boqRef, true);
+      const row: string[] = [
+        String(i + 1),
+        l.boqRef,
+        b ? String(b.data.description ?? '') : l.boqRef,
+        b ? String(b.data.unit ?? '') : '',
+        String(l.qty),
+      ];
+      for (const s of Q) {
+        const v = qrate(view, s, l.boqRef);
+        row.push(v > 0 ? inr(v) : '-', v > 0 ? inr(v * l.qty) : '-');
+      }
+      row.push(lo ? inr(lo.rate) : '-', viewAwards.get(l.boqRef) ?? '');
+      return row;
+    });
+    const tail = 5 + Q.length * 2 + 2; // so footer rows line up with head
+    const pad = (row: string[]): string[] => {
+      while (row.length < tail) row.push('');
+      return row;
+    };
+    openPrintReport({
+      title: 'Commercial Comparative Statement',
+      sub: `${String(rfq.data.item ?? rfq.ref)} — ${String(rfq.data.remarks ?? '')}`,
+      meta: [...rfqMeta(), `Technical clearance: ${String(view.cst?.data.clearedBy ?? '')}, ${String(view.cst?.data.clearedOn ?? '')}`],
+      tables: [
+        {
+          title: 'Landed comparison',
+          head,
+          aligns,
+          rows: [
+            ...lineRows,
+            pad(['', 'Basic total (₹)', '', '', '', ...Q.flatMap((s) => [inr(stats.get(s)?.basic ?? 0), ''])]),
+            pad(['', 'GST', '', '', '', ...Q.flatMap((s) => [`${terms.get(s)?.gst ?? ''}%`, ''])]),
+            pad(['', 'Freight & other (₹)', '', '', '', ...Q.flatMap((s) => [inr(Number(terms.get(s)?.freight) || 0), ''])]),
+            pad(['', 'Landed total (₹)', '', '', '', ...Q.flatMap((s) => [inr(stats.get(s)?.landed ?? 0), ''])]),
+            pad(['', 'Rank', '', '', '', ...Q.flatMap((s) => [stats.get(s)?.rank ? `L${stats.get(s)?.rank}` : 'Partial', ''])]),
+          ],
+        },
+      ],
+      notes: `Total of awarded items: ${inr(Math.round(awardedTotal(view, viewAwards) * 100) / 100)}`,
+      signatures: ['Prepared by', 'Checked by', 'Purchase manager', 'Approved by'],
+    });
+  }
+
+  function exportTcsCsv(): void {
+    if (!view) return;
+    const crits = criteriaOf(view.cst);
+    const marks = marksOf(view.cst);
+    const decs = decisionsOf(view.cst);
+    const head = ['Sl', 'Criterion', 'Max', 'Mandatory', 'Min', ...view.sups];
+    const rows: (string | number)[][] = [head];
+    crits.forEach((c, i) => {
+      rows.push([
+        i + 1, c.name, c.max, c.must ? 'Yes' : 'No', c.must ? c.min : '',
+        ...view.sups.map((s) => {
+          const v = marks.get(s)?.get(c.id);
+          return v === undefined ? '' : v;
+        }),
+      ]);
+    });
+    rows.push(['', 'Total marks', '', '', '', ...view.sups.map((s) => techResult(view, s).total)]);
+    rows.push(['', 'Score %', '', '', '', ...view.sups.map((s) => Math.round(techResult(view, s).pct * 10) / 10)]);
+    rows.push(['', 'Mandatory', '', '', '', ...view.sups.map((s) => {
+      const x = techResult(view, s);
+      return x.fails.length > 0 ? 'Fail' : x.all ? 'Pass' : '';
+    })]);
+    rows.push(['', 'Recommended', '', '', '', ...view.sups.map((s) => techResult(view, s).auto)]);
+    rows.push(['', 'Decision', '', '', '', ...view.sups.map((s) => decs.get(s) ?? 'Pending')]);
+    rows.push([], [
+      cleared ? `Cleared by ${String(view.cst?.data.clearedBy ?? '')} on ${String(view.cst?.data.clearedOn ?? '')}` : 'Technical clearance pending',
+    ]);
+    downloadCsv(`Technical-${String(view.rfq.data.item ?? view.rfq.ref)}.csv`, rows);
+  }
+
+  function exportCcsCsv(): void {
+    if (!view || !rfq) return;
+    if (!cleared) {
+      toast('Commercial comparison is released only after technical clearance.', 'warn');
+      return;
+    }
+    const Q = [...stats.keys()];
+    const terms = view.terms;
+    const head = [
+      'Sl', 'Item No', 'Description', 'Unit', 'Qty', 'BOQ Rate',
+      ...Q.flatMap((s) => [`${s} Rate`, `${s} Amount`]),
+      'Lowest Rate', 'Awarded To', 'Awarded Amount',
+    ];
+    const rows: (string | number)[][] = [
+      [String(rfq.data.item ?? rfq.ref)],
+      ['COMMERCIAL COMPARATIVE STATEMENT'],
+      head,
+    ];
+    view.lines.forEach((l, i) => {
+      const b = boqByRef.get(l.boqRef);
+      const lo = lowestOf(view, l.boqRef, true);
+      const aw = viewAwards.get(l.boqRef) ?? '';
+      const row: (string | number)[] = [
+        i + 1, l.boqRef,
+        b ? String(b.data.description ?? '') : '',
+        b ? String(b.data.unit ?? '') : '',
+        l.qty,
+        b ? lineRate(b) : '',
+      ];
+      for (const s of Q) {
+        const v = qrate(view, s, l.boqRef);
+        row.push(v > 0 ? v : '', v > 0 ? Math.round(v * l.qty * 100) / 100 : '');
+      }
+      row.push(lo ? lo.rate : '', aw, aw ? Math.round(qrate(view, aw, l.boqRef) * l.qty * 100) / 100 : '');
+      rows.push(row);
+    });
+    rows.push(['', 'Basic total', '', '', '', '', ...Q.flatMap((s) => [stats.get(s)?.basic ?? 0, '']), '', '', '']);
+    rows.push(['', 'GST %', '', '', '', '', ...Q.flatMap((s) => [Number(terms.get(s)?.gst) || 0, '']), '', '', '']);
+    rows.push(['', 'Freight', '', '', '', '', ...Q.flatMap((s) => [Number(terms.get(s)?.freight) || 0, '']), '', '', '']);
+    rows.push(['', 'Landed total', '', '', '', '', ...Q.flatMap((s) => [Math.round((stats.get(s)?.landed ?? 0) * 100) / 100, '']), '', '', '']);
+    rows.push(['', 'Rank', '', '', '', '', ...Q.flatMap((s) => [stats.get(s)?.rank ? `L${stats.get(s)?.rank}` : 'Partial', '']), '', '', '']);
+    rows.push(['', 'Total of awarded items', '', '', '', '', '', '', '', Math.round(awardedTotal(view, viewAwards) * 100) / 100]);
+    downloadCsv(`Commercial-${String(rfq.data.item ?? rfq.ref)}.csv`, rows);
+  }
+
+  function exportRateSheetCsv(): void {
+    if (!view || !rfq) return;
+    const head = ['Item No', 'Description', 'Unit', 'Qty', ...view.sups];
+    const rows: (string | number)[][] = [head];
+    view.lines.forEach((l) => {
+      const b = boqByRef.get(l.boqRef);
+      rows.push([
+        l.boqRef,
+        b ? String(b.data.description ?? '') : '',
+        b ? String(b.data.unit ?? '') : '',
+        l.qty,
+        ...view.sups.map((s) => qrate(view, s, l.boqRef) || ''),
+      ]);
+    });
+    const termOut: Array<[string, (s: string) => string]> = [
+      ['Payment terms', (s) => view.terms.get(s)?.pay ?? ''],
+      ['Delivery (days)', (s) => view.terms.get(s)?.days ?? ''],
+      ['Validity (days)', (s) => view.terms.get(s)?.valid ?? ''],
+      ['GST (%)', (s) => view.terms.get(s)?.gst ?? ''],
+      ['Freight & other (₹)', (s) => view.terms.get(s)?.freight ?? ''],
+    ];
+    for (const [label, fn] of termOut) {
+      rows.push(['', label, '', '', ...view.sups.map(fn)]);
+    }
+    downloadCsv(`Rate-sheet-${String(rfq.data.item ?? rfq.ref)}.csv`, rows);
+  }
+
+  /* ------------------------------------------------------------------ */
+  /*  Render                                                             */
+  /* ------------------------------------------------------------------ */
+
+  const cstProps = {
+    rfqs,
+    selId,
+    onSelect: selectRfq,
+    view: view ?? undefined,
+    cstView,
+    setCstView,
+    cleared,
+    stats,
+    viewAwards,
+    boqByRef,
+    onMark: (s: string, c: string, v: number | null) => {
+      void saveCst((d) => {
+        d.marks = mergeMark(d.marks, s, c, v);
+      });
+    },
+    onCstField,
+    onDecision: (s: string, v: string, rm: string) => {
+      void saveCst((d) => {
+        d.decision = mergeDecide(d.decision, s, v, rm);
+      });
+    },
+    onApplyRecommended: () => void applyRecommended(),
+    onAddCriterion: () => void addCriterion(),
+    onRemoveCriterion: (id: string) => void removeCriterion(id),
+    onClear: () => void clearTech(),
+    onReopen: () => void reopenTech(),
+    onAward: (b: string, s: string) => void applyAward(b, s),
+    onAwardAll: (m: 'lowest') => void awardAll(m),
+    onAwardL1: () => void awardAll('l1'),
+    onCreatePos: () => void createPos(),
+    onUpdateBoq: () => void updateBoqRates(),
+    onTerm: (s: string, k: 'pay' | 'days' | 'valid' | 'gst' | 'freight', v: string) => void setTerm(s, k, v),
+    onOpenRfq: () => setTab('rfq'),
+    onPrintTcs: printTcs,
+    onPrintCcs: printCcs,
+    onCsvTcs: exportTcsCsv,
+    onCsvCcs: exportCcsCsv,
+  };
+
+  return (
+    <>
+      <PageHead
+        title="Comparative statement"
+        description="Technical evaluation first, then commercial comparison of the qualified suppliers. Awards carry the vendor and rate into the PO module."
+      />
+
+      {error ? <Notice>{error}</Notice> : null}
+      {loading ? (
+        <div className="py-10 text-center text-[13px]" style={{ color: 'var(--muted)' }}>Loading…</div>
+      ) : (
+        <>
+          {/* tab bar */}
+          <div className="mb-4 mt-3 flex gap-1 overflow-x-auto" style={{ borderBottom: '1px solid var(--line)' }} role="tablist">
+            {([
+              ['cst', 'Comparative statement'],
+              ['rfq', 'RFQ and quotations'],
+            ] as const).map(([k, label]) => (
+              <button
+                key={k}
+                role="tab"
+                aria-selected={tab === k}
+                onClick={() => setTab(k)}
+                className="whitespace-nowrap px-3.5 py-2 text-[13px] font-medium"
+                style={{
+                  border: 'none',
+                  background: 'transparent',
+                  color: tab === k ? 'var(--accent)' : 'var(--muted)',
+                  borderBottom: tab === k ? '2px solid var(--accent)' : '2px solid transparent',
+                  cursor: 'pointer',
+                }}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+
+          {tab === 'cst' ? <CstTab p={cstProps} /> : null}
+
+          {tab === 'rfq' ? (
+            <RfqTab
+              rfqs={rfqs}
+              selId={selId}
+              onSelect={(id) => selectRfq(id)}
+              quotes={quotes}
+              view={view ?? undefined}
+              boq={boq}
+              boqByRef={boqByRef}
+              indented={indented}
+              status={String(rfq?.data.status ?? 'Not yet issued')}
+              onStatus={(s) => void setRfqStatusWord(s)}
+              rfqForm={rfqForm}
+              onNew={() => openRfqForm('new')}
+              onEdit={(r) => openRfqForm(r)}
+              onCloseForm={() => setRfqForm(null)}
+              onSaveForm={() => void saveRfq()}
+              formBusy={formBusy}
+              formErr={formErr}
+              item={fItem} setItem={setFItem}
+              prRef={fPrRef} setPrRef={setFPrRef}
+              dueDate={fDueDate} setDueDate={setFDueDate}
+              vendorsInvited={fVendorsInvited} setVendorsInvited={setFVendorsInvited}
+              remarks={fRemarks} setRemarks={setFRemarks}
+              statusWord={fStatus} setStatusWord={setFStatus}
+              lines={fLines} setLines={setFLines}
+              filter={fFilter} setFilter={setFFilter}
+              nSel={nSel} total={selValue}
+              rfqDate={fRfqDate} setRfqDate={setFRfqDate}
+              deliverySite={fDeliverySite} setDeliverySite={setFDeliverySite}
+              subject={fSubject} setSubject={setFSubject}
+              rfqTerms={fRfqTerms} setRfqTerms={setFRfqTerms}
+              supList={supList} setSupList={setSupList}
+              termRows={termRows} setTermRows={setTermRows}
+              rateDraft={rateDraft}
+              setRateCell={(s, b, v) =>
+                setRateDraft((d) => ({ ...d, [s]: { ...(d[s] ?? {}), [b]: v } }))
+              }
+              onSaveRates={() => void saveRateGrid()}
+              pasteSup={pasteSup} setPasteSup={setPasteSup}
+              pasteText={pasteText} setPasteText={setPasteText}
+              onPaste={() => void applyPaste()}
+              onImportSheet={importRateSheet}
+              importRef={importRef}
+              onPrintRfq={printRfqDoc}
+              onCsvRatesheet={exportRateSheetCsv}
+              onCompare={(id, comm) => {
+                selectRfq(id, comm);
+                setTab('cst');
+              }}
+            />
+          ) : null}
+        </>
+      )}
+    </>
+  );
+}
+
+/* ================================================================== */
+/*  Statement tab                                                     */
+/* ================================================================== */
+
+interface CstTabProps {
+  rfqs: RecordRow[];
+  selId: string;
+  onSelect: (id: string, comm?: boolean) => void;
+  view: RfqView | undefined;
+  cstView: 'tech' | 'comm';
+  setCstView: (v: 'tech' | 'comm') => void;
+  cleared: boolean;
+  stats: Map<string, SupplierStats>;
+  viewAwards: Map<string, string>;
+  boqByRef: Map<string, RecordRow>;
+  onMark: (s: string, c: string, v: number | null) => void;
+  onCstField: (key: string, value: string | boolean) => void;
+  onDecision: (s: string, v: string, rm: string) => void;
+  onApplyRecommended: () => void;
+  onAddCriterion: () => void;
+  onRemoveCriterion: (id: string) => void;
+  onClear: () => void;
+  onReopen: () => void;
+  onAward: (b: string, s: string) => void;
+  onAwardAll: (m: 'lowest') => void;
+  onAwardL1: () => void;
+  onCreatePos: () => void;
+  onUpdateBoq: () => void;
+  onTerm: (s: string, key: 'pay' | 'days' | 'valid' | 'gst' | 'freight', value: string) => void;
+  onOpenRfq: () => void;
+  onPrintTcs: () => void;
+  onPrintCcs: () => void;
+  onCsvTcs: () => void;
+  onCsvCcs: () => void;
+}
+
+function CstTab(p: CstTabProps) {
+  const { view } = p;
+  const checks = view ? clearChecks(view) : [];
+  const checksOpen = checks.some((c) => !c.ok);
+
+  if (p.rfqs.length === 0) {
+    return (
+      <Panel title="Comparative statement">
+        <p className="m-0 text-[13px]" style={{ color: 'var(--muted)' }}>
+          No RFQs yet. Create one on the RFQ tab and the statement is built from its quotations.
+        </p>
+      </Panel>
+    );
+  }
+
+  return (
+    <div className="space-y-4">
+      <Panel title="RFQ" bodyless>
+        <div className="flex flex-wrap items-center gap-2 p-3">
+          <select
+            className={INP}
+            style={{ ...INP_STYLE, marginTop: 0, minWidth: 320 }}
+            value={p.selId}
+            onChange={(e) => p.onSelect(e.target.value)}
+          >
+            {p.rfqs.map((r) => (
+              <option key={r.id} value={r.id}>
+                {String(r.data.item ?? r.ref)} — {String(r.data.dueDate ?? '').trim() ? `due ${fmtDay(r.data.dueDate)}` : String(r.data.remarks ?? '')}
+              </option>
+            ))}
+          </select>
+          {view ? <Chip tone={TECH_TONE[techState(view)] ?? 'mute'}>{techState(view)}</Chip> : null}
+          <Button variant="small" onClick={p.onOpenRfq}>Open RFQ</Button>
+        </div>
+      </Panel>
+
+      {view ? (
+        <>
+          {/* the desk's three-step strip */}
+          <Panel bodyless>
+            <div className="flex flex-wrap gap-2 p-3">
+              {[
+                ['1. Technical evaluation', p.cleared ? 'Done' : marksOf(view.cst ?? undefined).size > 0 ? 'In progress' : 'Not started', p.cleared ? 'ok' : 'warn'],
+                ['2. Technical clearance', p.cleared ? 'Cleared' : 'Pending', p.cleared ? 'ok' : 'warn'],
+                ['3. Commercial comparison', p.cleared ? 'Open' : 'Locked', p.cleared ? 'ok' : 'bad'],
+              ].map(([label, state, tone]) => (
+                <div
+                  key={String(label)}
+                  className="flex min-w-[180px] flex-1 items-center justify-between rounded px-3 py-2 text-[12.5px]"
+                  style={{ ...CELL_BORDER, background: 'var(--panel)' }}
+                >
+                  <b>{String(label)}</b>
+                  <Chip tone={(tone === 'ok' ? 'ok' : tone === 'warn' ? 'warn' : 'bad') as ChipTone}>{String(state)}</Chip>
+                </div>
+              ))}
+            </div>
+          </Panel>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <Button variant={p.cstView === 'tech' ? 'primary' : 'small'} onClick={() => p.setCstView('tech')}>
+              Technical comparison
+            </Button>
+            <Button variant={p.cstView === 'comm' ? 'primary' : 'small'} onClick={() => p.setCstView('comm')}>
+              Commercial comparison{p.cleared ? '' : ' (locked)'}
+            </Button>
+            <span className="flex-1" />
+            <Button variant="small" onClick={p.onPrintTcs}>Print technical</Button>
+            <Button variant="small" onClick={p.onCsvTcs}>Technical CSV</Button>
+            <Button variant="small" disabled={!p.cleared} onClick={p.onPrintCcs}>Print commercial</Button>
+            <Button variant="small" disabled={!p.cleared} onClick={p.onCsvCcs}>Commercial CSV</Button>
+          </div>
+
+          {p.cstView === 'tech' ? (
+            <TechView p={p} checks={checks} checksOpen={checksOpen} />
+          ) : p.cleared ? (
+            <CommView p={p} />
+          ) : (
+            <Panel title="Commercial comparison is locked">
+              <p className="m-0 text-[13px]" style={{ color: 'var(--muted)' }}>
+                Complete and clear the technical evaluation first. Only the qualified suppliers are compared on price.
+              </p>
+              <div className="mt-3 flex gap-2">
+                <Button variant="primary" onClick={() => p.setCstView('tech')}>Go to technical evaluation</Button>
+              </div>
+            </Panel>
+          )}
+        </>
+      ) : null}
+    </div>
+  );
+}
+
+function TechView({ p, checks, checksOpen }: { p: CstTabProps; checks: ClearCheck[]; checksOpen: boolean }) {
+  const { view } = p;
+  if (!view) return null;
+  const crits = criteriaOf(view.cst);
+  const marks = marksOf(view.cst);
+  const decs = decisionsOf(view.cst);
+  const rmks = remarksOf(view.cst);
+  const locked = p.cleared;
+
+  const markInput = (s: string, c: CstCriterion) => {
+    const v = marks.get(s)?.get(c.id);
+    const bad = v !== undefined && c.must && v < c.min;
+    return (
+      <input
+        inputMode="decimal"
+        className="num px-1.5 py-1 text-right text-[12.5px]"
+        style={{
+          width: 64,
+          border: `1px solid ${bad ? 'var(--danger)' : 'var(--line)'}`,
+          background: 'var(--panel)',
+          color: bad ? 'var(--danger)' : undefined,
+        }}
+        value={v === undefined ? '' : String(v)}
+        disabled={locked}
+        onBlur={(e) => {
+          const raw = e.target.value.trim();
+          void p.onMark(s, c.id, raw === '' ? null : Math.max(0, Math.min(Number(raw) || 0, c.max)));
+        }}
+      />
+    );
+  };
+
+  return (
+    <div className="space-y-4">
+      {view.sups.length === 0 ? (
+        <Notice>
+          No suppliers invited on this RFQ yet. Use <b>Open RFQ</b> → Edit items, invite the suppliers and record their quote terms; the grids build from that.
+        </Notice>
+      ) : null}
+
+      {/* criteria */}
+      <Panel title="Evaluation criteria" bodyless>
+        <div className="overflow-x-auto p-3">
+          <table className="w-full min-w-[620px] border-collapse text-[12.5px]">
+            <thead style={{ background: 'var(--panel-2)' }}>
+              <tr>
+                {['Criterion', 'Max marks', 'Mandatory', 'Minimum marks', ''].map((h, i) => (
+                  <th key={i} className="px-2 py-1 text-left" style={TH_STYLE}>{h}</th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {crits.map((c) => (
+                <tr key={c.id}>
+                  <td className="px-2 py-1" style={CELL_BORDER}>
+                    <input
+                      className="w-full bg-transparent outline-none"
+                      style={{ minWidth: 220 }}
+                      value={c.name}
+                      disabled={locked}
+                      onBlur={(e) => void p.onCstField('criterionName:' + c.id, e.target.value)}
+                    />
+                  </td>
+                  <td className="num px-2 py-1 text-right" style={CELL_BORDER}>
+                    <input
+                      inputMode="decimal"
+                      className="num w-[70px] bg-transparent text-right outline-none"
+                      value={String(c.max)}
+                      disabled={locked}
+                      onBlur={(e) => void p.onCstField('criterionMax:' + c.id, e.target.value)}
+                    />
+                  </td>
+                  <td className="px-2 py-1" style={CELL_BORDER}>
+                    <input
+                      type="checkbox"
+                      checked={c.must}
+                      disabled={locked}
+                      onChange={(e) => void p.onCstField('criterionMust:' + c.id, e.target.checked)}
+                    />
+                  </td>
+                  <td className="num px-2 py-1 text-right" style={CELL_BORDER}>
+                    <input
+                      inputMode="decimal"
+                      className="num w-[70px] bg-transparent text-right outline-none"
+                      value={String(c.min)}
+                      disabled={locked}
+                      onBlur={(e) => void p.onCstField('criterionMin:' + c.id, e.target.value)}
+                    />
+                  </td>
+                  <td className="px-2 py-1 text-right" style={CELL_BORDER}>
+                    {!locked ? (
+                      <button
+                        type="button"
+                        className="text-[12px]"
+                        style={{ background: 'none', border: 'none', color: 'var(--danger)', cursor: 'pointer' }}
+                        onClick={() => p.onRemoveCriterion(c.id)}
+                      >
+                        Remove
+                      </button>
+                    ) : null}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <div className="mt-2 flex flex-wrap items-center gap-3">
+            <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
+              Qualifying score (%)
+              <input
+                inputMode="decimal"
+                className={INP}
+                style={{ ...INP_STYLE, width: 120, marginTop: 2 }}
+                value={String(view.cst?.data.cutoff ?? 60)}
+                disabled={locked}
+                onBlur={(e) => void p.onCstField('cutoff', e.target.value)}
+              />
+            </label>
+            {!locked ? <Button variant="small" onClick={p.onAddCriterion}>Add criterion</Button> : null}
+            <span className="text-[12px]" style={{ color: 'var(--muted)' }}>
+              A supplier qualifies when every mandatory criterion reaches its minimum marks and the total score reaches the qualifying score.
+            </span>
+          </div>
+        </div>
+      </Panel>
+
+      {/* marks grid */}
+      <Panel title="Technical comparison" bodyless>
+        <div className="overflow-x-auto p-3">
+          <table className="w-full border-collapse text-[12.5px]" style={{ minWidth: 420 + view.sups.length * 130 }}>
+            <thead style={{ background: 'var(--panel-2)' }}>
+              <tr>
+                <th className="px-2 py-1 text-left" style={TH}>Criterion</th>
+                <th className="px-2 py-1 text-right" style={TH}>Max</th>
+                {view.sups.map((s) => (
+                  <th key={s} className="num px-2 py-1 text-right" style={TH}>{s}</th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {crits.map((c) => (
+                <tr key={c.id}>
+                  <td className="px-2 py-1" style={CELL_BORDER}>
+                    {c.name}
+                    {c.must ? <Chip tone="warn">Mandatory, min {c.min}</Chip> : null}
+                  </td>
+                  <td className="num px-2 py-1 text-right" style={CELL_BORDER}>{c.max}</td>
+                  {view.sups.map((s) => (
+                    <td key={s} className="px-1 py-1 text-right" style={CELL_BORDER}>
+                      {markInput(s, c)}
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+            <tfoot style={{ background: 'var(--panel-2)' }}>
+              <FootRow label="Total marks" view={view} cells={(s) => {
+                const x = techResult(view, s);
+                return `${x.total} / ${x.max}`;
+              }} />
+              <FootRow label="Score" view={view} cells={(s) => `${techResult(view, s).pct.toFixed(1)}%`} />
+              <FootRow label="Mandatory criteria" view={view} cells={(s) => {
+                const x = techResult(view, s);
+                return x.fails.length > 0 ? 'Fail' : x.all ? 'Pass' : '-';
+              }} />
+              <FootRow label="Recommended result" view={view} cells={(s) => techResult(view, s).auto} chip={(s) => ({
+                Qualified: 'ok',
+                'Not qualified': 'bad',
+                Incomplete: 'warn',
+              }[techResult(view, s).auto] ?? 'mute')} />
+              <FootRow label="Decision" view={view} action={(s) => (
+                <select
+                  className="w-[130px] rounded px-1.5 py-1 text-[12.5px] outline-none"
+                  style={{ ...INP_STYLE, marginTop: 0 }}
+                  value={decs.get(s) ?? ''}
+                  disabled={locked}
+                  onChange={(e) => p.onDecision(s, e.target.value, rmks.get(s) ?? '')}
+                >
+                  <option value="">Pending</option>
+                  <option>Qualified</option>
+                  <option>Disqualified</option>
+                </select>
+              )} />
+              <FootRow label="Remarks" view={view} action={(s) => (
+                <input
+                  className="w-[160px] rounded px-1.5 py-1 text-[12.5px] outline-none"
+                  style={INP_STYLE}
+                  value={rmks.get(s) ?? ''}
+                  disabled={locked}
+                  placeholder="required when you override"
+                  onBlur={(e) => p.onDecision(s, decs.get(s) ?? '', e.target.value)}
+                />
+              )} />
+            </tfoot>
+          </table>
+        </div>
+      </Panel>
+
+      {/* clearance */}
+      {p.cleared ? (
+        <Panel title="Technical evaluation cleared">
+          <div className="text-[13px]">
+            <p className="m-0">
+              Cleared by <b>{String(view.cst?.data.clearedBy ?? '')}</b> on <b>{fmtDay(view.cst?.data.clearedOn)}</b>.
+              {String(view.cst?.data.clearanceRemark ?? '') ? ` ${String(view.cst?.data.clearanceRemark)}` : ''}
+            </p>
+            <p className="mt-1 mb-0 text-[12.5px]" style={{ color: 'var(--muted)' }}>
+              Qualified for commercial comparison: <b>{view.sups.filter((s) => decs.get(s) === 'Qualified').join(', ') || '—'}</b>.
+            </p>
+          </div>
+          <div className="mt-3 flex gap-2">
+            <Button variant="primary" onClick={() => p.setCstView('comm')}>Go to commercial comparison</Button>
+            <Button variant="small" onClick={p.onReopen}>Reopen technical evaluation</Button>
+          </div>
+        </Panel>
+      ) : (
+        <Panel title="Technical clearance">
+          <div className="mb-3 flex flex-wrap items-center gap-2">
+            <Button variant="small" onClick={p.onApplyRecommended}>Apply recommended decisions</Button>
+            <span className="text-[12px]" style={{ color: 'var(--muted)' }}>
+              Fills the Decision row from the recommended result. Edit any decision and give a remark.
+            </span>
+          </div>
+          <div className="grid gap-1">
+            {checks.map((c) => (
+              <div key={c.label} className="flex items-baseline gap-2 text-[12.5px]">
+                <Chip tone={c.ok ? 'ok' : 'warn'}>{c.ok ? 'Done' : 'Open'}</Chip>
+                <span>
+                  {c.label}
+                  {c.ok || !c.detail ? '' : ` — ${c.detail}`}
+                </span>
+              </div>
+            ))}
+          </div>
+          <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
+              Cleared by (name and designation)
+              <input
+                className={INP}
+                style={INP_STYLE}
+                value={String(view.cst?.data.clearedBy ?? '')}
+                placeholder="e.g. R. Patil, Project Manager"
+                onBlur={(e) => void p.onCstField('clearedBy', e.target.value)}
+              />
+            </label>
+            <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
+              Clearance remarks
+              <input
+                className={INP}
+                style={INP_STYLE}
+                value={String(view.cst?.data.clearanceRemark ?? '')}
+                onBlur={(e) => void p.onCstField('clearanceRemark', e.target.value)}
+              />
+            </label>
+          </div>
+          <div className="mt-3 flex items-center gap-2">
+            <Button variant="primary" disabled={checksOpen || locked} onClick={p.onClear}>
+              Clear technical evaluation
+            </Button>
+            <span className="text-[12px]" style={{ color: 'var(--muted)' }}>
+              Commercial comparison opens only after this step.
+            </span>
+          </div>
+        </Panel>
+      )}
+    </div>
+  );
+
+  /* footer row across the supplier columns */
+  function FootRow({ label, view: v, cells, chip, action }: {
+    label: string;
+    view: RfqView;
+    cells?: (s: string) => string;
+    chip?: (s: string) => ChipTone;
+    action?: (s: string) => ReactNode;
+  }) {
+    return (
+      <tr>
+        <td colSpan={2} className="num px-2 py-1 text-right font-semibold" style={CELL_BORDER}>{label}</td>
+        {v.sups.map((s) => (
+          <td key={s} className="px-1 py-1 text-right" style={CELL_BORDER}>
+            {action ? action(s) : chip ? <Chip tone={chip(s)}>{cells?.(s) ?? ''}</Chip> : cells?.(s) ?? ''}
+          </td>
+        ))}
+      </tr>
+    );
+  }
+}
+
+function CommView({ p }: { p: CstTabProps }) {
+  const { view } = p;
+  if (!view) return null;
+  const Q = [...p.stats.keys()];
+  const terms = view.terms;
+  const l1 = l1Of(p.stats);
+  const outside = view.sups.filter((s) => !Q.includes(s));
+
+  const fixedRows: Array<{ label: string; fn: (s: string) => string; bold?: boolean }> = [
+    { label: 'Basic total', fn: (s) => inr(p.stats.get(s)?.basic ?? 0) },
+    {
+      label: 'Against BOQ rate',
+      fn: (s) => {
+        const x = p.stats.get(s);
+        if (!x || x.boqBase <= 0) return '—';
+        return `${x.vsBoqPct > 0 ? '+' : ''}${x.vsBoqPct.toFixed(1)}%`;
+      },
+    },
+    { label: 'GST amount', fn: (s) => inr(p.stats.get(s)?.gstAmt ?? 0) },
+    { label: 'Landed total', fn: (s) => inr(p.stats.get(s)?.landed ?? 0), bold: true },
+    { label: 'Rank', fn: (s) => (p.stats.get(s)?.rank ? `L${p.stats.get(s)?.rank}` : 'Partial quote') },
+  ];
+
+  const termRowsDef: Array<{ label: string; key: 'pay' | 'days' | 'valid' | 'gst' | 'freight' }> = [
+    { label: 'Payment terms', key: 'pay' },
+    { label: 'Delivery (days)', key: 'days' },
+    { label: 'Validity (days)', key: 'valid' },
+    { label: 'GST (%)', key: 'gst' },
+    { label: 'Freight & other (₹)', key: 'freight' },
+  ];
+
+  return (
+    <Panel title="Commercial comparison" bodyless>
+      <div className="flex flex-wrap items-center gap-2 p-3">
+        <Button variant="small" onClick={() => p.onAwardAll('lowest')}>Award lowest per item</Button>
+        <Button variant="small" onClick={p.onAwardL1}>Award all to L1{l1 ? ` (${l1})` : ''}</Button>
+        <Button variant="small" onClick={p.onCreatePos}>Create POs from awards</Button>
+        <Button variant="small" onClick={p.onUpdateBoq}>Update BOQ rates from awards</Button>
+        <span className="text-[12px]" style={{ color: 'var(--muted)' }}>
+          Compared on {Q.length} qualified supplier{Q.length === 1 ? '' : 's'}.
+          {outside.length > 0 ? ` Not compared (disqualified): ${outside.join(', ')}.` : ''}
+          {l1 ? ` L1: ${l1}.` : ''} Total of awarded items: {inr(Math.round(awardedTotal(view, p.viewAwards) * 100) / 100)}.
+        </span>
+      </div>
+      <div className="overflow-x-auto p-3 pt-0">
+        <table className="w-full border-collapse text-[12.5px]" style={{ minWidth: 700 + Q.length * 110 }}>
+          <thead style={{ background: 'var(--panel-2)' }}>
+            <tr>
+              <th className="px-2 py-1 text-left" style={TH}>Item no</th>
+              <th className="px-2 py-1 text-left" style={{ ...TH, minWidth: 200 }}>Description</th>
+              <th className="px-2 py-1 text-left" style={TH}>Unit</th>
+              <th className="px-2 py-1 text-right" style={TH}>Qty</th>
+              <th className="px-2 py-1 text-right" style={TH}>BOQ rate</th>
+              {Q.map((s) => (
+                <th key={s} className="num px-2 py-1 text-right" style={TH}>{s}</th>
+              ))}
+              <th className="px-2 py-1 text-right" style={TH}>Lowest</th>
+              <th className="px-2 py-1 text-left" style={TH}>Award to</th>
+              <th className="px-2 py-1 text-right" style={TH}>Awarded amount</th>
+            </tr>
+          </thead>
+          <tbody>
+            {view.lines.map((l) => {
+              const b = p.boqByRef.get(l.boqRef);
+              const lo = lowestOf(view, l.boqRef, true);
+              const sid = p.viewAwards.get(l.boqRef) ?? '';
+              return (
+                <tr key={l.boqRef}>
+                  <td className="num px-2 py-1" style={CELL_BORDER}>{l.boqRef}</td>
+                  <td className="px-2 py-1" style={CELL_BORDER}>{b ? String(b.data.description ?? '') : l.boqRef}</td>
+                  <td className="px-2 py-1" style={CELL_BORDER}>{b ? String(b.data.unit ?? '') : ''}</td>
+                  <td className="num px-2 py-1 text-right" style={CELL_BORDER}>{qtyf(l.qty)}</td>
+                  <td className="num px-2 py-1 text-right" style={CELL_BORDER}>{b ? inr(lineRate(b)) : '—'}</td>
+                  {Q.map((s) => {
+                    const v = qrate(view, s, l.boqRef);
+                    const isLo = lo !== null && v === lo.rate && v > 0;
+                    return (
+                      <td
+                        key={s}
+                        className="num px-2 py-1 text-right"
+                        style={{
+                          ...CELL_BORDER,
+                          background: isLo ? 'var(--panel-2)' : undefined,
+                          color: isLo ? 'var(--ok, #16a34a)' : undefined,
+                          fontWeight: isLo ? 700 : undefined,
+                        }}
+                      >
+                        {v > 0 ? inr(v) : '—'}
+                      </td>
+                    );
+                  })}
+                  <td className="num px-2 py-1 text-right font-semibold" style={CELL_BORDER}>{lo ? inr(lo.rate) : '—'}</td>
+                  <td className="px-2 py-1" style={CELL_BORDER}>
+                    <select
+                      className="w-[150px] rounded px-1.5 py-1 text-[12.5px] outline-none"
+                      style={INP_STYLE}
+                      value={sid}
+                      onChange={(e) => p.onAward(l.boqRef, e.target.value)}
+                    >
+                      <option value="">—</option>
+                      {Q.map((s) => (
+                        <option key={s} value={s}>{s}</option>
+                      ))}
+                    </select>
+                  </td>
+                  <td className="num px-2 py-1 text-right" style={CELL_BORDER}>
+                    {sid ? inr(qrate(view, sid, l.boqRef) * l.qty) : ''}
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+          <tfoot style={{ background: 'var(--panel-2)' }}>
+            {fixedRows.map((fr) => (
+              <tr key={fr.label}>
+                <td colSpan={5} className="num px-2 py-1 text-right font-semibold" style={CELL_BORDER}>{fr.label}</td>
+                {Q.map((s) => (
+                  <td key={s} className="num px-2 py-1 text-right" style={{ ...CELL_BORDER, fontWeight: fr.bold ? 700 : undefined }}>
+                    {fr.fn(s)}
+                  </td>
+                ))}
+                <td colSpan={3} style={CELL_BORDER} />
+              </tr>
+            ))}
+            {termRowsDef.map((tr) => (
+              <tr key={tr.key}>
+                <td colSpan={5} className="num px-2 py-1 text-right" style={CELL_BORDER}>{tr.label}</td>
+                {Q.map((s) => (
+                  <td key={s} className="px-2 py-1 text-right" style={CELL_BORDER}>
+                    <input
+                      inputMode="decimal"
+                      className="num w-[88px] rounded px-1 text-right text-[12px] outline-none"
+                      style={TERM_INPUT}
+                      value={terms.get(s)?.[tr.key] ?? ''}
+                      placeholder={tr.key === 'gst' ? '0' : ''}
+                      onBlur={(e) => p.onTerm(s, tr.key, e.target.value)}
+                    />
+                  </td>
+                ))}
+                <td colSpan={3} style={CELL_BORDER} />
+              </tr>
+            ))}
+          </tfoot>
+        </table>
+        <p className="mt-2 mb-0 text-[12px]" style={{ color: 'var(--muted)' }}>
+          Ranking uses the landed total (basic plus GST plus freight) of suppliers who quoted every item. A supplier with a partial quote is shown but not ranked.
+        </p>
+      </div>
+    </Panel>
+  );
+}
+
+/* ================================================================== */
+/*  RFQ tab                                                           */
+/* ================================================================== */
+
+interface RfqTabProps {
+  rfqs: RecordRow[];
+  selId: string;
+  onSelect: (id: string) => void;
+  quotes: RecordRow[];
+  view: RfqView | undefined;
+  boq: RecordRow[];
+  boqByRef: Map<string, RecordRow>;
+  indented: Map<string, number>;
+  status: string;
+  onStatus: (s: string) => void;
+  rfqForm: RecordRow | 'new' | null;
+  onNew: () => void;
+  onEdit: (r: RecordRow) => void;
+  onCloseForm: () => void;
+  onSaveForm: () => void;
+  formBusy: boolean;
+  formErr: string;
+  item: string;
+  setItem: (v: string) => void;
+  prRef: string;
+  setPrRef: (v: string) => void;
+  dueDate: string;
+  setDueDate: (v: string) => void;
+  vendorsInvited: string;
+  setVendorsInvited: (v: string) => void;
+  remarks: string;
+  setRemarks: (v: string) => void;
+  statusWord: string;
+  setStatusWord: (v: string) => void;
+  lines: Record<string, string>;
+  setLines: (v: Record<string, string>) => void;
+  filter: string;
+  setFilter: (v: string) => void;
+  nSel: number;
+  total: number;
+  rfqDate: string;
+  setRfqDate: (v: string) => void;
+  deliverySite: string;
+  setDeliverySite: (v: string) => void;
+  subject: string;
+  setSubject: (v: string) => void;
+  rfqTerms: string;
+  setRfqTerms: (v: string) => void;
+  supList: RfqSupplierRow[];
+  setSupList: (v: RfqSupplierRow[]) => void;
+  termRows: Record<string, RfqTermRow>;
+  setTermRows: (v: Record<string, RfqTermRow>) => void;
+  rateDraft: Record<string, Record<string, string>>;
+  setRateCell: (s: string, b: string, v: string) => void;
+  onSaveRates: () => void;
+  pasteSup: string;
+  setPasteSup: (v: string) => void;
+  pasteText: string;
+  setPasteText: (v: string) => void;
+  onPaste: () => void;
+  onImportSheet: (f: File) => void;
+  importRef: { current: HTMLInputElement | null };
+  onPrintRfq: () => void;
+  onCsvRatesheet: () => void;
+  onCompare: (id: string, comm?: boolean) => void;
+}
+
+function RfqTab(p: RfqTabProps) {
+  const rfq = p.rfqs.find((r) => r.id === p.selId);
+  const showList = rfq === undefined && p.rfqForm === null;
+
+  return (
+    <div className="space-y-4">
+      {p.rfqForm ? (
+        <Panel title={p.rfqForm === 'new' ? 'New RFQ' : `Edit ${String(p.rfqForm.data.item ?? p.rfqForm.ref)}`} bodyless>
+          <div className="p-3">
+            <RfqFormBody
+              existing={p.rfqForm}
+              boq={p.boq}
+              indented={p.indented}
+              item={p.item} setItem={p.setItem}
+              prRef={p.prRef} setPrRef={p.setPrRef}
+              dueDate={p.dueDate} setDueDate={p.setDueDate}
+              vendorsInvited={p.vendorsInvited} setVendorsInvited={p.setVendorsInvited}
+              remarks={p.remarks} setRemarks={p.setRemarks}
+              status={p.statusWord} setStatus={p.setStatusWord}
+              lines={p.lines} setLines={p.setLines}
+              filter={p.filter} setFilter={p.setFilter}
+              nSel={p.nSel} total={p.total}
+              err={p.formErr}
+              suppliers={p.supList} setSuppliers={p.setSupList}
+              terms={p.termRows} setTerms={p.setTermRows}
+              rfqDate={p.rfqDate} setRfqDate={p.setRfqDate}
+              deliverySite={p.deliverySite} setDeliverySite={p.setDeliverySite}
+              subject={p.subject} setSubject={p.setSubject}
+              rfqTerms={p.rfqTerms} setRfqTerms={p.setRfqTerms}
+              sourceNote={p.prRef ? `Source: indent ${p.prRef}` : 'Source: BOQ balances'}
+            />
+            <div className="mt-4 flex justify-end gap-2">
+              <Button variant="small" onClick={p.onCloseForm}>Cancel</Button>
+              <Button variant="primary" disabled={p.formBusy} onClick={p.onSaveForm}>
+                {p.formBusy ? 'Saving…' : 'Save RFQ'}
+              </Button>
+            </div>
+          </div>
+        </Panel>
+      ) : (
+        <Panel title="RFQ register" bodyless>
+          <div className="flex flex-wrap items-center gap-2 p-3">
+            <Button variant="primary" onClick={p.onNew}>New RFQ</Button>
+            <div style={{ flex: 1, minWidth: 260 }}>
+              <select
+                className={INP}
+                style={{ ...INP_STYLE, marginTop: 0, width: '100%' }}
+                value={p.selId}
+                onChange={(e) => p.onSelect(e.target.value)}
+              >
+                {p.rfqs.length === 0 ? <option value="">No RFQs</option> : null}
+                {p.rfqs.map((r) => (
+                  <option key={r.id} value={r.id}>
+                    {String(r.data.item ?? r.ref)} ({fmtDay(r.data.dueDate)})
+                  </option>
+                ))}
+              </select>
+            </div>
+            {rfq ? (
+              <>
+                <Button variant="small" onClick={() => p.onEdit(rfq)}>Edit items</Button>
+                <Button variant="small" onClick={() => p.onCompare(rfq.id)}>Comparative statement</Button>
+                <Button variant="small" onClick={p.onPrintRfq}>Print RFQ</Button>
+                <Button variant="small" onClick={p.onCsvRatesheet}>Rate sheet CSV</Button>
+              </>
+            ) : null}
+          </div>
+        </Panel>
+      )}
+
+      {rfq && p.view && !p.rfqForm ? (
+        <>
+          {/* status strip */}
+          <Panel bodyless>
+            <div className="flex flex-wrap items-center gap-3 p-3">
+              <span className="text-[12.5px]" style={{ color: 'var(--muted)' }}>Status</span>
+              <select
+                className="rounded px-2 py-1 text-[12.5px] outline-none"
+                style={INP_STYLE}
+                value={p.status}
+                onChange={(e) => p.onStatus(e.target.value)}
+              >
+                {RFQ_STATUSES.map((s) => (
+                  <option key={s}>{s}</option>
+                ))}
+              </select>
+              <Chip tone={RFQ_STATUS_TONE[p.status] ?? 'mute'}>{p.status || '—'}</Chip>
+              <span className="text-[12px]" style={{ color: 'var(--muted)' }}>
+                {p.view.sups.length} supplier(s) · {p.view.lines.length} item(s)
+              </span>
+            </div>
+          </Panel>
+
+          {/* the quotes grid: every vendor side by side, lowest highlighted */}
+          <Panel title="Enter quotation rates" bodyless>
+            <div className="p-3">
+              <p className="m-0 mb-2 text-[12.5px]" style={{ color: 'var(--muted)' }}>
+                Type rates straight into the table (all vendors side by side), paste a column of rates for one vendor, or import the rate sheet with one column per vendor. Quotes save to the RFQ quotes register.
+              </p>
+              <div className="overflow-x-auto rounded" style={CELL_BORDER}>
+                <table className="w-full border-collapse text-[12.5px]" style={{ minWidth: 560 + p.view.sups.length * 110 }}>
+                  <thead style={{ background: 'var(--panel-2)' }}>
+                    <tr>
+                      <th className="px-2 py-1 text-left" style={TH}>Item no</th>
+                      <th className="px-2 py-1 text-left" style={{ ...TH, minWidth: 180 }}>Description</th>
+                      <th className="px-2 py-1 text-right" style={TH}>Qty</th>
+                      <th className="px-2 py-1 text-right" style={TH}>BOQ rate</th>
+                      {p.view.sups.map((s) => (
+                        <th key={s} className="num px-2 py-1 text-right" style={TH}>{s}</th>
+                      ))}
+                      <th className="px-2 py-1 text-right" style={TH}>Lowest</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {p.view.lines.map((l) => {
+                      const b = p.boqByRef.get(l.boqRef);
+                      const lo = lowestOf(p.view, l.boqRef, false);
+                      return (
+                        <tr key={l.boqRef}>
+                          <td className="num px-2 py-1" style={CELL_BORDER}>{l.boqRef}</td>
+                          <td className="px-2 py-1" style={CELL_BORDER}>{b ? String(b.data.description ?? '') : l.boqRef}</td>
+                          <td className="num px-2 py-1 text-right" style={CELL_BORDER}>{qtyf(l.qty)}</td>
+                          <td className="num px-2 py-1 text-right" style={CELL_BORDER}>{b ? inr(lineRate(b)) : '—'}</td>
+                          {p.view.sups.map((s) => {
+                            const stored = qrate(p.view, s, l.boqRef);
+                            const draft = p.rateDraft[s]?.[l.boqRef] ?? '';
+                            const isLo = lo !== null && draft !== '' && Number(draft) === lo.rate;
+                            return (
+                              <td key={s} style={{ ...CELL_BORDER, background: isLo ? 'var(--panel-2)' : undefined }}>
+                                <input
+                                  inputMode="decimal"
+                                  className="num w-[84px] bg-transparent px-1 text-right text-[12.5px] outline-none"
+                                  style={{ border: 'none' }}
+                                  placeholder={stored > 0 ? String(stored) : ''}
+                                  value={draft}
+                                  onChange={(e) => p.setRateCell(s, l.boqRef, e.target.value)}
+                                />
+                              </td>
+                            );
+                          })}
+                          <td className="num px-2 py-1 text-right font-semibold" style={CELL_BORDER}>{lo ? inr(lo.rate) : '—'}</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+              <div className="mt-3 flex flex-wrap items-center gap-2">
+                <Button
+                  variant="primary"
+                  disabled={Object.values(p.rateDraft).every((m) => Object.values(m).every((x) => x === ''))}
+                  onClick={p.onSaveRates}
+                >
+                  Save rates to quotations
+                </Button>
+                <label className="flex items-center gap-2 text-[12.5px]" style={{ color: 'var(--muted)' }}>
+                  Paste a column of rates for
+                  <select
+                    className={INP}
+                    style={{ ...INP_STYLE, marginTop: 0, width: 180 }}
+                    value={p.pasteSup}
+                    onChange={(e) => p.setPasteSup(e.target.value)}
+                  >
+                    <option value="">— pick a supplier —</option>
+                    {p.view.sups.map((s) => (
+                      <option key={s}>{s}</option>
+                    ))}
+                  </select>
+                </label>
+                <div style={{ flex: 1, minWidth: 220 }}>
+                  <input
+                    className={INP}
+                    style={{ ...INP_STYLE, marginTop: 0 }}
+                    placeholder="Paste one rate per line, in the item order"
+                    value={p.pasteText}
+                    onChange={(e) => p.setPasteText(e.target.value)}
+                  />
+                </div>
+                <Button variant="small" onClick={p.onPaste}>Apply pasted rates</Button>
+              </div>
+              <div className="mt-3 flex flex-wrap items-center gap-2">
+                <input
+                  ref={p.importRef}
+                  type="file"
+                  accept=".xlsx,.xls,.csv"
+                  style={{ display: 'none' }}
+                  onChange={(e) => {
+                    const f = e.target.files?.[0];
+                    if (f) p.onImportSheet(f);
+                    e.target.value = '';
+                  }}
+                />
+                <Button variant="small" onClick={() => p.importRef.current?.click()}>
+                  Import rate sheet (one column per vendor)
+                </Button>
+                <span className="text-[12px]" style={{ color: 'var(--muted)' }}>
+                  Fill the exported sheet — one column per vendor, terms in the labelled rows — and import it back. A vendor name not yet on the RFQ is added.
+                </span>
+              </div>
+            </div>
+          </Panel>
+
+          {/* stored quotes for this RFQ */}
+          <Panel title={`Quotations on ${String(rfq.data.item ?? rfq.ref)}`} bodyless>
+            <div className="overflow-x-auto p-3">
+              <DataTable
+                dense
+                columns={[
+                  { key: 'vendor', label: 'Vendor' },
+                  { key: 'boq', label: 'BOQ item' },
+                  { key: 'rate', label: 'Rate (₹)', align: 'right' },
+                  { key: 'total', label: 'Amount (₹)', align: 'right' },
+                  { key: 'days', label: 'Delivery (d)', align: 'right' },
+                  { key: 'pay', label: 'Payment terms' },
+                  { key: 'status', label: 'Status', align: 'right' },
+                ]}
+                rows={
+                  p.quotes
+                    .filter((q) => String(q.data.rfqRef ?? '') === rfq.ref)
+                    .map((q) => [
+                      String(q.data.vendor ?? ''),
+                      String(q.data.boqRef ?? ''),
+                      <span key="r" className="num">₹{inr(Number(q.data.unitRate ?? 0))}</span>,
+                      <span key="t" className="num">₹{inr(Number(q.data.totalAmount ?? 0))}</span>,
+                      String(q.data.deliveryDays ?? '—'),
+                      String(q.data.paymentTerms ?? '—'),
+                      <Chip key="s" tone="info">{String(q.data.status ?? 'Received')}</Chip>,
+                    ])
+                }
+                empty="No quotations yet. Use the grid above, the paste box or the rate-sheet import."
+              />
+            </div>
+          </Panel>
+        </>
+      ) : null}
+
+      {showList ? (
+        <Panel title="RFQ list" bodyless>
+          <div className="p-3">
+            <DataTable
+              dense
+              columns={[
+                { key: 'no', label: 'RFQ no' },
+                { key: 'due', label: 'Due' },
+                { key: 'src', label: 'Source' },
+                { key: 'items', label: 'Items', align: 'right' },
+                { key: 'sups', label: 'Suppliers', align: 'right' },
+                { key: 'status', label: 'Status', align: 'right' },
+                { key: 'a', label: '' },
+              ]}
+              rows={
+                p.rfqs.map((r) => [
+                  <span key="no" className="num text-[12px]" style={{ color: 'var(--muted)' }}>{String(r.data.item ?? r.ref)}</span>,
+                  fmtDay(r.data.dueDate),
+                  String(r.data.prRef ?? '') || 'BOQ',
+                  <span key="i" className="num">{linesOf(r).length}</span>,
+                  <span key="s" className="num">{suppliersOf(r).length}</span>,
+                  <Chip key="st" tone={RFQ_STATUS_TONE[String(r.data.status ?? '')] ?? 'mute'}>{String(r.data.status ?? '—')}</Chip>,
+                  <span key="a">
+                    <Button variant="small" onClick={() => p.onSelect(r.id)}>Open</Button>
+                  </span>,
+                ])
+              }
+              empty="No RFQs yet. Create one with New RFQ."
+            />
+          </div>
+        </Panel>
+      ) : null}
+    </div>
+  );
+}

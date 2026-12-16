@@ -35,13 +35,15 @@ export function ApprovalDetailsModal({
         : 'Pending'
       : state.status.charAt(0).toUpperCase() + state.status.slice(1);
 
-  const isDsr = r.typeKey === 'dsr_entries' && state.status === 'approved';
+  // The record object the backend returns carries no typeKey; the chain's
+  // workflow key is the reliable "this is a DSR" signal.
+  const isDsr = state.workflowKey === 'dsr_approval' && state.status === 'approved';
   const handleSync = async () => {
     setSyncing(true);
     setSyncMsg(null);
     try {
       const res = await approvals.syncDsrToPlanning(r.ref);
-      setSyncMsg(res.message || 'Synced successfully');
+      setSyncMsg(res?.message || 'Synced successfully');
     } catch (err: unknown) {
       setSyncMsg(err instanceof Error ? err.message : 'Sync failed');
     } finally {

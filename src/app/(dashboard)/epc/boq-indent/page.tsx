@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { RecordForm } from '@/components/RecordForm';
 import { ImportExcelModal } from '@/components/ImportExcelModal';
@@ -11,10 +11,11 @@ import {
   counts,
   fmtDay,
   inr,
+  isoDay,
   linesOf,
   qtyf,
 } from '@/components/IndentDialog';
-import { RfqFormBody } from '@/components/RfqFormBody';
+import { RFQ_DEFAULT_TERMS, RfqFormBody } from '@/components/RfqFormBody';
 import { Button, Chip, DataTable, Grid, KpiGrid, Notice, PageHead, Panel } from '@/components/ui';
 import type { ChipTone } from '@/components/ui';
 import { toast } from '@/components/toast';
@@ -38,12 +39,70 @@ import type { RecordRow, RecordType } from '@/lib/types';
  */
 
 const PRIORITY_TONE: Record<string, ChipTone> = { Urgent: 'bad', Normal: 'info', Low: 'mute' };
+
+/** Today as YYYY-MM-DD from LOCAL date pieces. toISOString() is UTC: at
+ *  UTC+5:30 the first 5:30 of the morning would report yesterday. */
+function todayIso(): string {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+function addDaysIso(base: string, days: number): string {
+  // Both ends built from local date pieces: a UTC parse or toISOString output
+  // would shift the day at UTC+5:30.
+  const d = new Date(Number(base.slice(0, 4)), Number(base.slice(5, 7)) - 1, Number(base.slice(8, 10)));
+  d.setDate(d.getDate() + days);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+/** The desk's date format, dd-mm-yyyy: stored on the `rfqDate` text field
+ *  and printed exactly as the operator sees it — no ISO conversion. */
+function todayDmy(): string {
+  const d = new Date();
+  return String(d.getDate()).padStart(2, '0') + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getFullYear());
+}
+
+/** The desk's sample BOQ: [description, unit, qty, rate per unit]. Unit is
+ *  the desk's short form; `UNIT_MAP` lands it on a registered option. */
+const SAMPLE_BOQ: [string, string, number, number][] = [
+  ['Site clearing and grubbing', 'sqm', 2400, 38],
+  ['Excavation in ordinary soil', 'cum', 950, 185],
+  ['Backfilling with selected earth', 'cum', 420, 142],
+  ['PCC 1:4:8 below foundation', 'cum', 64, 5650],
+  ['RCC M25 in footings and columns', 'cum', 180, 7850],
+  ['RCC M25 in slabs and beams', 'cum', 310, 8120],
+  ['Reinforcement steel Fe500D', 'kg', 42000, 68],
+  ['Shuttering for columns and beams', 'sqm', 1650, 540],
+  ['Brick masonry 230 mm in CM 1:6', 'cum', 210, 6900],
+  ['AAC block masonry 150 mm', 'cum', 140, 5400],
+  ['Cement plaster 12 mm internal', 'sqm', 3800, 285],
+  ['Cement plaster 20 mm external', 'sqm', 2100, 340],
+  ['Vitrified tile flooring 600x600', 'sqm', 1450, 980],
+  ['Granite counter slab 20 mm', 'sqm', 85, 4200],
+  ['Waterproofing, brick bat coba', 'sqm', 640, 420],
+  ['Anti-termite treatment', 'sqm', 1200, 46],
+  ['Internal emulsion paint, two coat', 'sqm', 6200, 92],
+  ['External acrylic paint', 'sqm', 2300, 128],
+  ['UPVC pipe 110 mm, supply and fix', 'rmt', 380, 620],
+  ['CPVC pipe 25 mm, supply and fix', 'rmt', 720, 235],
+  ['FRLS copper wire 2.5 sqmm', 'rmt', 5400, 58],
+  ['Modular switch and socket points', 'nos', 460, 640],
+  ['Aluminium sliding window', 'sqm', 190, 6200],
+  ['Flush door with frame, teak finish', 'nos', 72, 9400],
+];
+/** Desk short units → the boq_register select options. */
+const UNIT_MAP: Record<string, string> = { sqm: 'Sq m', cum: 'Cum', kg: 'Kg', rmt: 'Rmt', nos: 'No' };
+const SAMPLE_RAISED_BY = ['Ramesh Patil', 'Sunita Rao', 'Imran Sheikh', 'Anita Desai', 'Vikram Joshi'];
+const SAMPLE_SITES = ['Block A', 'Block B', 'Podium level', 'Basement raft', 'Site store'];
 const STATUS_TONE: Record<string, ChipTone> = { Draft: 'mute', Submitted: 'warn', Approved: 'ok', Ordered: 'ok', Rejected: 'bad' };
 const STATUS_WORDS = ['Draft', 'Submitted', 'Approved', 'Ordered', 'Rejected'];
 
 export default function EpcBoqIndentPage() {
   const { can } = useSession();
   const mayCreate = can('boq:create');
+  const mayDelete = can('boq:delete');
+  const mayProcCreate = can('procurement:create');
+  const mayProcDelete = can('procurement:delete');
 
   const [tab, setTab] = useState<'ov' | 'boq' | 'pr' | 'rfq' | 'pt'>('ov');
   const [boqType, setBoqType] = useState<RecordType | null>(null);
@@ -86,6 +145,12 @@ export default function EpcBoqIndentPage() {
   const [rfqLines, setRfqLines] = useState<Record<string, string>>({});
   const [rfqErr, setRfqErr] = useState('');
   const [rfqBusy, setRfqBusy] = useState(false);
+  /* The desk's New RFQ dialog head fields: date, delivery site, subject and
+     the terms printed on the RFQ. */
+  const [rfqDate, setRfqDate] = useState('');
+  const [rfqDeliverySite, setRfqDeliverySite] = useState('');
+  const [rfqSubject, setRfqSubject] = useState('');
+  const [rfqTerms, setRfqTerms] = useState('');
 
   /* lifted Quote form state */
   const [quoteForm, setQuoteForm] = useState<RecordRow | 'new' | null>(null);
@@ -298,6 +363,110 @@ export default function EpcBoqIndentPage() {
     }
   }
 
+  /** The desk's Import-Excel companion: a template whose headings are exactly
+   *  what the importer matches (field label or key, lowercased). */
+  function downloadBoqTemplate(): void {
+    downloadCsv('BOQ-template.csv', [
+      ['Description', 'Unit', 'quantity', 'rate'],
+      ['Excavation in ordinary soil', 'Cum', 120, 185],
+      ['PCC 1:4:8 below foundation', 'Cum', 18, 5200],
+    ]);
+  }
+
+  /** The desk's sample data: the 24-line sample BOQ, then — only when the
+   *  desk is empty — five indents and five RFQs that use it. Re-loading
+   *  after data exists only tops up missing BOQ lines, so a click never
+   *  doubles what is already there. */
+  async function loadSampleData(): Promise<void> {
+    if (boq.length > 0 || indents.length > 0 || rfqs.length > 0) {
+      if (!window.confirm('Load the sample BOQ? Missing sample lines are added; existing items stay. Indents and RFQs are added only while the desk is empty.')) return;
+    }
+    try {
+      const existing = new Set(boq.map((b) => String(b.data.description ?? '').trim().toLowerCase()));
+      const rows = SAMPLE_BOQ
+        .filter(([desc]) => !existing.has(desc.trim().toLowerCase()))
+        .map(([description, u, quantity, rate]) => ({
+          description,
+          unit: UNIT_MAP[u] ?? u,
+          quantity,
+          rate,
+          status: 'Approved',
+        }));
+      let refs: string[] = [];
+      if (rows.length > 0) {
+        refs = (await records.createBulk(BOQ_KEY, { rows })).refs;
+      }
+      // Indent + RFQ samples only make sense on a fully empty desk.
+      if (indents.length === 0 && rfqs.length === 0 && refs.length === SAMPLE_BOQ.length) {
+        const y = String(new Date().getFullYear());
+        // Each sample indent/RFQ covers a quarter of the sample BOQ: 4 lines,
+        // 40 % of each line's quantity, rounded to at least 1.
+        const indLines = (i: number): { boqRef: string; qty: number }[] =>
+          SAMPLE_BOQ.slice(i * 4, i * 4 + 4)
+            .map((row, k) => ({ boqRef: refs[i * 4 + k] ?? '', qty: Math.max(1, Math.round(row[2] * 0.4)) }));
+        await Promise.all(
+          SAMPLE_RAISED_BY.map((by, i) =>
+            records.create(IND_KEY, {
+              data: {
+                prNo: `PR-${y}-${String(i + 1).padStart(3, '0')}`,
+                date: todayIso(),
+                raisedBy: by,
+                deliverySite: SAMPLE_SITES[i],
+                lines: indLines(i),
+                status: 'Draft',
+              },
+            }),
+          ),
+        );
+        await Promise.all(
+          SAMPLE_RAISED_BY.map((_, i) =>
+            records.create('rfq_registers', {
+              data: {
+                item: `RF-${y}-${String(i + 1).padStart(3, '0')}`,
+                rfqDate: todayDmy(),
+                dueDate: addDaysIso(todayIso(), 7),
+                deliverySite: SAMPLE_SITES[i],
+                subject: 'Quotation for BOQ materials',
+                rfqTerms: RFQ_DEFAULT_TERMS,
+                status: 'Not yet issued',
+                lines: indLines(i),
+              },
+            }),
+          ),
+        );
+      }
+      await load();
+      void reloadRfqs();
+      toast('Sample data loaded.', 'ok', 6000);
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Could not load sample data', 'warn');
+    }
+  }
+
+  /** The desk's Clear-all: every BOQ item, indent, RFQ and quote in the
+   *  desk's four registers. Callers arm the button first. */
+  async function clearAllData(): Promise<void> {
+    try {
+      const [b, i, r, q] = await Promise.all([
+        records.list(BOQ_KEY, { limit: 1000 }),
+        records.list(IND_KEY, { limit: 1000 }),
+        records.list('rfq_registers', { limit: 1000 }),
+        records.list('rfq_quotes', { limit: 1000 }),
+      ]);
+      await Promise.all([
+        ...q.items.map((x) => records.remove('rfq_quotes', x.id)),
+        ...r.items.map((x) => records.remove('rfq_registers', x.id)),
+        ...i.items.map((x) => records.remove(IND_KEY, x.id)),
+        ...b.items.map((x) => records.remove(BOQ_KEY, x.id)),
+      ]);
+      await load();
+      void reloadRfqs();
+      toast('All BOQ, indent, RFQ and quote data cleared.', 'ok', 8000);
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Could not clear the data', 'warn');
+    }
+  }
+
   /**
    * The one shared RFQ form, from its three start paths (client spec 4.1):
    *  - new: blank lines, nothing prefilled ("New RFQ" on the RFQ tab).
@@ -311,7 +480,12 @@ export default function EpcBoqIndentPage() {
   function openRfqFrom(kind: 'new' | 'boq' | 'indent', source?: RecordRow): void {
     setRfqPrRef('');
     setRfqBoqRef('');
-    setRfqDueDate('');
+    // Desk defaults: today's date (dd-mm-yyyy text) and a seven-day window.
+    setRfqDueDate(addDaysIso(todayIso(), 7));
+    setRfqDate(todayDmy());
+    setRfqDeliverySite('');
+    setRfqSubject('');
+    setRfqTerms(RFQ_DEFAULT_TERMS);
     setRfqVendorsInvited('0');
     setRfqRemarks('');
     setRfqStatus('Not yet issued');
@@ -329,6 +503,7 @@ export default function EpcBoqIndentPage() {
         init[b.ref] = String(bal);
       }
       setRfqLines(init);
+      setRfqSubject('Quotation for BOQ materials');
       // Leave the RFQ number blank: it is the operator's to type. Prefill
       // only the quantities (client spec 4.1).
     } else if (kind === 'indent' && source) {
@@ -336,8 +511,11 @@ export default function EpcBoqIndentPage() {
       const init: Record<string, string> = {};
       for (const l of linesOf(source)) init[l.boqRef] = String(l.qty);
       setRfqLines(init);
-      setRfqPrRef(String(source.data.prNo ?? source.ref));
-      setRfqRemarks(`RFQ raised from indent ${String(source.data.prNo ?? source.ref)}.`);
+      const prNo = String(source.data.prNo ?? source.ref);
+      setRfqPrRef(prNo);
+      setRfqSubject(`Quotation for materials against ${prNo}`);
+      setRfqDeliverySite(String(source.data.deliverySite ?? ''));
+      setRfqRemarks(`RFQ raised from indent ${prNo}.`);
       setRfqItem('');
     } else {
       setRfqItem('');
@@ -584,12 +762,18 @@ export default function EpcBoqIndentPage() {
               indented={indented}
               rowRate={rowRate}
               mayCreate={mayCreate}
+              mayProcCreate={mayProcCreate}
               onAdd={() => setBoqForm('new')}
               onEdit={(r) => setBoqForm(r)}
               onImport={() => setImportOpen(true)}
               onDelete={(r) => void removeBoq(r)}
               quotes={quotes}
               onCreateRfq={(b) => openRfqFrom('boq', b)}
+              onRfqFromBoq={() => openRfqFrom('boq')}
+              onDownloadTemplate={downloadBoqTemplate}
+              onLoadSample={() => void loadSampleData()}
+              onClearAll={() => void clearAllData()}
+              mayDelete={mayDelete && mayProcDelete}
             />
           ) : null}
 
@@ -639,6 +823,14 @@ export default function EpcBoqIndentPage() {
               setRfqErr={setRfqErr}
               rfqBusy={rfqBusy}
               setRfqBusy={setRfqBusy}
+              rfqDate={rfqDate}
+              setRfqDate={setRfqDate}
+              rfqDeliverySite={rfqDeliverySite}
+              setRfqDeliverySite={setRfqDeliverySite}
+              rfqSubject={rfqSubject}
+              setRfqSubject={setRfqSubject}
+              rfqTerms={rfqTerms}
+              setRfqTerms={setRfqTerms}
               onNewRfq={() => openRfqFrom('new')}
               quoteForm={quoteForm}
               setQuoteForm={setQuoteForm}
@@ -751,6 +943,7 @@ export default function EpcBoqIndentPage() {
       {/* Indent / PR editor with the balance-capped line picker. */}
       {dlg ? (
         <IndentDialog
+          key={dlg === 'new' ? 'new' : dlg.id}
           boq={boq}
           indented={indented}
           existing={dlg === 'new' ? null : dlg}
@@ -923,25 +1116,52 @@ function BoqTab({
   indented,
   rowRate,
   mayCreate,
+  mayProcCreate,
   onAdd,
   onEdit,
   onImport,
   onDelete,
   quotes,
   onCreateRfq,
+  onRfqFromBoq,
+  onDownloadTemplate,
+  onLoadSample,
+  onClearAll,
+  mayDelete,
 }: {
   boq: RecordRow[];
   indented: Map<string, number>;
   rowRate: (b: RecordRow) => number;
   mayCreate: boolean;
+  mayProcCreate: boolean;
   onAdd: () => void;
   onEdit: (r: RecordRow) => void;
   onImport: () => void;
   onDelete: (r: RecordRow) => void;
   quotes: RecordRow[];
   onCreateRfq: (b: RecordRow) => void;
+  onRfqFromBoq: () => void;
+  onDownloadTemplate: () => void;
+  onLoadSample: () => void;
+  onClearAll: () => void;
+  mayDelete: boolean;
 }) {
   const [filter, setFilter] = useState('');
+  /* The desk's two-step Clear all: the first click arms the button for 3.5 s,
+     the second one inside the window does the damage. */
+  const [clearArmed, setClearArmed] = useState(false);
+  const clearTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  function onClearClick(): void {
+    if (!clearArmed) {
+      setClearArmed(true);
+      clearTimer.current = setTimeout(() => setClearArmed(false), 3500);
+      return;
+    }
+    if (clearTimer.current) clearTimeout(clearTimer.current);
+    setClearArmed(false);
+    onClearAll();
+  }
+  useEffect(() => () => { if (clearTimer.current) clearTimeout(clearTimer.current); }, []);
   const rows = useMemo(() => {
     const q = filter.trim().toLowerCase();
     if (!q) return boq;
@@ -976,7 +1196,7 @@ function BoqTab({
       sub={filter ? `${rows.length} of ${boq.length}` : undefined}
       bodyless
       actions={
-        <>
+        <div className="flex flex-wrap items-center gap-2">
           <input
             type="search"
             value={filter}
@@ -985,12 +1205,26 @@ function BoqTab({
             className="rounded px-2.5 py-[6px] text-[13px] outline-none sm:w-64"
             style={{ border: '1px solid var(--line)', background: 'var(--panel)' }}
           />
-          <Button onClick={onImport}>Import Excel</Button>
-          {mayCreate ? <Button variant="primary" onClick={onAdd}>Add item</Button> : null}
-        </>
+          <Button onClick={onImport} className="whitespace-nowrap">Import Excel</Button>
+          {mayCreate ? <Button variant="primary" onClick={onAdd} className="whitespace-nowrap">Add item</Button> : null}
+          {mayProcCreate ? <Button onClick={onRfqFromBoq} className="whitespace-nowrap">RFQ from BOQ</Button> : null}
+          <Button onClick={onDownloadTemplate} className="whitespace-nowrap">Download template</Button>
+          {mayCreate ? <Button onClick={onLoadSample} className="whitespace-nowrap">Load sample data</Button> : null}
+          {mayDelete ? (
+            <Button
+              onClick={onClearClick}
+              className="whitespace-nowrap border border-red-400 text-red-600"
+            >
+              {clearArmed ? 'Click again to delete everything' : 'Clear all data'}
+            </Button>
+          ) : null}
+        </div>
       }
     >
       <div className="p-3">
+        <p className="mb-3 mt-0 text-[12px]" style={{ color: 'var(--muted)' }}>
+          Import reads these column headings: Description, Unit, quantity, rate. Other columns are ignored. Imported rows are added below existing items.
+        </p>
         <DataTable
           columns={[
             { key: 'ref', label: 'Item no' },
@@ -1311,6 +1545,14 @@ function RfqTab({
   setRfqErr,
   rfqBusy,
   setRfqBusy,
+  rfqDate,
+  setRfqDate,
+  rfqDeliverySite,
+  setRfqDeliverySite,
+  rfqSubject,
+  setRfqSubject,
+  rfqTerms,
+  setRfqTerms,
   onNewRfq,
   quoteForm,
   setQuoteForm,
@@ -1379,6 +1621,14 @@ function RfqTab({
   setRfqErr: (v: string) => void;
   rfqBusy: boolean;
   setRfqBusy: (v: boolean) => void;
+  rfqDate: string;
+  setRfqDate: (v: string) => void;
+  rfqDeliverySite: string;
+  setRfqDeliverySite: (v: string) => void;
+  rfqSubject: string;
+  setRfqSubject: (v: string) => void;
+  rfqTerms: string;
+  setRfqTerms: (v: string) => void;
   onNewRfq: () => void;
   quoteForm: RecordRow | 'new' | null;
   setQuoteForm: (v: RecordRow | 'new' | null) => void;
@@ -1529,6 +1779,10 @@ function RfqTab({
         remarks: rfqRemarks,
         status: rfqStatus,
         lines: [...outLines, ...carried.filter((c) => !outLines.some((o) => o.boqRef === c.boqRef))],
+        rfqDate: rfqDate || undefined,
+        deliverySite: rfqDeliverySite,
+        subject: rfqSubject,
+        rfqTerms: rfqTerms,
       },
     };
     try {
@@ -1600,10 +1854,16 @@ function RfqTab({
     // quantity, so a pre-table row opens with its single item's quantity 0
     // and the operator types it.
     setRfqBoqRef(String(r.data.boqRef ?? ''));
-    setRfqDueDate(String(r.data.dueDate ?? ''));
+    // <input type="date"> takes YYYY-MM-DD; a stored ISO timestamp is trimmed,
+    // so the control and a save round-trip the same day, not the whole stamp.
+    setRfqDueDate(isoDay(r.data.dueDate));
     setRfqVendorsInvited(String(r.data.vendorsInvited ?? '0'));
     setRfqRemarks(String(r.data.remarks ?? ''));
     setRfqStatus(String(r.data.status ?? ''));
+    setRfqDate(String(r.data.rfqDate ?? ''));
+    setRfqDeliverySite(String(r.data.deliverySite ?? ''));
+    setRfqSubject(String(r.data.subject ?? ''));
+    setRfqTerms(String(r.data.rfqTerms ?? RFQ_DEFAULT_TERMS));
     const init: Record<string, string> = {};
     for (const l of linesOf(r)) init[l.boqRef] = String(l.qty);
     setRfqLines(init);
@@ -1700,14 +1960,14 @@ function RfqTab({
           <Panel title="RFQ register" sub={`${rfqs.length} raised`} bodyless actions={<Button variant="primary" onClick={openBlankRfq}>New RFQ</Button>}>
             <DataTable
               columns={[
-                { key: 'no', label: 'RFQ no' },
-                { key: 'lines', label: 'Lines', align: 'right' },
-                { key: 'pr', label: 'PR ref' },
-                { key: 'vendors', label: 'Vendors invited', align: 'right' },
-                { key: 'offers', label: 'Offers', align: 'right' },
-                { key: 'due', label: 'Due' },
-                { key: 'status', label: 'Status', align: 'right' },
-                { key: 'a', label: '' },
+                { key: 'no', label: 'RFQ no', align: 'center' },
+                { key: 'lines', label: 'Lines', align: 'center' },
+                { key: 'pr', label: 'PR ref', align: 'center' },
+                { key: 'vendors', label: 'Vendors invited', align: 'center' },
+                { key: 'offers', label: 'Offers', align: 'center' },
+                { key: 'due', label: 'Due', align: 'center' },
+                { key: 'status', label: 'Status', align: 'center' },
+                { key: 'a', label: '', align: 'center' },
               ]}
               rows={rfqs.length === 0
                 ? [['No RFQs yet.']]
@@ -1720,7 +1980,7 @@ function RfqTab({
                     <span key="pr">{String(r.data.prRef ?? '') || '—'}</span>,
                     <span key="v" className="num">{String(r.data.vendorsInvited ?? 0)}</span>,
                     <span key="o" className="num">{quotes.filter((q) => String(q.data.rfqRef ?? '') === r.ref).length}</span>,
-                    <span key="due">{String(r.data.dueDate ?? '') || '—'}</span>,
+                    <span key="due" className="whitespace-nowrap">{fmtDay(r.data.dueDate)}</span>,
                     <span key="s"><Chip tone={s === 'Closed' || s === 'PO placed' ? 'ok' : s === 'Awaiting offers' ? 'warn' : 'mute'}>{s || '—'}</Chip></span>,
                     <span key="a"><Button variant="small" onClick={() => openRfq(r)}>Open</Button></span>,
                   ];
@@ -1731,14 +1991,14 @@ function RfqTab({
           <Panel title="Vendor quotations" sub={`${quotes.length} lines`} bodyless actions={<Button variant="primary" onClick={openNewQuote}>Add quote</Button>}>
             <DataTable
               columns={[
-                { key: 'rfq', label: 'RFQ' },
-                { key: 'boq', label: 'BOQ' },
-                { key: 'vendor', label: 'Vendor' },
-                { key: 'rate', label: 'Unit rate (₹)', align: 'right' },
-                { key: 'qty', label: 'Qty', align: 'right' },
-                { key: 'total', label: 'Total (₹)', align: 'right' },
-                { key: 'deliv', label: 'Delivery (d)', align: 'right' },
-                { key: 'status', label: 'Status', align: 'right' },
+                { key: 'rfq', label: 'RFQ', align: 'center' },
+                { key: 'boq', label: 'BOQ', align: 'center' },
+                { key: 'vendor', label: 'Vendor', align: 'center' },
+                { key: 'rate', label: 'Unit rate (₹)', align: 'center' },
+                { key: 'qty', label: 'Qty', align: 'center' },
+                { key: 'total', label: 'Total (₹)', align: 'center' },
+                { key: 'deliv', label: 'Delivery (d)', align: 'center' },
+                { key: 'status', label: 'Status', align: 'center' },
               ]}
               rows={quotes.length === 0
                 ? [['No quotations yet.']]
@@ -1779,14 +2039,14 @@ function RfqTab({
                       </div>
                       <DataTable
                         columns={[
-                          { key: 'vendor', label: 'Vendor' },
-                          { key: 'rate', label: 'Unit rate (₹)', align: 'right' },
-                          { key: 'qty', label: 'Qty', align: 'right' },
-                          { key: 'total', label: 'Total (₹)', align: 'right' },
-                          { key: 'deliv', label: 'Delivery (d)', align: 'right' },
-                          { key: 'pay', label: 'Payment terms' },
-                          { key: 'status', label: 'Status', align: 'right' },
-                          { key: 'award', label: '' },
+                          { key: 'vendor', label: 'Vendor', align: 'center' },
+                          { key: 'rate', label: 'Unit rate (₹)', align: 'center' },
+                          { key: 'qty', label: 'Qty', align: 'center' },
+                          { key: 'total', label: 'Total (₹)', align: 'center' },
+                          { key: 'deliv', label: 'Delivery (d)', align: 'center' },
+                          { key: 'pay', label: 'Payment terms', align: 'center' },
+                          { key: 'status', label: 'Status', align: 'center' },
+                          { key: 'award', label: '', align: 'center' },
                         ]}
                         rows={g.quotes.length === 0
                           ? [['No quotes yet.']]
@@ -1851,6 +2111,11 @@ function RfqTab({
                 filter={rfqFilter} setFilter={setRfqFilter}
                 nSel={rfqSelCount} total={rfqSelValue}
                 err={rfqErr}
+                rfqDate={rfqDate} setRfqDate={setRfqDate}
+                deliverySite={rfqDeliverySite} setDeliverySite={setRfqDeliverySite}
+                subject={rfqSubject} setSubject={setRfqSubject}
+                rfqTerms={rfqTerms} setRfqTerms={setRfqTerms}
+                sourceNote={rfqPrRef ? `Source: indent ${rfqPrRef}` : 'Source: BOQ balances'}
               />
               <div className="mt-4 flex justify-end gap-2">
                 <Button variant="small" onClick={() => setRfqForm(null)}>Cancel</Button>

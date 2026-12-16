@@ -2,11 +2,11 @@
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
 
-import { RfqFormBody } from '@/components/RfqFormBody';
+import { RFQ_DEFAULT_TERMS, RfqFormBody } from '@/components/RfqFormBody';
 import {
   Button, Chip, DataTable, Grid, KpiGrid, Notice, PageHead, Panel,
 } from '@/components/ui';
-import { counts, linesOf } from '@/components/IndentDialog';
+import { counts, isoDay, linesOf } from '@/components/IndentDialog';
 import { lineRate } from '@/lib/boq-price';
 import { records } from '@/lib/services';
 import type { RecordRow, RecordType } from '@/lib/types';
@@ -46,8 +46,26 @@ const RFQ_STATUS_TONE: Record<string, 'ok' | 'info' | 'warn' | 'bad' | 'mute'> =
 /*  Helpers                                                            */
 /* ------------------------------------------------------------------ */
 
+/** Today as YYYY-MM-DD from LOCAL date pieces. toISOString() is UTC: at
+ *  UTC+5:30 the first 5:30 of the morning would report yesterday. */
 function todayIso(): string {
-  return new Date().toISOString().slice(0, 10);
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+function addDaysIso(base: string, days: number): string {
+  // Local midnight: a UTC parse of 'yyyy-mm-dd' would shift the day for
+  // UTC+ offsets (KEC runs at UTC+5:30) and toISOString() would shift it back.
+  const d = new Date(Number(base.slice(0, 4)), Number(base.slice(5, 7)) - 1, Number(base.slice(8, 10)));
+  d.setDate(d.getDate() + days);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+/** The desk's date format, dd-mm-yyyy: the `rfqDate` text field stores and
+ *  prints exactly what the operator typed — no ISO conversion. */
+function todayDmy(): string {
+  const d = new Date();
+  return String(d.getDate()).padStart(2, '0') + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getFullYear());
 }
 
 function fmtDay(v: unknown): string {
@@ -102,6 +120,12 @@ export default function EpcRfqPage() {
   const [rfqLines, setRfqLines] = useState<Record<string, string>>({});
   const [rfqFilter, setRfqFilter] = useState('');
   const [rfqErr, setRfqErr] = useState('');
+  /* The desk's New RFQ dialog head fields: date, delivery site, subject and
+     the terms printed on the RFQ. */
+  const [rfqDate, setRfqDate] = useState('');
+  const [rfqDeliverySite, setRfqDeliverySite] = useState('');
+  const [rfqSubject, setRfqSubject] = useState('');
+  const [rfqTerms, setRfqTerms] = useState(RFQ_DEFAULT_TERMS);
 
   /* BOQ + indents feed the shared form's item table and its balance column. */
   const [boq, setBoq] = useState<RecordRow[]>([]);
@@ -252,6 +276,10 @@ export default function EpcRfqPage() {
       vendorsInvited: Number(rfqVendorsInvited) || 0,
       remarks: rfqRemarks,
       lines: [...outLines, ...carried],
+      rfqDate: rfqDate || undefined,
+      deliverySite: rfqDeliverySite,
+      subject: rfqSubject,
+      rfqTerms: rfqTerms,
     };
     try {
       if (rfqForm === 'new') await records.create(RFQ_KEY, { data: { ...data, status: 'Not yet issued' } });
@@ -266,11 +294,15 @@ export default function EpcRfqPage() {
     }
   }
 
-  /** Blank RFQ: the shared form with nothing prefilled (client spec 4.1). */
+  /** Blank RFQ: the shared form with the desk's head defaults (client spec 4.1). */
   function openNewRfq() {
     setRfqItem('');
     setRfqPrRef('');
-    setRfqDueDate('');
+    setRfqDueDate(addDaysIso(todayIso(), 7));
+    setRfqDate(todayDmy());
+    setRfqDeliverySite('');
+    setRfqSubject('');
+    setRfqTerms(RFQ_DEFAULT_TERMS);
     setRfqVendorsInvited('0');
     setRfqRemarks('');
     setRfqStatus('Not yet issued');
@@ -284,10 +316,14 @@ export default function EpcRfqPage() {
   function openRfq(r: RecordRow) {
     setRfqItem(String(r.data.item ?? ''));
     setRfqPrRef(String(r.data.prRef ?? ''));
-    setRfqDueDate(String(r.data.dueDate ?? ''));
+    setRfqDueDate(isoDay(r.data.dueDate));
     setRfqVendorsInvited(String(r.data.vendorsInvited ?? '0'));
     setRfqRemarks(String(r.data.remarks ?? ''));
     setRfqStatus(String(r.data.status ?? ''));
+    setRfqDate(String(r.data.rfqDate ?? ''));
+    setRfqDeliverySite(String(r.data.deliverySite ?? ''));
+    setRfqSubject(String(r.data.subject ?? ''));
+    setRfqTerms(String(r.data.rfqTerms ?? RFQ_DEFAULT_TERMS));
     const init: Record<string, string> = {};
     for (const l of linesOf(r)) init[l.boqRef] = String(l.qty);
     setRfqLines(init);
@@ -799,6 +835,11 @@ export default function EpcRfqPage() {
                     filter={rfqFilter} setFilter={setRfqFilter}
                     nSel={rfqSelCount} total={rfqSelValue}
                     err={rfqErr}
+                    rfqDate={rfqDate} setRfqDate={setRfqDate}
+                    deliverySite={rfqDeliverySite} setDeliverySite={setRfqDeliverySite}
+                    subject={rfqSubject} setSubject={setRfqSubject}
+                    rfqTerms={rfqTerms} setRfqTerms={setRfqTerms}
+                    sourceNote={rfqPrRef ? `Source: indent ${rfqPrRef}` : 'Source: BOQ balances'}
                   />
                   {rfqErr ? (
                     <p className="mt-2 mb-0 text-[12.5px]" role="alert" style={{ color: 'var(--danger)' }}>{rfqErr}</p>

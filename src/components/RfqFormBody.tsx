@@ -3,6 +3,7 @@
 import { useMemo, useState, type CSSProperties } from 'react';
 
 import { inr, linesOf, qtyf } from '@/components/IndentDialog';
+import { Button } from '@/components/ui';
 import { isLumpSum, lineRate, lineUnits } from '@/lib/boq-price';
 import type { RecordRow } from '@/lib/types';
 
@@ -14,6 +15,23 @@ import type { RecordRow } from '@/lib/types';
  * both the BOQ Indent Desk (`/epc/boq-indent`) and the RFQ Module
  * screen (`/epc/rfq`).
  */
+export interface RfqSupplierRow {
+  name: string;
+  contact: string;
+  phone: string;
+}
+
+export interface RfqTermRow {
+  pay: string;
+  days: string;
+  valid: string;
+  gst: string;
+  freight: string;
+}
+
+/** The desk's default "Terms printed on the RFQ" text. */
+export const RFQ_DEFAULT_TERMS = 'Rates inclusive of delivery at site. GST extra as applicable. Quotation valid for 30 days.';
+
 export function RfqFormBody({
   existing,
   boq,
@@ -28,6 +46,13 @@ export function RfqFormBody({
   filter, setFilter,
   nSel, total,
   err,
+  suppliers, setSuppliers,
+  terms, setTerms,
+  rfqDate, setRfqDate,
+  deliverySite, setDeliverySite,
+  subject, setSubject,
+  rfqTerms, setRfqTerms,
+  sourceNote,
 }: {
   existing: RecordRow | 'new';
   boq: RecordRow[];
@@ -45,6 +70,23 @@ export function RfqFormBody({
   nSel: number;
   total: number;
   err: string;
+  /** Invited suppliers of the RFQ — the columns the comparative statement
+   *  builds its grids from. Optional: screens that don't carry them yet
+   *  simply don't render the section. */
+  suppliers?: RfqSupplierRow[];
+  setSuppliers?: (v: RfqSupplierRow[]) => void;
+  /** Quote terms keyed by supplier name (the commercial ranking's inputs). */
+  terms?: Record<string, RfqTermRow>;
+  setTerms?: (v: Record<string, RfqTermRow>) => void;
+  /** The desk's New RFQ dialog head: date, delivery site, subject and the
+   *  terms printed on the RFQ. Each renders only when its setter is passed,
+   *  so the three existing call sites keep working unchanged. */
+  rfqDate?: string; setRfqDate?: (v: string) => void;
+  deliverySite?: string; setDeliverySite?: (v: string) => void;
+  subject?: string; setSubject?: (v: string) => void;
+  rfqTerms?: string; setRfqTerms?: (v: string) => void;
+  /** One-line note of what the RFQ was raised from (BOQ balances, an indent). */
+  sourceNote?: string;
 }) {
   const inp = 'mt-1 w-full rounded px-2.5 py-[6px] text-[13px] outline-none';
   const inpStyle: CSSProperties = { border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' };
@@ -91,9 +133,38 @@ export function RfqFormBody({
     <>
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
         <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
-          RFQ number
+          RFQ no
           <input className={inp} style={inpStyle} value={item} onChange={(e) => setItem(e.target.value)} placeholder="RF-2026-001" />
         </label>
+        {rfqDate !== undefined && setRfqDate ? (
+          <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
+            Date
+            {/* The desk's dd-mm-yyyy: plain text, stored and printed as typed. */}
+            <input className={inp} style={inpStyle} value={rfqDate} onChange={(e) => setRfqDate(e.target.value)} placeholder="dd-mm-yyyy" />
+          </label>
+        ) : null}
+        <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
+          Last date for quotation
+          <input type="date" className={inp} style={inpStyle} value={dueDate} onChange={(e) => setDueDate(e.target.value)} />
+        </label>
+        {deliverySite !== undefined && setDeliverySite ? (
+          <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
+            Delivery site
+            <input className={inp} style={inpStyle} value={deliverySite} onChange={(e) => setDeliverySite(e.target.value)} />
+          </label>
+        ) : null}
+        {subject !== undefined && setSubject ? (
+          <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
+            Subject
+            <input className={inp} style={inpStyle} value={subject} onChange={(e) => setSubject(e.target.value)} placeholder="Quotation for BOQ materials" />
+          </label>
+        ) : null}
+        {rfqTerms !== undefined && setRfqTerms ? (
+          <label className="text-[12px] sm:col-span-2" style={{ color: 'var(--muted)' }}>
+            Terms printed on the RFQ
+            <textarea className={inp} style={inpStyle} rows={2} value={rfqTerms} onChange={(e) => setRfqTerms(e.target.value)} />
+          </label>
+        ) : null}
         <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
           Approved BOQ item
           <select
@@ -131,10 +202,6 @@ export function RfqFormBody({
           <input className={inp} style={inpStyle} value={prRef} onChange={(e) => setPrRef(e.target.value)} />
         </label>
         <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
-          Quotation due
-          <input type="date" className={inp} style={inpStyle} value={dueDate} onChange={(e) => setDueDate(e.target.value)} />
-        </label>
-        <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
           Vendors invited
           <input type="number" min={0} className={inp} style={inpStyle} value={vendorsInvited} onChange={(e) => setVendorsInvited(e.target.value)} />
         </label>
@@ -150,7 +217,125 @@ export function RfqFormBody({
           Remarks
           <textarea className={inp} style={inpStyle} rows={2} value={remarks} onChange={(e) => setRemarks(e.target.value)} />
         </label>
+        {sourceNote ? (
+          <p className="col-span-full m-0 text-[12px]" style={{ color: 'var(--muted)' }}>{sourceNote}</p>
+        ) : null}
       </div>
+
+      {suppliers && setSuppliers ? (
+        <div className="mt-4">
+          <div className="mb-1 flex items-center justify-between">
+            <span className="text-[12px] font-medium" style={{ color: 'var(--muted)' }}>
+              Suppliers invited
+            </span>
+            <Button variant="small" onClick={() => setSuppliers([...suppliers, { name: '', contact: '', phone: '' }])}>
+              Add supplier
+            </Button>
+          </div>
+          {suppliers.length === 0 ? (
+            <p className="m-0 text-[12px]" style={{ color: 'var(--muted)' }}>
+              No suppliers yet. The comparative statement builds its comparison grid from these names.
+            </p>
+          ) : (
+            <div className="overflow-x-auto rounded" style={{ border: '1px solid var(--line)' }}>
+              <table className="w-full border-collapse text-[12.5px]">
+                <thead style={{ background: 'var(--panel-2)' }}>
+                  <tr>
+                    {['Supplier name', 'Contact person', 'Phone'].map((h) => (
+                      <th key={h} className="px-2 py-1 text-left text-[11px] font-semibold uppercase" style={{ border: '1px solid var(--line)', color: 'var(--muted)', letterSpacing: '.04em' }}>{h}</th>
+                    ))}
+                    <th className="w-10 px-1 py-1" style={{ border: '1px solid var(--line)' }} />
+                  </tr>
+                </thead>
+                <tbody>
+                  {suppliers.map((s, i) => (
+                    <tr key={i}>
+                      <td className="px-1.5 py-1" style={{ border: '1px solid var(--line)' }}>
+                        <input
+                          className="w-full min-w-[160px] bg-transparent outline-none"
+                          value={s.name}
+                          placeholder="Supplier name"
+                          onChange={(e) => setSuppliers(suppliers.map((x, j) => (j === i ? { ...x, name: e.target.value } : x)))}
+                        />
+                      </td>
+                      <td className="px-1.5 py-1" style={{ border: '1px solid var(--line)' }}>
+                        <input
+                          className="w-full min-w-[130px] bg-transparent outline-none"
+                          value={s.contact}
+                          onChange={(e) => setSuppliers(suppliers.map((x, j) => (j === i ? { ...x, contact: e.target.value } : x)))}
+                        />
+                      </td>
+                      <td className="px-1.5 py-1" style={{ border: '1px solid var(--line)' }}>
+                        <input
+                          className="w-full min-w-[110px] bg-transparent outline-none"
+                          value={s.phone}
+                          onChange={(e) => setSuppliers(suppliers.map((x, j) => (j === i ? { ...x, phone: e.target.value } : x)))}
+                        />
+                      </td>
+                      <td className="px-1 py-1 text-center" style={{ border: '1px solid var(--line)' }}>
+                        <button
+                          type="button"
+                          className="text-[12px]"
+                          style={{ background: 'none', border: 'none', color: 'var(--danger)', cursor: 'pointer' }}
+                          onClick={() => setSuppliers(suppliers.filter((_, j) => j !== i))}
+                          aria-label="Remove supplier"
+                        >
+                          ×
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+          {terms && setTerms ? (
+            <div className="mt-3">
+              <p className="m-0 text-[12px]" style={{ color: 'var(--muted)' }}>
+                Quote terms per supplier — GST % and freight feed the landed ranking; payment, delivery and validity print on the statements.
+              </p>
+              {suppliers.length > 0 ? (
+                <div className="mt-2 overflow-x-auto rounded" style={{ border: '1px solid var(--line)' }}>
+                  <table className="w-full border-collapse text-[12.5px]">
+                    <thead style={{ background: 'var(--panel-2)' }}>
+                      <tr>
+                        {['Supplier', 'Payment terms', 'Delivery (days)', 'Validity (days)', 'GST (%)', 'Freight & other (₹)'].map((h) => (
+                          <th key={h} className="px-2 py-1 text-left text-[11px] font-semibold uppercase" style={{ border: '1px solid var(--line)', color: 'var(--muted)', letterSpacing: '.04em' }}>{h}</th>
+                        ))}
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {suppliers
+                        .filter((s) => s.name.trim() !== '')
+                        .map((s) => {
+                          const t = terms[s.name] ?? { pay: '', days: '', valid: '', gst: '', freight: '' };
+                          const setT = (k: keyof RfqTermRow) => (val: string) =>
+                            setTerms({ ...terms, [s.name]: { ...t, [k]: val } });
+                          return (
+                            <tr key={s.name}>
+                              <td className="px-2 py-1 font-medium" style={{ border: '1px solid var(--line)' }}>{s.name}</td>
+                              {(['pay', 'days', 'valid', 'gst', 'freight'] as const).map((k) => (
+                                <td key={k} className="px-1.5 py-1" style={{ border: '1px solid var(--line)' }}>
+                                  <input
+                                    inputMode={k === 'pay' ? undefined : 'decimal'}
+                                    className="num w-[100px] bg-transparent outline-none"
+                                    style={k === 'pay' ? { width: '100%', minWidth: 120, textAlign: 'left' } : undefined}
+                                    value={t[k]}
+                                    onChange={(e) => setT(k)(e.target.value)}
+                                  />
+                                </td>
+                              ))}
+                            </tr>
+                          );
+                        })}
+                    </tbody>
+                  </table>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
 
       <div className="mt-4 flex items-center gap-2">
         <div style={{ flex: 1, position: 'relative' }}>
@@ -217,14 +402,14 @@ export function RfqFormBody({
         <table className="w-full border-collapse text-[12.5px]">
           <thead style={{ background: 'var(--panel-2)' }}>
             <tr>
-              {['Item no', 'Description', 'BOQ qty', 'Balance', 'Rate', 'RFQ qty', 'Est. amount'].map((h, i) => (
+              {['Item no', 'Description', 'Unit', 'BOQ qty', 'Balance', 'Rate', 'RFQ qty', 'Est. amount'].map((h, i) => (
                 <th
                   key={i}
                   className="px-2 py-1 text-[11px] font-semibold"
                   style={{
                     border: '1px solid var(--line)',
                     color: 'var(--muted)',
-                    textAlign: i >= 2 ? 'right' : 'left',
+                    textAlign: i >= 3 ? 'right' : 'left',
                     textTransform: 'uppercase',
                     letterSpacing: '.04em',
                   }}
@@ -237,7 +422,7 @@ export function RfqFormBody({
           <tbody>
             {shown.length === 0 ? (
               <tr>
-                <td colSpan={7} className="px-3 py-6 text-center" style={{ color: 'var(--muted)' }}>
+                <td colSpan={8} className="px-3 py-6 text-center" style={{ color: 'var(--muted)' }}>
                   {boq.length === 0 ? 'Add BOQ items first.' : 'No items match the filter.'}
                 </td>
               </tr>
@@ -252,6 +437,7 @@ export function RfqFormBody({
                   <tr key={b.id}>
                     <td className="num px-2 py-1.5" style={{ border: '1px solid var(--line)', color: 'var(--muted)' }}>{b.ref}</td>
                     <td className="px-2 py-1.5" style={{ border: '1px solid var(--line)' }}>{String(b.data.description ?? '')}</td>
+                    <td className="px-2 py-1.5" style={{ border: '1px solid var(--line)' }}>{String(b.data.unit ?? '')}</td>
                     <td className="num px-2 py-1.5 text-right" style={{ border: '1px solid var(--line)' }}>
                       {isLumpSum(b) ? 'lump sum' : units > 0 ? qtyf(Number(b.data.quantity) || 0) : '—'}
                     </td>

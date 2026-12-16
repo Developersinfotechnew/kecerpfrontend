@@ -782,8 +782,8 @@ export const approvals = {
    * Manually re-trigger DSR → Planning sync. Used when the automatic sync
    * failed (e.g. storage quota was full at approval time).
    */
-  async syncDsrToPlanning(dsrRef: string): Promise<{ ok: boolean; message: string }> {
-    return api(`/workflow/dsr-entries/${encodeURIComponent(dsrRef)}/sync-planning`, {
+  async syncDsrToPlanning(dsrRef: string): Promise<{ message: string } | undefined> {
+    return api<{ message: string } | undefined>(`/workflow/dsr-entries/${encodeURIComponent(dsrRef)}/sync-planning`, {
       method: 'POST',
     });
   },

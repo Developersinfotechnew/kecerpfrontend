@@ -129,6 +129,9 @@ export default function ProjectPlannerPage(): React.JSX.Element {
   const pendingCreate = useRef(false);
   /** Last mirrored plan (project + serialized tree) — autosave dedupe. */
   const lastMirror = useRef<{ project: string | null; plan: string }>({ project: null, plan: '' });
+  /** True between a tree edit and its autosave landing: a refocus reload in
+   *  this window would drop the in-flight edit. */
+  const pendingSave = useRef(false);
   /** Manual "Sync WBS" button state: busy + a short confirmation line. */
   const [wbsSyncing, setWbsSyncing] = useState(false);
   const [wbsSyncMsg, setWbsSyncMsg] = useState<string | null>(null);
@@ -141,7 +144,10 @@ export default function ProjectPlannerPage(): React.JSX.Element {
   const unifiedRef = useRef<HTMLDivElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
 
-  const bump = useCallback((): void => setRev((r) => r + 1), []);
+  const bump = useCallback((): void => {
+    pendingSave.current = true;
+    setRev((r) => r + 1);
+  }, []);
 
   // One engine pass per change.
   const res = useMemo(() => {
@@ -417,6 +423,8 @@ export default function ProjectPlannerPage(): React.JSX.Element {
       if (!silent) {
         say(`Save failed: ${err instanceof Error ? err.message : 'unknown error'}. If the register is not seeded, push the backend seed and restart it.`, 'err');
       }
+    } finally {
+      pendingSave.current = false;
     }
   }, [planName, planRowId, projectId, res, roots, startDate, approvedBy, savedPlans, allProjects]);
 
@@ -702,6 +710,36 @@ export default function ProjectPlannerPage(): React.JSX.Element {
     pendingCreate.current = false;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [projectId]);
+
+  // An external writer — a DSR approval's planning sync — may add task nodes
+  // to this project's plan row while this page is open. On refocus, if the
+  // open row differs from what we last saved and no autosave is in flight,
+  // reload the DB plan into the tree: otherwise the debounced save writes
+  // back the stale tree and wipes out what the sync just added.
+  useEffect(() => {
+    const onFocus = (): void => {
+      void (async () => {
+        if (!projectId || !planRowId || pendingCreate.current || pendingSave.current) return;
+        try {
+          const page = await records.list('project_planner', { projectId, limit: 50 });
+          const row = page.items.find((r) => r.id === planRowId);
+          if (!row) return;
+          const plan = String(row.data.plan ?? '');
+          if (!plan || plan === lastMirror.current.plan) return;
+          JSON.parse(plan); // A corrupt blob (old 20k cap) is refused — the in-memory tree is kept.
+          setRoots(hydrate(plan));
+          lastMirror.current = { project: projectId, plan };
+          say('This project\'s plan was updated elsewhere (a DSR approval synced new tasks into it) — the latest plan has been reloaded.', 'ok');
+          setRev((r) => r + 1);
+        } catch {
+          /* Focus reload is best-effort: a failed fetch keeps the in-memory tree. */
+        }
+      })();
+    };
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [projectId, planRowId]);
 
   // ── table edits ────────────────────────────────────────────────────────
 
@@ -1006,8 +1044,14 @@ export default function ProjectPlannerPage(): React.JSX.Element {
     return `${t.parent.wbs}.${String(idx).padStart(2, '0')}`;
   };
 
-  /** Remarks editor (the client schedule's Remarks column). */
+  /** Remarks editor (the client schedule's Remarks column). An approved
+   *  baseline freezes the plan fields — remarks included; only actual
+   *  start/finish and % complete stay live (client spec). */
   const upRem = (t: PTask, v: string): void => {
+    if (frozen) {
+      say(planLocked() ?? null, 'warn');
+      return;
+    }
     t.rem = v;
     setSaveState('idle');
     bump();
@@ -1800,6 +1844,7 @@ export default function ProjectPlannerPage(): React.JSX.Element {
                           key={`L1r${t.id}:${t.rem ?? ''}`}
                           placeholder="—"
                           defaultValue={t.rem ?? ''}
+                          disabled={frozen}
                           onBlur={(e) => upRem(t, e.target.value)}
                         />
                       </td>
@@ -1892,7 +1937,7 @@ const PLANNER_CSS = `
 .planner-root .sheet-pick button:hover{background:#1e40af}
 .planner-root .sheet-pick button:last-child{background:#fff;color:#64748b;border-color:#cbd5e1}
 .planner-root .sheet-pick button:last-child:hover{background:#f8fafc}
-.planner-root .planner-wrap{display:flex;background:#fff;border-radius:8px;box-shadow:0 1px 3px rgba(0,0,0,.12);overflow:hidden;height:calc(100vh - 360px);min-height:380px}
+.planner-root .planner-wrap{display:flex;background:#fff;border-radius:8px;box-shadow:0 1px 3px rgba(0,0,0,.12);overflow:hidden;height:calc(100vh - 230px);min-height:420px}
 /* Unified Gantt: one scroll container, the task table sticky-left, the
    timeline glued to its right edge. No more two side-by-side panes. */
 .planner-root .gantt{flex:1;overflow:auto;background:#fff;position:relative}
