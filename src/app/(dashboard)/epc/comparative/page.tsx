@@ -1687,11 +1687,16 @@ function TechView({ p, checks, checksOpen }: { p: CstTabProps; checks: ClearChec
                 const x = techResult(view, s);
                 return x.fails.length > 0 ? 'Fail' : x.all ? 'Pass' : '-';
               }} />
-              <FootRow label="Recommended result" view={view} cells={(s) => techResult(view, s).auto} chip={(s) => ({
-                Qualified: 'ok',
-                'Not qualified': 'bad',
-                Incomplete: 'warn',
-              }[techResult(view, s).auto] ?? 'mute')} />
+              <FootRow label="Recommended result" view={view} cells={(s) => techResult(view, s).auto} chip={(s) => {
+                // A plain object literal widens its values to `string`, which the
+                // `chip` callback can't return; pin them to ChipTone up front.
+                const tones: Record<string, ChipTone> = {
+                  Qualified: 'ok',
+                  'Not qualified': 'bad',
+                  Incomplete: 'warn',
+                };
+                return tones[techResult(view, s).auto] ?? 'mute';
+              }} />
               <FootRow label="Decision" view={view} action={(s) => (
                 <select
                   className="w-[130px] rounded px-1.5 py-1 text-[12.5px] outline-none"
