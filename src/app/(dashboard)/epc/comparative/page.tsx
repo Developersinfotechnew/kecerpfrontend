@@ -1335,7 +1335,7 @@ export default function EpcComparativePage() {
             ))}
           </div>
 
-          {tab === 'cst' ? <CstTab p={cstProps} /> : null}
+          {tab === 'cst' ? <CstTab {...cstProps} /> : null}
 
           {tab === 'rfq' ? (
             <RfqTab
