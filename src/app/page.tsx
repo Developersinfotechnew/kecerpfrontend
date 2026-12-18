@@ -1,7 +1,25 @@
-import { redirect } from 'next/navigation';
+'use client';
+
+import { useRouter } from 'next/navigation';
+import { useSession } from './session';
+import { useEffect } from 'react';
 
 export default function Home() {
-  // The dashboard route group applies the auth check and sends unauthenticated
-  // users to /login. Landing here just forwards.
-  redirect('/dashboard');
+  const { user, loading } = useSession();
+  const router = useRouter();
+
+  useEffect(() => {
+    if (loading) return;
+    if (user?.clientIds && user.clientIds.length > 0) {
+      router.replace('/client-portal');
+    } else if (user) {
+      router.replace('/dashboard');
+    }
+  }, [user, loading, router]);
+
+  return (
+    <div className="grid min-h-screen place-items-center" style={{ background: 'var(--canvas)' }}>
+      <p className="text-sm" style={{ color: 'var(--muted)' }}>Loading…</p>
+    </div>
+  );
 }
