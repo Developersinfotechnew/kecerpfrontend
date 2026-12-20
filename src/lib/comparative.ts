@@ -106,17 +106,27 @@ export function defaultCriteria(): CstCriterion[] {
 /*  Suppliers and quote terms on the RFQ row                         */
 /* ------------------------------------------------------------------ */
 
-/** Supplier rows: { s, contact, phone } — s is the supplier name. */
-export function suppliersOf(rfq: RecordRow | undefined): string[] {
+/** Supplier rows: { s | name, contact, phone } — s is the supplier name. */
+export function suppliersOf(rfq: RecordRow | undefined, quotes: RecordRow[] = []): string[] {
   const t = rfq?.data?.suppliers;
-  if (!Array.isArray(t)) return [];
-  const out: string[] = [];
-  for (const s of t) {
-    if (!s || typeof s !== 'object' || Array.isArray(s)) continue;
-    const name = String(s.s ?? '').trim();
-    if (name && !out.includes(name)) out.push(name);
+  if (Array.isArray(t)) {
+    const out: string[] = [];
+    for (const s of t) {
+      if (!s || typeof s !== 'object' || Array.isArray(s)) continue;
+      const name = String(s.s ?? s.name ?? '').trim();
+      if (name && !out.includes(name)) out.push(name);
+    }
+    if (out.length > 0) return out;
   }
-  return out;
+  const rfqRef = rfq?.ref ?? '';
+  const names = new Set<string>();
+  for (const q of quotes) {
+    if (String(q.data.rfqRef ?? '') === rfqRef) {
+      const v = String(q.data.vendor ?? '').trim();
+      if (v) names.add(v);
+    }
+  }
+  return [...names].sort();
 }
 
 export function supplierContact(rfq: RecordRow | undefined, s: string): { contact: string; phone: string } {
@@ -197,7 +207,7 @@ export function viewOf(rfq: RecordRow, quotes: RecordRow[], cst: RecordRow | und
   const lines = linesOfRfq(rfq);
   const ref = rfq.ref;
   const rate = new Map<string, Map<string, number>>();
-  const sups = new Set(suppliersOf(rfq));
+  const sups = new Set(suppliersOf(rfq, quotes));
   for (const q of quotes) {
     if (String(q.data.rfqRef ?? '') !== ref) continue;
     const s = String(q.data.vendor ?? '').trim();

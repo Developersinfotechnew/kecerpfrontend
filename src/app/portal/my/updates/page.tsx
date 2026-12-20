@@ -1,15 +1,15 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import { clientPortal } from '@/lib/client-api';
-import type { ClientUpdate } from '@/lib/client-api';
+import { portalApi } from '@/lib/portal-api';
+import type { ClientUpdate } from '@/lib/portal-api';
 
 export default function ClientUpdatesPage() {
   const [updates, setUpdates] = useState<ClientUpdate[]>([]);
   const [loading, setLoading] = useState(true);
   const [posting, setPosting] = useState(false);
 
-  useEffect(() => { clientPortal.updates().then(setUpdates).finally(() => setLoading(false)); }, []);
+  useEffect(() => { portalApi.updates().then(setUpdates).finally(() => setLoading(false)); }, []);
 
   async function postUpdate(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -19,12 +19,10 @@ export default function ClientUpdatesPage() {
     if (!title || !body) return;
     setPosting(true);
     try {
-      const update = await clientPortal.postUpdate({ projectId: 'current', title, body });
+      const update = await portalApi.postUpdate({ projectId: 'current', title, body });
       setUpdates((p) => [update, ...p]);
       e.currentTarget.reset();
-    } finally {
-      setPosting(false);
-    }
+    } finally { setPosting(false); }
   }
 
   if (loading) return <p className="text-sm" style={{ color: 'var(--muted)' }}>Loading…</p>;

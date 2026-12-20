@@ -13,10 +13,11 @@ const SVC_LABEL: Record<ServiceLine, string> = {
   epc: 'EPC',
   eptp: 'EPTP',
   om: 'O&M',
+  client: 'CLIENT',
 };
 
 /** The four delivery lines a client buys. Back-office is a separate module. */
-const SVC_ORDER: ServiceLine[] = ['pmc', 'epc', 'eptp', 'om'];
+const SVC_ORDER: ServiceLine[] = ['pmc', 'epc', 'eptp', 'om', 'client'];
 
 /**
  * Clients — who KEC works for, and which service lines each one bought.
@@ -33,6 +34,9 @@ export default function ClientsPage() {
   const [creating, setCreating] = useState(false);
   const [editing, setEditing] = useState<ClientEntity | null>(null);
   const [deleting, setDeleting] = useState<string | null>(null);
+  const [creatingUserFor, setCreatingUserFor] = useState<ClientEntity | null>(null);
+  const [userForm, setUserForm] = useState({ name: '', email: '', password: '', projectIds: [] as string[] });
+  const [userBusy, setUserBusy] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -219,8 +223,72 @@ export default function ClientsPage() {
                   >
                     {deleting === c.id ? 'Removing…' : 'Remove'}
                   </Button>
+                  <Button variant="small" onClick={() => setCreatingUserFor(c)}>
+                    Create Login
+                  </Button>
                 </div>
               ) : null}
+
+              {creatingUserFor?.id === c.id && (
+                <form
+                  className="mt-3 space-y-2 rounded-lg p-3"
+                  style={{ background: 'var(--panel-2)', border: '1px solid var(--line)' }}
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    setUserBusy(true);
+                    setError(null);
+                    try {
+                      await admin.createClientUser(c.id, {
+                        name: userForm.name.trim(),
+                        email: userForm.email.trim(),
+                        password: userForm.password,
+                        projectIds: userForm.projectIds,
+                      });
+                      setCreatingUserFor(null);
+                      setUserForm({ name: '', email: '', password: '', projectIds: [] });
+                      alert('Client login created successfully. Share the credentials with the client.');
+                    } catch (err) {
+                      setError(err instanceof Error ? err.message : 'Failed to create login');
+                    } finally {
+                      setUserBusy(false);
+                    }
+                  }}
+                >
+                  <p className="text-xs font-medium" style={{ color: 'var(--ink)' }}>Create login for {c.name}</p>
+                  <input
+                    value={userForm.name}
+                    onChange={(e) => setUserForm((f) => ({ ...f, name: e.target.value }))}
+                    placeholder="Full name *"
+                    required
+                    className="w-full rounded px-2 py-1.5 text-[12.5px]"
+                    style={{ border: '1px solid var(--line)', background: '#fff', color: 'var(--text)' }}
+                  />
+                  <input
+                    value={userForm.email}
+                    onChange={(e) => setUserForm((f) => ({ ...f, email: e.target.value }))}
+                    placeholder="Email *"
+                    type="email"
+                    required
+                    className="w-full rounded px-2 py-1.5 text-[12.5px]"
+                    style={{ border: '1px solid var(--line)', background: '#fff', color: 'var(--text)' }}
+                  />
+                  <input
+                    value={userForm.password}
+                    onChange={(e) => setUserForm((f) => ({ ...f, password: e.target.value }))}
+                    placeholder="Password *"
+                    type="text"
+                    required
+                    className="w-full rounded px-2 py-1.5 text-[12.5px]"
+                    style={{ border: '1px solid var(--line)', background: '#fff', color: 'var(--text)' }}
+                  />
+                  <div className="flex gap-2">
+                    <Button type="submit" variant="primary" disabled={userBusy}>
+                      {userBusy ? 'Creating…' : 'Create Login'}
+                    </Button>
+                    <Button variant="small" onClick={() => { setCreatingUserFor(null); setError(null); }}>Cancel</Button>
+                  </div>
+                </form>
+              )}
             </div>
           ))}
         </div>

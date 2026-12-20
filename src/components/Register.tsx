@@ -39,9 +39,11 @@ interface RegisterProps {
   description?: string;
   /** Hide the create button even when the user may create. */
   readOnly?: boolean;
+  /** Field keys to hide from the create/edit form (the Project field for onboarding). */
+  excludeFields?: string[];
 }
 
-export function Register({ typeKey, title, description, readOnly }: RegisterProps) {
+export function Register({ typeKey, title, description, readOnly, excludeFields }: RegisterProps) {
   const { can } = useSession();
 
   const [type, setType] = useState<RecordType | null>(null);
@@ -240,6 +242,7 @@ export function Register({ typeKey, title, description, readOnly }: RegisterProp
             setEditing(null);
           }}
           onSubmit={submit}
+          excludeFields={excludeFields}
         />
       ) : null}
 

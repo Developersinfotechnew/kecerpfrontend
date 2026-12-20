@@ -208,15 +208,70 @@ export function ApprovalDetailsModal({
                     </span>
                   ) : (
                     <span className="min-w-0 break-words">
-                      {Array.isArray(f.value) ? f.value.map((row, ri) => {
-                        if (!row || typeof row !== 'object') return null;
-                        const o = row as Record<string, unknown>;
-                        const main = String(o.mainTask ?? o.activity ?? '').trim();
-                        const sub = String(o.subTask ?? '').trim();
-                        const pct = String(o.percentComplete ?? o.qtyDone ?? '').trim();
-                        const parts = [main, sub ? `${main ? '·' : ''}${sub}` : '', pct ? `${pct}%` : ''].filter((s) => s !== '');
-                        return parts.length ? <div key={ri}>{parts.join(' ')}</div> : null;
-                      }) : String(f.value ?? '')}
+                      {(() => {
+                        const raw = String(f.value ?? '');
+                        // If the backend already formatted lines with 📎 markers, render them.
+                        if (raw.includes('📎')) {
+                          return raw.split('\n').map((line, li) => {
+                            const trimmed = line.trim();
+                            if (!trimmed) return null;
+                            if (trimmed.startsWith('📎 ')) {
+                              const urls = trimmed.slice(3).split(' | ');
+                              return (
+                                <div key={li} style={{ marginTop: 2 }}>
+                                  {urls.map((url, ui) => (
+                                    <a key={ui} href={url.trim()} target="_blank" rel="noreferrer" style={{ color: 'var(--accent)', fontSize: 10, textDecoration: 'underline', marginRight: 8 }}>
+                                      📎 doc
+                                    </a>
+                                  ))}
+                                </div>
+                              );
+                            }
+                            if (trimmed === '📎') return null;
+                            return <div key={li}>{trimmed}</div>;
+                          });
+                        }
+                        // Try to parse as JSON array of rows (old format).
+                        try {
+                          const parsed = JSON.parse(raw);
+                          if (Array.isArray(parsed)) {
+                            return parsed.map((row, ri) => {
+                              if (!row || typeof row !== 'object') return <div key={ri}>{String(row)}</div>;
+                              const r = row as Record<string, unknown>;
+                              const main = String(r.mainTask ?? r.task ?? r.activity ?? '').trim();
+                              const sub = String(r.subTask ?? '').trim();
+                              const pct = String(r.percentComplete ?? r.qtyDone ?? '').trim();
+                              const parts = [main, sub ? `${main ? ' · ' : ''}${sub}` : '', pct ? `${pct}%` : ''].filter((s) => s !== '');
+                              const fileKeys = ['filesTask','filesSubTask','filesSubTaskL2','filesSubTaskL3','filesSubTaskL4','files'];
+                              const fileParts: string[] = [];
+                              for (const k of fileKeys) {
+                                const fv = r[k];
+                                if (Array.isArray(fv)) {
+                                  for (const file of fv as Array<{ url?: string; name?: string }>) {
+                                    if (file?.url) fileParts.push(file.url);
+                                  }
+                                }
+                              }
+                              return (
+                                <div key={ri} style={{ marginTop: 2 }}>
+                                  {parts.join(' ')}
+                                  {fileParts.length > 0 ? (
+                                    <div style={{ marginTop: 2 }}>
+                                      {fileParts.map((url, ui) => (
+                                        <a key={ui} href={url} target="_blank" rel="noreferrer" style={{ color: 'var(--accent)', fontSize: 10, textDecoration: 'underline', marginRight: 8 }}>
+                                          📎 doc
+                                        </a>
+                                      ))}
+                                    </div>
+                                  ) : null}
+                                </div>
+                              );
+                            });
+                          }
+                        } catch { /* not JSON, render as plain text below */ }
+                        // Plain text fallback.
+                        return raw.split('\n').map((line, li) => <div key={li}>{line.trim()}</div>);
+                      })()}
                     </span>
                   )}
                 </div>

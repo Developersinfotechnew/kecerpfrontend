@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<html>
+<body>
+<h1>Test</h1>
+<script>
+  // Simulate the lookup logic
+  const parentVal = "Site Construction - Civil - Digester construction - D1";
+  const childrenKeys = ["Project Management", "Basic Engineering (Process)", "Detail Engineering (Process)"];
+  console.log("parentVal:", parentVal);
+  console.log("childrenKeys:", childrenKeys);
+  console.log("Looking for key that parentVal.endsWith(k):");
+  for (const k of childrenKeys) {
+    console.log("  endsWith('" + k + "'):", parentVal.endsWith(k));
+  }
+  console.log("Result: NO MATCH");
+</script>
+</body>
+</html>

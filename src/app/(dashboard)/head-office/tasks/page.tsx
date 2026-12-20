@@ -119,7 +119,32 @@ export default function HeadOfficeTasksPage() {
   const [updateStatus, setUpdateStatus] = useState<HoTaskStatus>('open');
   const [updateNote, setUpdateNote] = useState('');
   const [updateProgress, setUpdateProgress] = useState(0);
+  const [updateAssigneeId, setUpdateAssigneeId] = useState('');
   const [updateBusy, setUpdateBusy] = useState(false);
+
+  // Per-row details panel.
+  const [detailsId, setDetailsId] = useState<string | null>(null);
+
+  // Assigner dashboard summary.
+  const [summary, setSummary] = useState<HoTaskSummary | null>(null);
+  const [summaryLoading, setSummaryLoading] = useState(false);
+
+  const loadSummary = useCallback(async () => {
+    if (!canAssign) return;
+    setSummaryLoading(true);
+    try {
+      const s = await hoTasks.summary();
+      setSummary(s);
+    } catch {
+      // summary is best-effort; the task list still renders.
+    } finally {
+      setSummaryLoading(false);
+    }
+  }, [canAssign]);
+
+  useEffect(() => {
+    void loadSummary();
+  }, [loadSummary]);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -133,7 +158,7 @@ export default function HeadOfficeTasksPage() {
           search: search || undefined,
           mine: canAssign ? mineOnly : true,
         }),
-        canAssign ? hoTasks.users() : Promise.resolve([] as HoTaskUserOption[]),
+        canUpdate ? hoTasks.users() : Promise.resolve([] as HoTaskUserOption[]),
       ]);
       setTasks(list);
       setUsers(picker);
@@ -142,7 +167,7 @@ export default function HeadOfficeTasksPage() {
     } finally {
       setLoading(false);
     }
-  }, [statusFilter, categoryFilter, assigneeFilter, search, mineOnly, canAssign]);
+  }, [statusFilter, categoryFilter, assigneeFilter, search, mineOnly, canAssign, canUpdate]);
 
   useEffect(() => {
     void load();
@@ -234,6 +259,7 @@ export default function HeadOfficeTasksPage() {
     setUpdateStatus(t.status);
     setUpdateNote(t.updateNote ?? '');
     setUpdateProgress(t.progress ?? 0);
+    setUpdateAssigneeId(t.assignee.id);
   };
 
   const saveUpdate = async (taskId: string) => {
@@ -243,8 +269,10 @@ export default function HeadOfficeTasksPage() {
         status: updateStatus,
         updateNote: updateNote,
         progress: updateStatus === 'completed' ? 100 : updateProgress,
+        assigneeId: updateAssigneeId || undefined,
       });
       setUpdating(null);
+      setUpdateAssigneeId('');
       toast('Task updated', 'ok');
       await load();
     } catch (err) {
@@ -304,6 +332,36 @@ export default function HeadOfficeTasksPage() {
           },
         ]}
       />
+
+      {canAssign && summary ? (
+        <Panel title="Assigner dashboard" sub={`${summary.total} task(s) across your assignments · ${summary.overallPct}% completion`} bodyless>
+          <DataTable
+            columns={[
+              { key: 'name', label: 'Assignee' },
+              { key: 'total', label: 'Total', align: 'right' },
+              { key: 'completed', label: 'Completed', align: 'right' },
+              { key: 'pending', label: 'Pending', align: 'right' },
+              { key: 'pct', label: 'Completion' },
+              { key: 'progress', label: 'Avg progress' },
+            ]}
+            rows={summary.rows.map((r) => [
+              <span key="n" className="font-medium">{r.name}</span>,
+              <span key="t" className="text-right">{r.total}</span>,
+              <Chip key="c" tone="ok">{r.completed}</Chip>,
+              <span key="p" className="text-right">{r.pending}</span>,
+              <div key="pct" className="flex items-center gap-2">
+                <Bar pct={r.completionPct} tone={r.completionPct >= 60 ? 'ok' : 'warn'} />
+                <span className="text-[11.5px]" style={{ color: 'var(--muted)' }}>{r.completionPct}%</span>
+              </div>,
+              <div key="avg" className="flex items-center gap-2">
+                <Bar pct={r.avgProgress} tone={r.avgProgress >= 60 ? 'ok' : 'warn'} />
+                <span className="text-[11.5px]" style={{ color: 'var(--muted)' }}>{r.avgProgress}%</span>
+              </div>,
+            ])}
+            empty="No tasks assigned yet."
+          />
+        </Panel>
+      ) : null}
 
       {canAssign ? (
         <Panel title="Assign a task" sub="Super admin or director only">
@@ -561,15 +619,23 @@ export default function HeadOfficeTasksPage() {
             <span key="updated" className="text-[11.5px]" style={{ color: 'var(--faint)' }}>
               {fmtDateTime(t.updatedAt)}
             </span>,
-            <div key="actions">
+            <div key="actions" className="flex items-center gap-2">
               {canEditTask(t) ? (
                 <Button
-                  variant="small"
+                  variant="primary"
+                  className="px-[9px] py-1 text-[12px]"
                   onClick={() => (updating === t.id ? setUpdating(null) : openUpdate(t))}
                 >
                   {updating === t.id ? 'Cancel' : 'Update'}
                 </Button>
               ) : null}
+              <Button
+                variant="primary"
+                className="px-[9px] py-1 text-[12px]"
+                onClick={() => (detailsId === t.id ? setDetailsId(null) : setDetailsId(t.id))}
+              >
+                {detailsId === t.id ? 'Hide' : 'Details'}
+              </Button>
             </div>,
           ])}
         />
@@ -616,6 +682,25 @@ export default function HeadOfficeTasksPage() {
                 <div className="text-[11.5px] w-[34px] text-right" style={{ color: 'var(--muted)' }}>
                   {updateStatus === 'completed' ? 100 : updateProgress}%
                 </div>
+                {users.length > 0 ? (
+                  <label className="text-[11.5px]" style={{ color: 'var(--muted)' }}>
+                    Reassign to
+                    <select
+                      value={updateAssigneeId}
+                      onChange={(e) => setUpdateAssigneeId(e.target.value)}
+                      className="mt-1 block rounded px-2 py-1.5 text-[13px]"
+                      style={inputStyle}
+                    >
+                      {users
+                        .filter((u) => u.id !== t.assignee.id)
+                        .map((u) => (
+                          <option key={u.id} value={u.id}>
+                            {u.name} — {u.role}
+                          </option>
+                        ))}
+                    </select>
+                  </label>
+                ) : null}
                 <label className="grow text-[11.5px]" style={{ color: 'var(--muted)' }}>
                   Update note
                   <input
@@ -634,6 +719,79 @@ export default function HeadOfficeTasksPage() {
           ) : null,
         )}
       </Panel>
+
+      {detailsId ? (() => {
+        const t = tasks.find((x) => x.id === detailsId);
+        if (!t) return null;
+        return (
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center"
+            style={{ background: 'rgba(0,0,0,0.4)' }}
+            onClick={(e) => { if (e.target === e.currentTarget) setDetailsId(null); }}
+          >
+            <div className="w-full max-w-2xl rounded-lg shadow-xl mx-4" style={{ background: 'var(--panel)', border: '1px solid var(--line)' }}>
+              <div className="flex items-center justify-between px-5 pt-4 pb-2">
+                <div className="text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>{t.title}</div>
+                <button
+                  onClick={() => setDetailsId(null)}
+                  className="text-[18px] leading-none"
+                  style={{ color: 'var(--muted)' }}
+                  aria-label="Close details"
+                >×</button>
+              </div>
+              <div className="px-5 pb-5">
+                <div className="grid gap-3 md:grid-cols-2 text-[13px]">
+                  <div>
+                    <span className="block text-[11px] uppercase tracking-wide mb-0.5" style={{ color: 'var(--muted)' }}>Description</span>
+                    {t.description || <span style={{ color: 'var(--faint)' }}>—</span>}
+                  </div>
+                  <div>
+                    <span className="block text-[11px] uppercase tracking-wide mb-0.5" style={{ color: 'var(--muted)' }}>Assignee</span>
+                    {t.assignee.name} — {t.assignee.role}
+                  </div>
+                  <div>
+                    <span className="block text-[11px] uppercase tracking-wide mb-0.5" style={{ color: 'var(--muted)' }}>Assigned by</span>
+                    {t.assignedBy.name}
+                  </div>
+                  <div>
+                    <span className="block text-[11px] uppercase tracking-wide mb-0.5" style={{ color: 'var(--muted)' }}>Category</span>
+                    {CATEGORY_OPTIONS.find((o) => o.value === t.category)?.label ?? t.category}
+                  </div>
+                  <div>
+                    <span className="block text-[11px] uppercase tracking-wide mb-0.5" style={{ color: 'var(--muted)' }}>Plant</span>
+                    {t.project ? t.project.name : <span style={{ color: 'var(--faint)' }}>Head office</span>}
+                    {t.linkedRef ? <span className="text-[11px] ml-1" style={{ color: 'var(--faint)' }}>ref: {t.linkedRef}</span> : null}
+                  </div>
+                  <div>
+                    <span className="block text-[11px] uppercase tracking-wide mb-0.5" style={{ color: 'var(--muted)' }}>Due date</span>
+                    {fmtDate(t.dueDate)}
+                  </div>
+                  <div>
+                    <span className="block text-[11px] uppercase tracking-wide mb-0.5" style={{ color: 'var(--muted)' }}>Priority</span>
+                    <Chip tone={PRIORITY_TONE[t.priority]}>{t.priority}</Chip>
+                  </div>
+                  <div>
+                    <span className="block text-[11px] uppercase tracking-wide mb-0.5" style={{ color: 'var(--muted)' }}>Status</span>
+                    <Chip tone={STATUS_TONE[t.status]}>{STATUS_OPTIONS.find((o) => o.value === t.status)?.label ?? t.status}</Chip>
+                  </div>
+                  <div>
+                    <span className="block text-[11px] uppercase tracking-wide mb-0.5" style={{ color: 'var(--muted)' }}>Progress</span>
+                    {t.status === 'completed' ? 100 : (t.progress ?? 0)}%
+                  </div>
+                  <div>
+                    <span className="block text-[11px] uppercase tracking-wide mb-0.5" style={{ color: 'var(--muted)' }}>Created</span>
+                    {fmtDateTime(t.createdAt)}
+                  </div>
+                  <div>
+                    <span className="block text-[11px] uppercase tracking-wide mb-0.5" style={{ color: 'var(--muted)' }}>Last updated</span>
+                    {fmtDateTime(t.updatedAt)}
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })() : null}
     </>
   );
 }

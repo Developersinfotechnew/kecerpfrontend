@@ -840,6 +840,7 @@ export default function EpcRfqPage() {
                     subject={rfqSubject} setSubject={setRfqSubject}
                     rfqTerms={rfqTerms} setRfqTerms={setRfqTerms}
                     sourceNote={rfqPrRef ? `Source: indent ${rfqPrRef}` : 'Source: BOQ balances'}
+                    indents={indents}
                   />
                   {rfqErr ? (
                     <p className="mt-2 mb-0 text-[12.5px]" role="alert" style={{ color: 'var(--danger)' }}>{rfqErr}</p>

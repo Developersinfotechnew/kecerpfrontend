@@ -31,14 +31,14 @@ export const uploads = {
 };
 
 export const auth = {
-  async login(email: string, password: string): Promise<ClientUser> {
-    const data = await api<{ accessToken: string; user: ClientUser }>('/auth/login', {
+  async login(email: string, password: string): Promise<{ user: ClientUser; redirect: string }> {
+    const data = await api<{ accessToken: string; user: ClientUser; redirect: string }>('/auth/login', {
       method: 'POST',
       body: { email, password },
     });
 
     setAccessToken(data.accessToken);
-    return data.user;
+    return { user: data.user, redirect: data.redirect };
   },
 
   async logout(): Promise<void> {
@@ -303,7 +303,7 @@ export interface ProjectTeamMember {
 }
 
 /** The four delivery lines a client may have bought. */
-export type ServiceLine = 'backoffice' | 'pmc' | 'epc' | 'eptp' | 'om';
+export type ServiceLine = 'backoffice' | 'client' | 'pmc' | 'epc' | 'eptp' | 'om';
 
 /** A counterparty. Created in admin, referenced by every project. */
 export interface ClientEntity {
@@ -390,6 +390,23 @@ export const admin = {
 
   async deleteUser(id: string): Promise<{ id: string }> {
     return api<{ id: string }>(`/admin/users/${id}`, { method: 'DELETE' });
+  },
+
+  async createClientUser(clientId: string, body: { name: string; email: string; password: string; projectIds?: string[] }): Promise<{ id: string; email: string }> {
+    return api(`/admin/clients/${clientId}/user`, { method: 'POST', body });
+  },
+
+  async createClientWithUser(body: {
+    clientName: string;
+    clientCode?: string;
+    clientPlant?: string;
+    clientServices?: ServiceLine[];
+    userName: string;
+    userEmail: string;
+    userPassword: string;
+    projectIds?: string[];
+  }): Promise<{ client: { id: string; code: string; name: string }; user: { id: string; email: string; name: string; role: string; clientId: string } }> {
+    return api('/admin/clients/with-user', { method: 'POST', body });
   },
 
   async createUser(body: {
@@ -568,7 +585,7 @@ export interface PermissionMatrix {
   moduleLabels?: Record<string, string>;
 }
 
-export type Suite = 'backoffice' | 'epc' | 'pmc' | 'eptp' | 'om' | 'shared';
+export type Suite = 'backoffice' | 'client' | 'epc' | 'pmc' | 'eptp' | 'om' | 'shared';
 
 /** A sidebar entry as the admin editor sees it, unfiltered by client service. */
 export interface NavEntryView {
@@ -1191,8 +1208,7 @@ export const records = {
   async injectPlannerTask(args: {
     projectId: string;
     name: string;
-    level: 'root' | 'child' | 'grandchild';
-    parentName?: string;
+    parentId: number | null;
   }): Promise<{ name: string; id: number }> {
     return api('/records/project_planner/inject-task', {
       method: 'POST',
@@ -1293,6 +1309,22 @@ export interface HoTaskUserOption {
   role: string;
 }
 
+export interface HoTaskAssigneeSummary {
+  id: string;
+  name: string;
+  total: number;
+  completed: number;
+  pending: number;
+  completionPct: number;
+  avgProgress: number;
+}
+export interface HoTaskSummary {
+  rows: HoTaskAssigneeSummary[];
+  total: number;
+  completed: number;
+  pending: number;
+  overallPct: number;
+}
 export interface HoTask {
   id: string;
   title: string;
@@ -1332,6 +1364,10 @@ export const hoTasks = {
     if (params.mine) qs.set('mine', '1');
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
     return api<HoTask[]>(`/admin/ho-tasks${suffix}`);
+  },
+
+  async summary(): Promise<HoTaskSummary> {
+    return api<HoTaskSummary>('/admin/ho-tasks/summary');
   },
 
   async users(): Promise<HoTaskUserOption[]> {

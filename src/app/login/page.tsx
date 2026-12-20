@@ -23,9 +23,9 @@ export default function LoginPage() {
     setBusy(true);
 
     try {
-      await auth.login(email.trim(), password);
+      const { redirect } = await auth.login(email.trim(), password);
       await reload();
-      router.replace('/dashboard');
+      router.replace(redirect);
     } catch (err) {
       // Same message for both failure modes. The API already returns one
       // generic string, so the form cannot be used to discover valid emails.

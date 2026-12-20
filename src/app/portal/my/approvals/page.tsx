@@ -1,8 +1,8 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import { clientPortal } from '@/lib/client-api';
-import type { ClientApproval } from '@/lib/client-api';
+import { portalApi } from '@/lib/portal-api';
+import type { ClientApproval } from '@/lib/portal-api';
 
 export default function ClientApprovalsPage() {
   const [approvals, setApprovals] = useState<ClientApproval[]>([]);
@@ -11,18 +11,16 @@ export default function ClientApprovalsPage() {
   const [remark, setRemark] = useState('');
   const [selected, setSelected] = useState<ClientApproval | null>(null);
 
-  useEffect(() => { clientPortal.approvals().then(setApprovals).finally(() => setLoading(false)); }, []);
+  useEffect(() => { portalApi.approvals().then(setApprovals).finally(() => setLoading(false)); }, []);
 
   async function act(id: string, action: 'approved' | 'rejected') {
     setActing(id);
     try {
-      const updated = await clientPortal.actOnApproval(id, action, remark);
+      const updated = await portalApi.actOnApproval(id, action, remark);
       setApprovals((p) => p.map((a) => (a._id === id ? updated : a)));
       setSelected(null);
       setRemark('');
-    } finally {
-      setActing(null);
-    }
+    } finally { setActing(null); }
   }
 
   if (loading) return <p className="text-sm" style={{ color: 'var(--muted)' }}>Loading…</p>;

@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useState, type CSSProperties, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 
 import { fmtDay, inr, qtyf } from '@/components/IndentDialog';
 import { Button, Chip, Notice, Panel, type ChipTone } from '@/components/ui';
@@ -186,8 +186,7 @@ export function CmpTab({
   /* ------------------------------------------------------------------ */
 
   async function saveCst(mut: (d: Record<string, unknown>) => void): Promise<boolean> {
-    if (!rfq || !view || busy) return false;
-    setBusy(true);
+    if (!rfq || !view) return false;
     const base: Record<string, unknown> = cstRow
       ? { ...cstRow.data }
       : {
@@ -203,15 +202,21 @@ export function CmpTab({
     try {
       if (cstRow) await records.update(CST_KEY, cstRow.id, { data: draft });
       else await records.create(CST_KEY, { data: draft });
-      load();
+      // Reload so other tabs see the change, but debounce so rapid keystrokes
+      // don't fight the user's input.
+      debounceLoad();
       return true;
     } catch (err) {
       toast(err instanceof Error ? err.message : 'Could not save the statement', 'warn', 8000);
       return false;
-    } finally {
-      setBusy(false);
     }
   }
+
+  const _loadTimer = useRef<ReturnType<typeof setTimeout>>();
+  const debounceLoad = useCallback(() => {
+    if (_loadTimer.current) clearTimeout(_loadTimer.current);
+    _loadTimer.current = setTimeout(() => { _loadTimer.current = undefined; load(); }, 300);
+  }, [load]);
 
   function onCstField(key: string, value: string | boolean): void {
     void saveCst((d) => {
@@ -251,7 +256,13 @@ export function CmpTab({
   }
 
   async function applyRecommended(): Promise<void> {
+    console.log('[applyRecommended] called, view:', !!view, 'cleared:', cleared);
     if (!view || cleared) return;
+    console.log('[applyRecommended] suppliers:', view.sups);
+    for (const s of view.sups) {
+      const res = techResult(view, s);
+      console.log('[applyRecommended]', s, '=>', res.auto, 'all:', res.all, 'fails:', res.fails);
+    }
     await saveCst((d) => {
       const list = asRows(d.decision);
       for (const s of view.sups) {
@@ -408,6 +419,34 @@ export function CmpTab({
       toast('You do not have PO create rights.', 'warn');
       return;
     }
+
+    // 2.2: only one live PO per RFQ. A cancelled PO does not count.
+    const anyLive = awards.some(
+      (a) => String(a.data.rfqRef ?? '') === rfq.ref && String(a.data.poRef ?? '').trim() !== '' && String(a.data.status ?? '') !== 'Cancelled',
+    );
+    if (anyLive) {
+      toast('A purchase order button stays disabled and the reason is shown next to the RFQ.', 'warn', 8000);
+      return;
+    }
+
+    if (!cleared) {
+      toast('Technical evaluation is not cleared. The PO can be raised only on the L1 vendor of an RFQ cleared by the EIC.', 'warn', 8000);
+      return;
+    }
+
+    // L1 vendor = supplier ranked 1 in commercial stats.
+    const l1 = l1Of(stats);
+    if (!l1) {
+      toast('No L1 vendor found. Clear the technical evaluation and ensure at least one supplier has a landed total.', 'warn', 8000);
+      return;
+    }
+    // 2.1(b): L1 must be marked Qualified in the technical comparison.
+    if (!eligible(view, l1)) {
+      toast(`PO cannot be raised — ${l1} is not marked Qualified in the technical evaluation.`, 'warn', 10000);
+      return;
+    }
+
+    // Build one PO per awarded item, all pointing at the L1 vendor.
     const missing = awards.filter(
       (a) => String(a.data.rfqRef ?? '') === rfq.ref && !String(a.data.poRef ?? '').trim(),
     );
@@ -415,22 +454,62 @@ export function CmpTab({
       toast('Every awarded item already has a PO reference.', 'warn');
       return;
     }
+
+    const site = String(rfq.data.deliverySite ?? '').trim();
+    const prRef = String(rfq.data.prRef ?? '').trim();
+    const rfqNo = String(rfq.data.item ?? rfq.ref);
+    const poDate = todayIso();
+    const deliveryDate = String(rfq.data.dueDate ?? '').trim();
+    const terms = String(rfq.data.rfqTerms ?? '').trim();
+
     let n = 0;
     for (const a of missing) {
       const rate = Number(a.data.awardedRate ?? 0);
       const qty = Number(a.data.qty ?? 0);
-      const vendor = String(a.data.vendor ?? '').trim();
-      if (!vendor || !(rate > 0)) continue;
+      const boqRef = String(a.data.boqRef ?? '');
+      const itemDesc = String(a.data.item ?? '').trim() || boqRef;
+      const gstPct = qrateForSupplier(view, l1, boqRef, 'gst');
+      const freight = qrateForSupplier(view, l1, boqRef, 'freight');
+      const valueInL = qty > 0 && rate > 0 ? Math.round((rate * qty) / 100000 * 100) / 100 : 0;
+      const paymentTerms = qrateForSupplier(view, l1, boqRef, 'pay');
+      // Delivery date comes from the RFQ due date; individual quote
+      // delivery-days terms are noted in the quote but the PO date is the
+      // table's single dated promise.
+
       try {
         const created = await records.create(PO_KEY, {
           data: {
-            vendor,
-            item: String(a.data.item ?? '').trim() || String(a.data.boqRef ?? ''),
-            value: Math.round((rate * qty) / 100000 * 100) / 100, // ₹L
-            prRef: String(rfq.data.prRef ?? rfq.ref),
+            vendor: l1,
+            item: itemDesc,
+            qty,
+            serviceLine: 'EPC',
+            discipline: 'Process',
+            value: valueInL,
+            paymentTerms,
+            gstPct: gstPct || 0,
+            freight: freight || 0,
+            deliveryDate: deliveryDate || undefined,
+            promised: deliveryDate || undefined,
+            status: 'Draft',
+            prRef: prRef || undefined,
+            rfqRef: rfq.ref,
+            poNumber: `PO-${poDate.slice(0, 4)}-${String(n + 1).padStart(3, '0')}`,
+            poDate,
+            deliverySite: site || undefined,
+            terms: terms || undefined,
           },
         });
         await records.update(AWD_KEY, a.id, { data: { poRef: created.ref } });
+        // Non-L1 vendors → Rejected; L1 → Accepted.
+        for (const qRow of quotes) {
+          if (String(qRow.data.rfqRef ?? '') !== rfq.ref) continue;
+          const qv = String(qRow.data.vendor ?? '').trim();
+          if (!qv) continue;
+          await records.update('rfq_quotes', qRow.id, {
+            data: { status: qv === l1 ? 'Accepted' : 'Rejected' },
+          });
+        }
+        await records.update('rfq_registers', rfq.id, { data: { status: 'PO placed' } });
         n++;
       } catch (err) {
         toast(err instanceof Error ? err.message : 'Could not create the PO', 'warn', 10000);
@@ -438,7 +517,15 @@ export function CmpTab({
       }
     }
     load();
-    toast(`Created ${n} PO(s) from ${missing.length} awarded item(s).`, 'ok', 10000);
+    toast(`Created ${n} PO(s) from RFQ ${rfqNo} for L1 vendor ${l1}.`, 'ok', 10000);
+  }
+
+  function qrateForSupplier(view: RfqView | null, supplier: string, boqRef: string, key: 'gst' | 'freight' | 'pay' | 'days' | 'valid'): number | string {
+    if (!view || !supplier) return key === 'gst' || key === 'freight' ? 0 : '';
+    const term = view.terms.get(supplier);
+    if (!term) return key === 'gst' || key === 'freight' ? 0 : '';
+    const v = key === 'gst' || key === 'freight' ? Number(term[key]) : String(term[key] ?? '');
+    return key === 'gst' || key === 'freight' ? (Number.isFinite(v) ? v : 0) : v;
   }
 
   async function setTerm(s: string, key: 'pay' | 'days' | 'valid' | 'gst' | 'freight', value: string): Promise<void> {
@@ -689,6 +776,9 @@ export function CmpTab({
     onMark: (s: string, c: string, v: number | null) => {
       void saveCst((d) => {
         d.marks = mergeMark(d.marks, s, c, v);
+        if (typeof console !== 'undefined') {
+          console.log('[onMark]', s, c, '=>', v);
+        }
       });
     },
     onCstField,
@@ -849,14 +939,59 @@ function TechView({ ctx }: { ctx: Ctx }) {
   const checks = clearChecks(view);
   const checksOpen = checks.some((c) => !c.ok);
   const crits = criteriaOf(view.cst);
-  const marks = marksOf(view.cst);
   const decs = decisionsOf(view.cst);
   const rmks = remarksOf(view.cst);
   const locked = ctx.cleared;
 
+  // Local state for text fields so blur saves don't cause a reload that
+  // fights the controlled input.
+  const [localClearedBy, setLocalClearedBy] = useState(String(view.cst?.data.clearedBy ?? ''));
+  const [localClearanceRemark, setLocalClearanceRemark] = useState(String(view.cst?.data.clearanceRemark ?? ''));
+
+  // Reset local text fields when the server data changes (different RFQ).
+  useEffect(() => {
+    setLocalClearedBy(String(view.cst?.data.clearedBy ?? ''));
+    setLocalClearanceRemark(String(view.cst?.data.clearanceRemark ?? ''));
+  }, [String(view.cst?.data.clearedBy ?? ''), String(view.cst?.data.clearanceRemark ?? '')]);
+
+  // Stable key for the marks map so we can detect real changes only.
+  const marksKey = useMemo(() => {
+    const raw = view.cst?.data?.marks;
+    if (!Array.isArray(raw)) return '';
+    return raw.map((m: any) => `${m.s}:${m.c}:${m.v}`).join('|');
+  }, [view.cst?.data?.marks]);
+
+  // Local draft for marks — updates immediately on every keystroke, saved to
+  // backend only on blur. Initialised from server data; only reset when the
+  // server marks actually change (different RFQ or explicit reload).
+  const [localMarks, setLocalMarks] = useState<Record<string, Record<string, number | null>>>(() => {
+    const m: Record<string, Record<string, number | null>> = {};
+    for (const [sup, byC] of marksOf(view.cst).entries()) {
+      m[sup] = {};
+      for (const [cid, v] of byC.entries()) m[sup][cid] = v;
+    }
+    return m;
+  });
+
+  // Reset local marks only when server marks genuinely change (different RFQ).
+  const prevKey = useRef(marksKey);
+  useEffect(() => {
+    if (marksKey !== prevKey.current) {
+      prevKey.current = marksKey;
+      setLocalMarks(() => {
+        const m: Record<string, Record<string, number | null>> = {};
+        for (const [sup, byC] of marksOf(view.cst).entries()) {
+          m[sup] = {};
+          for (const [cid, v] of byC.entries()) m[sup][cid] = v;
+        }
+        return m;
+      });
+    }
+  }, [marksKey, view.cst]);
+
   const markInput = (s: string, c: CstCriterion) => {
-    const v = marks.get(s)?.get(c.id);
-    const bad = v !== undefined && c.must && v < c.min;
+    const v = localMarks[s]?.[c.id] ?? marksOf(view.cst).get(s)?.get(c.id);
+    const bad = v !== undefined && c.must && v !== null && v < c.min;
     return (
       <input
         inputMode="decimal"
@@ -867,11 +1002,29 @@ function TechView({ ctx }: { ctx: Ctx }) {
           background: 'var(--panel)',
           color: bad ? 'var(--danger)' : undefined,
         }}
-        value={v === undefined ? '' : String(v)}
+        value={v === undefined || v === null ? '' : String(v)}
         disabled={locked}
+        onChange={(e) => {
+          const raw = e.target.value.trim();
+          setLocalMarks((prev) => {
+            const next = { ...prev };
+            if (!next[s]) next[s] = {};
+            next[s] = { ...next[s] };
+            next[s][c.id] = raw === '' ? null : Math.max(0, Math.min(Number(raw) || 0, c.max));
+            return next;
+          });
+        }}
         onBlur={(e) => {
           const raw = e.target.value.trim();
-          ctx.onMark(s, c.id, raw === '' ? null : Math.max(0, Math.min(Number(raw) || 0, c.max)));
+          const finalV = raw === '' ? null : Math.max(0, Math.min(Number(raw) || 0, c.max));
+          ctx.onMark(s, c.id, finalV);
+          setLocalMarks((prev) => {
+            const next = { ...prev };
+            if (!next[s]) next[s] = {};
+            next[s] = { ...next[s] };
+            next[s][c.id] = finalV;
+            return next;
+          });
         }}
       />
     );
@@ -906,6 +1059,7 @@ function TechView({ ctx }: { ctx: Ctx }) {
                       style={{ minWidth: 220 }}
                       value={c.name}
                       disabled={locked}
+                      onChange={() => {}}
                       onBlur={(e) => ctx.onCstField('criterionName:' + c.id, e.target.value)}
                     />
                   </td>
@@ -915,6 +1069,7 @@ function TechView({ ctx }: { ctx: Ctx }) {
                       className="num w-[70px] bg-transparent text-right outline-none"
                       value={String(c.max)}
                       disabled={locked}
+                      onChange={() => {}}
                       onBlur={(e) => ctx.onCstField('criterionMax:' + c.id, e.target.value)}
                     />
                   </td>
@@ -932,6 +1087,7 @@ function TechView({ ctx }: { ctx: Ctx }) {
                       className="num w-[70px] bg-transparent text-right outline-none"
                       value={String(c.min)}
                       disabled={locked}
+                      onChange={() => {}}
                       onBlur={(e) => ctx.onCstField('criterionMin:' + c.id, e.target.value)}
                     />
                   </td>
@@ -960,6 +1116,7 @@ function TechView({ ctx }: { ctx: Ctx }) {
                 style={{ ...INP_STYLE, width: 120, marginTop: 2 }}
                 value={String(view.cst?.data.cutoff ?? 60)}
                 disabled={locked}
+                onChange={() => {}}
                 onBlur={(e) => ctx.onCstField('cutoff', e.target.value)}
               />
             </label>
@@ -1085,8 +1242,9 @@ function TechView({ ctx }: { ctx: Ctx }) {
               <input
                 className={INP}
                 style={INP_STYLE}
-                value={String(view.cst?.data.clearedBy ?? '')}
+                value={localClearedBy}
                 placeholder="e.g. R. Patil, Project Manager"
+                onChange={(e) => setLocalClearedBy(e.target.value)}
                 onBlur={(e) => ctx.onCstField('clearedBy', e.target.value)}
               />
             </label>
@@ -1095,7 +1253,8 @@ function TechView({ ctx }: { ctx: Ctx }) {
               <input
                 className={INP}
                 style={INP_STYLE}
-                value={String(view.cst?.data.clearanceRemark ?? '')}
+                value={localClearanceRemark}
+                onChange={(e) => setLocalClearanceRemark(e.target.value)}
                 onBlur={(e) => ctx.onCstField('clearanceRemark', e.target.value)}
               />
             </label>

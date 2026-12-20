@@ -2,8 +2,8 @@
 
 import { useCallback, useEffect, useState } from 'react';
 
-import { admin } from '@/lib/services';
-import type { NavEntryBody, NavEntryView, RoleBody, RoleOption, UserOption } from '@/lib/services';
+import { admin, projects as projectService } from '@/lib/services';
+import type { NavEntryBody, NavEntryView, RoleBody, RoleOption, ServiceLine, UserOption } from '@/lib/services';
 import { useSession } from '@/app/session';
 import { Button, Chip, DataTable, Notice, PageHead, Panel } from '@/components/ui';
 import { PasswordField } from '@/components/PasswordField';
@@ -34,23 +34,27 @@ export default function AccessAdminPage() {
   const [roleForm, setRoleForm] = useState<RoleOption | 'new' | null>(null);
   const [navForm, setNavForm] = useState<NavEntryView | 'new' | null>(null);
   const [users, setUsers] = useState<UserOption[]>([]);
+  const [projects, setProjects] = useState<{ id: string; code: string; name: string }[]>([]);
   const [userForm, setUserForm] = useState(false);
   const [editingUser, setEditingUser] = useState<UserOption | null>(null);
+  const [createClientForm, setCreateClientForm] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      const [roleList, navList, matrix, userList] = await Promise.all([
+      const [roleList, navList, matrix, userList, projectsList] = await Promise.all([
         admin.roles(),
         admin.navEntries(),
         admin.permissions(),
         admin.users(),
+        projectService.list({ kind: 'master' }),
       ]);
       setRoles(roleList);
       setNav(navList);
       setPermissions(matrix.permissions);
       setUsers(userList);
+      setProjects(projectsList.map((p) => ({ id: p.id, code: p.code, name: p.name })));
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load access settings');
     } finally {
@@ -71,6 +75,33 @@ export default function AccessAdminPage() {
     await admin.createUser({ ...body, projectIds: [], clientIds: [] });
     setUserForm(false);
     void load();
+  }
+
+  async function saveClientWithUser(body: {
+    clientName: string;
+    clientCode: string;
+    clientPlant: string;
+    clientServices: string[];
+    userName: string;
+    userEmail: string;
+    userPassword: string;
+    projectIds: string[];
+  }): Promise<void> {
+    if (!body.clientName || !body.userName || !body.userEmail || !body.userPassword) {
+      setError('Client name, user name, email and password are all required.');
+      return;
+    }
+    setError(null);
+    try {
+      await admin.createClientWithUser({
+        ...body,
+        clientServices: body.clientServices as ServiceLine[],
+      });
+      setCreateClientForm(false);
+      void load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not create client');
+    }
   }
 
   async function saveRole(body: RoleBody, assignToUsers?: string[]): Promise<void> {
@@ -174,11 +205,23 @@ export default function AccessAdminPage() {
                 Add role
               </Button>
             ) : null}
+            {canCreate ? (
+              <Button onClick={() => setCreateClientForm(true)}>Create client + login</Button>
+            ) : null}
           </>
         }
       />
 
       {error ? <Notice>{error}</Notice> : null}
+
+      {createClientForm ? (
+        <ClientEditor
+          canSave={canCreate}
+          onCancel={() => setCreateClientForm(false)}
+          onSubmit={saveClientWithUser}
+          projects={projects}
+        />
+      ) : null}
 
       <Panel
         title="Roles"
@@ -913,7 +956,7 @@ function NavEntryEditor({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const suites = ['backoffice', 'epc', 'pmc', 'eptp', 'om', 'shared'];
+  const suites = ['backoffice', 'client', 'epc', 'pmc', 'eptp', 'om', 'shared'];
 
   async function submit(): Promise<void> {
     setBusy(true);
@@ -1095,5 +1138,229 @@ function FieldRow({
         </span>
       ) : null}
     </label>
+  );
+}
+
+/**
+ * Create a client and its representative login in one step from the developer
+ * panel. The new user gets role 'client', is pre-approved, and is linked to
+ * the new client. The client gets the 'client' service so the Client tab
+ * appears in their sidebar.
+ */
+function ClientEditor({
+  canSave,
+  onCancel,
+  onSubmit,
+  projects,
+}: {
+  canSave: boolean;
+  onCancel: () => void;
+  onSubmit: (body: {
+    clientName: string;
+    clientCode: string;
+    clientPlant: string;
+    clientServices: string[];
+    userName: string;
+    userEmail: string;
+    userPassword: string;
+    projectIds: string[];
+  }) => Promise<void>;
+  projects: { id: string; code: string; name: string }[];
+}) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const [clientName, setClientName] = useState('');
+  const [clientCode, setClientCode] = useState('');
+  const [clientPlant, setClientPlant] = useState('');
+  const [clientServices, setClientServices] = useState<string[]>([]);
+  const [userName, setUserName] = useState('');
+  const [userEmail, setUserEmail] = useState('');
+  const [userPassword, setUserPassword] = useState('');
+  const [selectedProjectIds, setSelectedProjectIds] = useState<Set<string>>(new Set());
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto p-4"
+      style={{ background: 'rgba(15, 23, 42, 0.45)' }}
+      role="dialog"
+      aria-modal="true"
+      aria-label="Create client + login"
+      onClick={() => !busy && onCancel()}
+    >
+      <form
+        onSubmit={async (e) => {
+          e.preventDefault();
+          setError(null);
+          setBusy(true);
+          try {
+            await onSubmit({
+              clientName: clientName.trim(),
+              clientCode: clientCode.trim(),
+              clientPlant: clientPlant.trim(),
+              clientServices,
+              userName: userName.trim(),
+              userEmail: userEmail.trim().toLowerCase(),
+              userPassword,
+              projectIds: [...selectedProjectIds],
+            });
+          } catch (err) {
+            setError(err instanceof Error ? err.message : 'Could not create client');
+          } finally {
+            setBusy(false);
+          }
+        }}
+        className="my-6 w-full max-w-md rounded"
+        style={{ background: 'var(--panel)', border: '1px solid var(--line)', padding: '18px' }}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <h3 className="m-0 mb-4 text-[15px] font-semibold">Create client + login</h3>
+
+        {error ? (
+          <div className="mb-3">
+            <Notice>{error}</Notice>
+          </div>
+        ) : null}
+
+        <div className="grid gap-3">
+          <FieldRow label="Client name" required>
+            <input
+              value={clientName}
+              onChange={(e) => setClientName(e.target.value)}
+              disabled={!canSave || busy}
+              placeholder="Acme Pvt Ltd"
+              className="w-full rounded px-2.5 py-1.5 text-[13px]"
+              style={{ border: '1px solid var(--line)' }}
+            />
+          </FieldRow>
+          <FieldRow label="Client code" hint="Optional — blank auto-derives from name">
+            <input
+              value={clientCode}
+              onChange={(e) => setClientCode(e.target.value.toUpperCase())}
+              disabled={!canSave || busy}
+              placeholder="ACME"
+              className="w-full rounded px-2.5 py-1.5 text-[13px]"
+              style={{ border: '1px solid var(--line)' }}
+            />
+          </FieldRow>
+          <FieldRow label="Plant" hint="Optional">
+            <input
+              value={clientPlant}
+              onChange={(e) => setClientPlant(e.target.value)}
+              disabled={!canSave || busy}
+              placeholder="Plant A"
+              className="w-full rounded px-2.5 py-1.5 text-[13px]"
+              style={{ border: '1px solid var(--line)' }}
+            />
+          </FieldRow>
+          <FieldRow label="Services" hint="Delivery lines the client avails">
+            <div className="flex flex-wrap gap-2">
+              {(['epc', 'pmc', 'eptp', 'om'] as ServiceLine[]).map((s) => (
+                <label
+                  key={s}
+                  className="flex items-center gap-1 text-[12.5px] cursor-pointer"
+                >
+                  <input
+                    type="checkbox"
+                    checked={clientServices.includes(s)}
+                    onChange={(e) => {
+                      setClientServices((prev) =>
+                        e.target.checked ? [...prev, s] : prev.filter((v) => v !== s),
+                      );
+                    }}
+                    disabled={!canSave || busy}
+                    className="accent-[var(--accent)]"
+                  />
+                  {s.toUpperCase()}
+                </label>
+              ))}
+            </div>
+          </FieldRow>
+          <hr className="border-0 border-t my-1" style={{ borderColor: 'var(--line)' }} />
+          <span className="text-[12px] font-semibold" style={{ color: 'var(--muted)' }}>
+            Representative login
+          </span>
+          <FieldRow label="Name" required>
+            <input
+              value={userName}
+              onChange={(e) => setUserName(e.target.value)}
+              disabled={!canSave || busy}
+              placeholder="Full name"
+              className="w-full rounded px-2.5 py-1.5 text-[13px]"
+              style={{ border: '1px solid var(--line)' }}
+            />
+          </FieldRow>
+          <FieldRow label="Email" required>
+            <input
+              value={userEmail}
+              onChange={(e) => setUserEmail(e.target.value.toLowerCase())}
+              disabled={!canSave || busy}
+              placeholder="rep@client.in"
+              className="w-full rounded px-2.5 py-1.5 text-[13px]"
+              style={{ border: '1px solid var(--line)' }}
+            />
+          </FieldRow>
+          <FieldRow label="Password" required>
+            <input
+              value={userPassword}
+              onChange={(e) => setUserPassword(e.target.value)}
+              disabled={!canSave || busy}
+              placeholder="Auto-generated or chosen"
+              className="w-full rounded px-2.5 py-1.5 text-[13px]"
+              style={{ border: '1px solid var(--line)' }}
+            />
+          </FieldRow>
+          <FieldRow label="Projects" required hint="Pick the plants this client representative can see">
+            <div
+              className="grid max-h-[190px] gap-1 overflow-y-auto rounded p-1"
+              style={{ border: '1px solid var(--line)', background: '#fff' }}
+            >
+              {projects.length === 0 ? (
+                <span className="px-2 py-2 text-[12.5px]" style={{ color: 'var(--muted)' }}>
+                  No projects yet. Create a project first.
+                </span>
+              ) : (
+                projects.map((p) => (
+                  <label
+                    key={p.id}
+                    className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5"
+                    style={{ background: selectedProjectIds.has(p.id) ? 'var(--accent-soft)' : undefined }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={selectedProjectIds.has(p.id)}
+                      onChange={() => {
+                        setSelectedProjectIds((prev) => {
+                          const next = new Set(prev);
+                          if (next.has(p.id)) next.delete(p.id);
+                          else next.add(p.id);
+                          return next;
+                        });
+                      }}
+                      disabled={!canSave || busy}
+                      className="h-4 w-4"
+                    />
+                    <span className="num text-[11.5px]" style={{ color: 'var(--muted)' }}>
+                      {p.code}
+                    </span>
+                    <span className="text-[13px]">{p.name}</span>
+                  </label>
+                ))
+              )}
+            </div>
+            <span className="mt-1 block text-[11px]" style={{ color: 'var(--faint)' }}>
+              {selectedProjectIds.size} project(s) selected
+            </span>
+          </FieldRow>
+        </div>
+
+        <div className="mt-4 flex justify-end gap-2">
+          <Button onClick={onCancel} disabled={busy}>Cancel</Button>
+          <Button type="submit" variant="primary" disabled={!canSave || busy}>
+            {busy ? 'Creating…' : 'Create client + login'}
+          </Button>
+        </div>
+      </form>
+    </div>
   );
 }

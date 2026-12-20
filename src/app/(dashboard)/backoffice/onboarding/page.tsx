@@ -62,6 +62,7 @@ export default function BackofficeOnboardingPage() {
           onboardingDate: String(r.data.onboardingDate ?? '—'),
           personCount: persons.length,
           hasPersons: persons.length > 0,
+          createdProjectId: String(r.data.createdProjectId ?? ''),
         };
       }),
     [rows],
@@ -129,6 +130,7 @@ export default function BackofficeOnboardingPage() {
               { key: 'entity', label: 'Entity category' },
               { key: 'ib', label: 'Introduced by' },
               { key: 'od', label: 'Onboarding date' },
+              { key: 'proj', label: 'Linked project' },
               { key: 'pc', label: 'Persons', align: 'right' },
             ]}
             rows={tableRows.map((t) => [
@@ -138,7 +140,10 @@ export default function BackofficeOnboardingPage() {
               <span key="e">{t.entity}</span>,
               t.introducedBy,
               t.onboardingDate,
-              <Chip key="p" tone={chipTone(t.hasPersons)}>{t.personCount}</Chip>,
+              t.createdProjectId
+                ? <span key="p" className="text-[12px]" style={{ color: 'var(--accent)' }}>Project linked</span>
+                : <span key="p" className="text-[12px]" style={{ color: 'var(--faint)' }}>—</span>,
+              <Chip key="cnt" tone={chipTone(t.hasPersons)}>{t.personCount}</Chip>,
             ])}
             empty="No KYC files yet. Add the first one below."
           />
@@ -151,6 +156,7 @@ export default function BackofficeOnboardingPage() {
         typeKey="client_onboarding"
         title="Onboarding register"
         description="Add, edit and delete KYC files. The person table carries one row per proprietor / partner / director with their contact numbers, email IDs, PAN number, address proof, photo and their document status / verification words; the entity category covers the FRD list including Joint Venture, and 'Other' takes its specifics in the spec field; individual KYC document status and verification track separately from the uploads; remarks capture the non-submission reasons."
+        excludeFields={['project']}
       />
     </>
   );

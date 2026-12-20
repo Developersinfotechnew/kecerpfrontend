@@ -53,6 +53,8 @@ export function RfqFormBody({
   subject, setSubject,
   rfqTerms, setRfqTerms,
   sourceNote,
+  /** List of indent records for the PR / indent reference dropdown. */
+  indents,
 }: {
   existing: RecordRow | 'new';
   boq: RecordRow[];
@@ -87,6 +89,8 @@ export function RfqFormBody({
   rfqTerms?: string; setRfqTerms?: (v: string) => void;
   /** One-line note of what the RFQ was raised from (BOQ balances, an indent). */
   sourceNote?: string;
+  /** List of indent records for the PR / indent reference dropdown. */
+  indents?: RecordRow[];
 }) {
   const inp = 'mt-1 w-full rounded px-2.5 py-[6px] text-[13px] outline-none';
   const inpStyle: CSSProperties = { border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' };
@@ -199,7 +203,14 @@ export function RfqFormBody({
         </label>
         <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
           PR / indent reference
-          <input className={inp} style={inpStyle} value={prRef} onChange={(e) => setPrRef(e.target.value)} />
+          <select className={inp} style={inpStyle} value={prRef} onChange={(e) => setPrRef(e.target.value)}>
+            <option value="">— select an indent —</option>
+            {(indents ?? []).map((ind) => (
+              <option key={ind.id} value={ind.ref}>
+                {ind.ref} · {String(ind.data.description ?? '').trim() || 'Indent'}
+              </option>
+            ))}
+          </select>
         </label>
         <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
           Vendors invited

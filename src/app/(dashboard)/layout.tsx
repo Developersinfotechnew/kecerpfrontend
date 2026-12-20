@@ -26,7 +26,7 @@ import { setScopeName } from '@/lib/active-scope';
 // matching. The service suites (one per delivery stage) gate on the in-scope
 // project's service selection; backoffice and shared are always on. See the
 // disabledSuites memo below (CR-24).
-const SUITE_ORDER = ['backoffice', 'shared', 'epc', 'pmc', 'eptp', 'om'];
+const SUITE_ORDER = ['backoffice', 'shared', 'client', 'epc', 'pmc', 'eptp', 'om'];
 // The four service suites map 1:1 onto the delivery stages a project can opt
 // into. A suite is live only when its matching stage is selected for the
 // project; the client never sees a line they did not buy.

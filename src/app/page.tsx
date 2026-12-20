@@ -10,9 +10,7 @@ export default function Home() {
 
   useEffect(() => {
     if (loading) return;
-    if (user?.clientIds && user.clientIds.length > 0) {
-      router.replace('/client-portal');
-    } else if (user) {
+    if (user) {
       router.replace('/dashboard');
     }
   }, [user, loading, router]);

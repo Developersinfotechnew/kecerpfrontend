@@ -100,6 +100,51 @@ export default function ProjectPlannerPage(): React.JSX.Element {
   /** Chart-only mode: the sticky task table is hidden and the timeline
    *  owns the full width — "show me just the graph", no side scroll. */
   const [ganttChartOnly, setGanttChartOnly] = useState(false);
+
+  // ── Split view: both L1 table and Gantt chart visible side-by-side ─────
+  const [splitOn, setSplitOn] = useState(false);
+  const [splitLeftPct, setSplitLeftPct] = useState(45); // % width for L1 panel
+  const splitDragRef = useRef<{ startX: number; startPct: number } | null>(null);
+  const splitWrapRef = useRef<HTMLDivElement | null>(null);
+
+  const onSplitDragStart = (e: React.MouseEvent) => {
+    e.preventDefault();
+    splitDragRef.current = { startX: e.clientX, startPct: splitLeftPct };
+    const onMove = (ev: MouseEvent) => {
+      if (!splitDragRef.current || !splitWrapRef.current) return;
+      const wrap = splitWrapRef.current.getBoundingClientRect();
+      const dx = ev.clientX - splitDragRef.current.startX;
+      const dPct = (dx / wrap.width) * 100;
+      const next = Math.min(70, Math.max(20, splitDragRef.current.startPct + dPct));
+      setSplitLeftPct(next);
+    };
+    const onUp = () => {
+      splitDragRef.current = null;
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
+
+  // Keep Gantt zoomed to fit the right panel as it resizes (drag, window).
+  const splitResizeRoRef = useRef<ResizeObserver | null>(null);
+  useEffect(() => {
+    if (!splitOn) return;
+    // Defer so the split DOM is painted before we measure it.
+    const t = setTimeout(() => {
+      const panel = document.querySelector('.planner-split-right') as HTMLElement | null;
+      if (!panel) return;
+      if (splitResizeRoRef.current) splitResizeRoRef.current.disconnect();
+      splitResizeRoRef.current = new ResizeObserver(() => fitGantt(panel.clientWidth));
+      splitResizeRoRef.current.observe(panel);
+    }, 0);
+    return () => {
+      clearTimeout(t);
+      if (splitResizeRoRef.current) { splitResizeRoRef.current.disconnect(); splitResizeRoRef.current = null; }
+    };
+  }, [splitOn]);
+
   useEffect(() => {
     if (!ganttFull && !ganttChartOnly) return;
     const onKey = (e: KeyboardEvent): void => {
@@ -1120,8 +1165,15 @@ export default function ProjectPlannerPage(): React.JSX.Element {
     let d = 0;
     const w = (ts: PTask[]): void => { for (const t of ts) { d = Math.max(d, (t.off ?? 0) + t.dur); w(t.kids); } };
     w(roots);
-    const avail = Math.max(480, availOverride ?? (unifiedRef.current?.clientWidth ?? window.innerWidth - GANTT_TABLE_W - 120));
-    setDw([26, 12, 5, 2].find((z) => d * z <= avail) ?? 2);
+    // In split mode, measure the right panel's viewport so inner scroll width
+    // never pollutes the available-space estimate.
+    let avail = availOverride;
+    if (!avail && splitOn) {
+      const panel = document.querySelector('.planner-split-right') as HTMLElement | null;
+      if (panel) avail = panel.clientWidth;
+    }
+    const finalAvail = Math.max(480, avail ?? unifiedRef.current?.clientWidth ?? window.innerWidth - GANTT_TABLE_W - 120);
+    setDw([26, 12, 5, 2].find((z) => d * z <= finalAvail) ?? 2);
   };
 
   const weekEls: React.ReactNode[] = [];
@@ -1349,29 +1401,22 @@ export default function ProjectPlannerPage(): React.JSX.Element {
               e.target.value = '';
             }}
           />
-          <button type="button" className={view === 'l1' ? 'v on' : 'v'} onClick={() => setView('l1')}>
-            Schedule
+          <button
+            type="button"
+            className="p"
+            onClick={() => {
+              if (!splitOn) {
+                setSplitOn(true);
+                setGanttFull(false);
+                setGanttChartOnly(false);
+              } else {
+                setSplitOn(false);
+              }
+            }}
+            title={splitOn ? 'Close split view' : 'View L1 table and Gantt chart side by side with draggable divider'}
+          >
+            {splitOn ? 'Exit split' : 'Full chart'}
           </button>
-          <button type="button" className={view === 'gantt' ? 'v on' : 'v'} onClick={() => setView('gantt')}>
-            Gantt
-          </button>
-          {view === 'gantt' ? (
-            <button
-              type="button"
-              className="p"
-              onClick={() => {
-                const next = !ganttFull;
-                setGanttFull(next);
-                if (next) {
-                  setGanttChartOnly(false);
-                  fitGantt(window.innerWidth - GANTT_TABLE_W - 80);
-                }
-              }}
-              title={ganttFull ? 'Exit full screen (Esc)' : 'View the Gantt on the whole screen'}
-            >
-              {ganttFull ? 'Exit full screen' : 'Full screen'}
-            </button>
-          ) : null}
           {canApprove ? (
             frozen ? (
               <button type="button" className="p" onClick={reopenBaseline} title="Un-freeze the plan fields">
@@ -1532,11 +1577,141 @@ export default function ProjectPlannerPage(): React.JSX.Element {
       ) : null}
 
       <div className="planner-wrap">
-        {view === 'gantt' ? (
+        {splitOn ? (
+          <div ref={splitWrapRef} className="planner-split" style={{ display: 'flex', height: '100%' }}>
+            {/* Left: L1 schedule table */}
+            <div className="planner-split-left" style={{ width: `${splitLeftPct}%`, overflow: 'auto', flexShrink: 0 }}>
+              <div className="l1-view">
+                {stats ? (
+                  <div className="l1-title">
+                    <b>{allProjects.find((p) => p.id === projectId)?.name ?? planName}</b>
+                    <span>Overall Project Schedule · {fmt(stats.start)} → {fmt(stats.finish)} · {stats.duration} days
+                      {frozen ? <em className="l1-locked">Approved · {approvedBy}</em> : canApprove ? <em className="l1-draft">Draft — approvable</em> : <em className="l1-draft">Draft — editable</em>}
+                    </span>
+                  </div>
+                ) : null}
+                <div className="l1-scroll">
+                <table className={`l1${colW ? ' l1-w' : ''}`}>
+                  <thead>
+                    <tr>
+                      <th style={{ width: colW ? colW[0] : 64 }}>Task no.</th>
+                      <th style={colW ? { width: colW[1] } : { width: 300 }}>Task description</th>
+                      <th style={{ width: colW ? colW[2] : 74 }}>Duration</th>
+                      <th style={{ width: colW ? colW[3] : 104 }}>Depends on</th>
+                      <th style={{ width: colW ? colW[4] : 48 }}>Float / Slack</th>
+                      <th style={{ width: colW ? colW[5] : 84 }}>Plan start</th>
+                      <th style={{ width: colW ? colW[6] : 84 }}>Plan end</th>
+                      <th style={{ width: colW ? colW[7] : 140 }}>Actual start</th>
+                      <th style={{ width: colW ? colW[8] : 140 }}>Actual finish</th>
+                      <th style={{ width: colW ? colW[9] : 64 }}>% complete</th>
+                      <th style={{ width: colW ? colW[10] : 58 }}>Delay</th>
+                      <th style={{ width: colW ? colW[11] : 88 }}>Remarks</th>
+                      <th style={{ width: 100 }}>Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {shown.map((t) => {
+                      if (!res) return null;
+                      const c = res.c.get(t.id)!;
+                      const s = t.kids.length > 0;
+                      const slack = `${c.float} / ${c.slack}`;
+                      const delay = s ? null : delayOf(t, c.finish);
+                      const phaseAct = s ? actualsOf(t) : null;
+                      return (
+                        <tr key={t.id} className={s ? 'l1-phase' : 'l1-task'}>
+                          <td className="l1-num" onClick={() => pick(t.id)}>
+                            {s ? (<><button type="button" className="tg" onClick={() => toggle(t)}>{t.open ? '▾' : '▸'}</button><b>{displayNum(t)}</b></>) : displayNum(t)}
+                          </td>
+                          <td><input key={`L1n${t.id}:${t.name}`} defaultValue={t.name} autoFocus={focusId === t.id} disabled={frozen} onBlur={(e) => { if (focusId === t.id) setFocusId(0); upName(t, e.target.value); }} /></td>
+                          <td className="l1-c">{s ? <b>{c.dur}</b> : <input key={`L1d${t.id}:${t.dur}`} type="number" min={1} defaultValue={t.dur} disabled={frozen} onBlur={(e) => upNum(t, 'dur', Number(e.target.value) || 1)} />}</td>
+                          <td><input key={`L1p${t.id}:${t.pred.join(',')}`} placeholder="—" defaultValue={depText(t)} disabled={frozen} onBlur={(e) => upDepL1(t, e.target.value)} /></td>
+                          <td className="l1-c" title="F = free float; T = total slack">{s ? `— / ${c.slack}` : slack}</td>
+                          <td className="l1-c">{fmt(c.start)}</td>
+                          <td className="l1-c">{fmt(c.finish)}</td>
+                          <td className="l1-c">{s ? <span className="l1-actauto" title="Auto: earliest subtask actual start">{phaseAct!.start || '—'}</span> : <input key={`L1as${t.id}`} type="date" value={t.as ?? ''} onChange={(e) => upAct(t, 'as', e.target.value)} />}</td>
+                          <td className="l1-c">{s ? <span className="l1-actauto" title="Auto: latest subtask actual finish">{phaseAct!.finish || '—'}</span> : <input key={`L1ae${t.id}`} type="date" value={t.ae ?? ''} onChange={(e) => upAct(t, 'ae', e.target.value)} />}</td>
+                          <td className="l1-c">{s ? c.pct + '%' : <input key={`L1pc${t.id}:${t.pct}`} type="number" min={0} max={100} defaultValue={t.pct} onBlur={(e) => upNum(t, 'pct', Number(e.target.value) || 0)} />}</td>
+                          <td className={`l1-c l1-delay${delay !== null && delay > 0 ? ' late' : delay !== null && delay < 0 ? ' early' : ''}`} title={delay !== null ? `Actual finish ${delay >= 0 ? '+' : ''}${delay} days vs plan finish` : 'Set the actual finish to calculate delay'}>{s ? '—' : delay === null ? '—' : `${delay >= 0 ? '+' : ''}${delay} day${Math.abs(delay) === 1 ? '' : 's'}`}</td>
+                          <td><input key={`L1r${t.id}:${t.rem ?? ''}`} placeholder="—" defaultValue={t.rem ?? ''} disabled={frozen} onBlur={(e) => upRem(t, e.target.value)} /></td>
+                          <td className="l1-c l1-act">
+                            {!frozen && ((t.parent?.kids.length ?? roots.length) > 1 ? (<><button type="button" className="ic" title="Move up" onClick={() => move(t, -1)}>▲</button><button type="button" className="ic" title="Move down" onClick={() => move(t, 1)}>▼</button></>) : null)}
+                            {!s && !frozen ? <button type="button" className="ic a" title="Add subtask" onClick={() => addSub(t)}>+</button> : null}
+                            {!frozen ? <button type="button" className="ic d" title="Delete" onClick={() => del(t)}>✕</button> : null}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+                </div>
+              </div>
+            </div>
+            {/* Draggable separator */}
+            <div
+              className="planner-split-sep"
+              onMouseDown={onSplitDragStart}
+              style={{ width: 6, cursor: 'col-resize', background: 'var(--line)', flexShrink: 0, position: 'relative', zIndex: 5 }}
+            />
+            {/* Right: Gantt chart */}
+            <div className="planner-split-right" style={{ flex: 1, overflow: 'auto', minWidth: 0 }}>
+              <div className="gantt">
+                <div className="gantt-inner" style={{ width: (ganttChartOnly ? 0 : GANTT_TABLE_W) + W, height: 44 + ganttRows.length * ROW }}>
+                  {!ganttChartOnly ? (
+                    <div className="gantt-table" style={{ width: GANTT_TABLE_W }}>
+                      <table>
+                        <thead>
+                          <tr>
+                            <th style={{ width: 56 }}>WBS</th>
+                            <th>Task name</th>
+                            <th style={{ width: 48 }}>Days</th>
+                            <th style={{ width: 96 }}>Depends on</th>
+                            <th style={{ width: 78 }}>Start</th>
+                            <th style={{ width: 78 }}>Finish</th>
+                            <th style={{ width: 54 }}>% done</th>
+                            <th style={{ width: 44 }} />
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {ganttRows.map((t) => {
+                            if (!res) return null;
+                            const c = res.c.get(t.id)!;
+                            const s = t.kids.length > 0;
+                            const critRow = criticalOn && !s && c.crit;
+                            return (
+                              <tr key={t.id} className={`${s ? 'sum' : 'leaf'} ${critRow ? 'crit' : ''} ${sel === t.id ? 'selrow' : ''}`}>
+                                <td className="c" onClick={() => pick(t.id)}><span className={`dot ${st(c.pct)}`} />{c.wbs}</td>
+                                <td><div className="nm" style={{ paddingLeft: c.depth * 18 }}>{s ? <button type="button" className="tg" onClick={() => toggle(t)}>{t.open ? '▾' : '▸'}</button> : <span className="tg" />}<input key={`n${t.id}:${t.name}`} defaultValue={t.name} autoFocus={focusId === t.id} disabled={frozen} onBlur={(e) => { if (focusId === t.id) setFocusId(0); upName(t, e.target.value); }} /></div></td>
+                                <td className="c">{s ? c.dur : <input key={`d${t.id}:${t.dur}`} type="number" min={1} defaultValue={t.dur} disabled={frozen} onBlur={(e) => upNum(t, 'dur', Number(e.target.value) || 1)} />}</td>
+                                <td><input key={`p${t.id}:${t.pred.join(',')}`} placeholder="—" defaultValue={t.pred.map((id) => res.taskById.get(id)?.wbs ?? '').filter(Boolean).join(', ')} disabled={frozen} onBlur={(e) => upPred(t, e.target.value)} /></td>
+                                <td className="c">{fmt(c.start)}</td>
+                                <td className="c">{fmt(c.finish)}</td>
+                                <td className="c">{s ? c.pct : <input key={`x${t.id}:${t.pct}`} type="number" min={0} max={100} defaultValue={t.pct} onBlur={(e) => upNum(t, 'pct', Number(e.target.value) || 0)} />}</td>
+                                <td className="c g-act">{!frozen && ((t.parent?.kids.length ?? roots.length) > 1 ? (<><button type="button" className="ic" title="Move up" onClick={() => move(t, -1)}>▲</button><button type="button" className="ic" title="Move down" onClick={() => move(t, 1)}>▼</button></>) : null)}{!s && !frozen ? <button type="button" className="ic a" title="Add subtask" onClick={() => addSub(t)}>+</button> : null}{!frozen ? <button type="button" className="ic d" title="Delete" onClick={() => del(t)}>✕</button> : null}</td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  ) : null}
+                  <div className="gantt-chart" style={{ left: ganttChartOnly ? 0 : GANTT_TABLE_W, width: W }}>
+                    <div className="gantt-time-hd" style={{ width: W }}>{headEls}</div>
+                    <div className="gantt-chart-body" style={{ width: W, height: ganttRows.length * ROW }}>
+                      {weekEls}{gridEls}{rowStripe}{bars}{labels}
+                      {tx >= 0 && tx <= W ? <div className="planner-today" style={{ left: tx }} /> : null}
+                      <svg style={{ position: 'absolute', left: 0, top: 0, pointerEvents: 'none' }} width={W} height={Math.max(ganttRows.length * ROW, 44)}>
+                        <defs><marker id="planner-a" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0 0L7 3.5L0 7z" fill="#475569" /></marker></defs>
+                        {arrows}
+                      </svg>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        ) : view === 'gantt' ? (
           <div className={`gantt${ganttFull ? ' gantt-full' : ''}`} ref={unifiedRef}>
             {ganttFull ? (
-              /* Title bar across the top of the overlay: the empty strip
-                 under the plan reads as padding, not a missing piece. */
               <div className="gantt-full-hd">
                 <div className="gantt-full-hd-t">
                   <b>{allProjects.find((pr) => pr.id === projectId)?.name ?? planName}</b>
@@ -1546,8 +1721,6 @@ export default function ProjectPlannerPage(): React.JSX.Element {
               </div>
             ) : null}
             <div className="gantt-inner" style={{ width: (ganttChartOnly ? 0 : GANTT_TABLE_W) + W, height: 44 + ganttRows.length * ROW }}>
-              {/* Left: the task table. Sticky so the bars stay glued to their rows.
-                  Chart-only mode hides it entirely and lets the timeline own the width. */}
               <div className="gantt-table" style={{ width: GANTT_TABLE_W, display: ganttChartOnly ? 'none' : undefined }}>
                 <table>
                   <thead>
@@ -1570,111 +1743,27 @@ export default function ProjectPlannerPage(): React.JSX.Element {
                       const critRow = criticalOn && !s && c.crit;
                       return (
                         <tr key={t.id} className={`${s ? 'sum' : 'leaf'} ${critRow ? 'crit' : ''} ${sel === t.id ? 'selrow' : ''}`}>
-                          <td className="c" onClick={() => pick(t.id)}>
-                            <span className={`dot ${st(c.pct)}`} />
-                            {c.wbs}
-                          </td>
-                          <td>
-                            <div className="nm" style={{ paddingLeft: c.depth * 18 }}>
-                              {s ? (
-                                <button type="button" className="tg" onClick={() => toggle(t)}>
-                                  {t.open ? '▾' : '▸'}
-                                </button>
-                              ) : (
-                                <span className="tg" />
-                              )}
-                              <input
-                                key={`n${t.id}:${t.name}`}
-                                defaultValue={t.name}
-                                autoFocus={focusId === t.id}
-                                disabled={frozen}
-                                onBlur={(e) => {
-                                  if (focusId === t.id) setFocusId(0);
-                                  upName(t, e.target.value);
-                                }}
-                              />
-                            </div>
-                          </td>
-                          <td className="c">
-                            {s ? c.dur : (
-                              <input
-                                key={`d${t.id}:${t.dur}`}
-                                type="number"
-                                min={1}
-                                defaultValue={t.dur}
-                                disabled={frozen}
-                                onBlur={(e) => upNum(t, 'dur', Number(e.target.value) || 1)}
-                              />
-                            )}
-                          </td>
-                          <td>
-                            <input
-                              key={`p${t.id}:${t.pred.join(',')}`}
-                              placeholder="—"
-                              defaultValue={t.pred
-                                .map((id) => res.taskById.get(id)?.wbs ?? '')
-                                .filter(Boolean)
-                                .join(', ')}
-                              disabled={frozen}
-                              onBlur={(e) => upPred(t, e.target.value)}
-                            />
-                          </td>
+                          <td className="c" onClick={() => pick(t.id)}><span className={`dot ${st(c.pct)}`} />{c.wbs}</td>
+                          <td><div className="nm" style={{ paddingLeft: c.depth * 18 }}>{s ? <button type="button" className="tg" onClick={() => toggle(t)}>{t.open ? '▾' : '▸'}</button> : <span className="tg" />}<input key={`n${t.id}:${t.name}`} defaultValue={t.name} autoFocus={focusId === t.id} disabled={frozen} onBlur={(e) => { if (focusId === t.id) setFocusId(0); upName(t, e.target.value); }} /></div></td>
+                          <td className="c">{s ? c.dur : <input key={`d${t.id}:${t.dur}`} type="number" min={1} defaultValue={t.dur} disabled={frozen} onBlur={(e) => upNum(t, 'dur', Number(e.target.value) || 1)} />}</td>
+                          <td><input key={`p${t.id}:${t.pred.join(',')}`} placeholder="—" defaultValue={t.pred.map((id) => res.taskById.get(id)?.wbs ?? '').filter(Boolean).join(', ')} disabled={frozen} onBlur={(e) => upPred(t, e.target.value)} /></td>
                           <td className="c">{fmt(c.start)}</td>
                           <td className="c">{fmt(c.finish)}</td>
-                          <td className="c">
-                            {s ? c.pct : (
-                              <input
-                                key={`x${t.id}:${t.pct}`}
-                                type="number"
-                                min={0}
-                                max={100}
-                                defaultValue={t.pct}
-                                onBlur={(e) => upNum(t, 'pct', Number(e.target.value) || 0)}
-                              />
-                            )}
-                          </td>
-                          <td className="c g-act">
-                            {!frozen && ((t.parent?.kids.length ?? roots.length) > 1 ? (
-                              <>
-                                <button type="button" className="ic" title="Move up (WBS renumbers)" onClick={() => move(t, -1)}>▲</button>
-                                <button type="button" className="ic" title="Move down (WBS renumbers)" onClick={() => move(t, 1)}>▼</button>
-                              </>
-                            ) : null)}
-                            {!s && !frozen ? (
-                              <button type="button" className="ic a" title="Add subtask" onClick={() => addSub(t)}>
-                                +
-                              </button>
-                            ) : null}
-                            {!frozen ? (
-                              <button type="button" className="ic d" title="Delete (with subtasks)" onClick={() => del(t)}>
-                                ✕
-                              </button>
-                            ) : null}
-                          </td>
+                          <td className="c">{s ? c.pct : <input key={`x${t.id}:${t.pct}`} type="number" min={0} max={100} defaultValue={t.pct} onBlur={(e) => upNum(t, 'pct', Number(e.target.value) || 0)} />}</td>
+                          <td className="c g-act">{!frozen && ((t.parent?.kids.length ?? roots.length) > 1 ? (<><button type="button" className="ic" title="Move up" onClick={() => move(t, -1)}>▲</button><button type="button" className="ic" title="Move down" onClick={() => move(t, 1)}>▼</button></>) : null)}{!s && !frozen ? <button type="button" className="ic a" title="Add subtask" onClick={() => addSub(t)}>+</button> : null}{!frozen ? <button type="button" className="ic d" title="Delete" onClick={() => del(t)}>✕</button> : null}</td>
                         </tr>
                       );
                     })}
                   </tbody>
                 </table>
               </div>
-              {/* Right: the timeline, glued to the same row grid. */}
               <div className="gantt-chart" style={{ left: ganttChartOnly ? 0 : GANTT_TABLE_W, width: W }}>
-                <div className="gantt-time-hd" style={{ width: W }}>
-                  {headEls}
-                </div>
+                <div className="gantt-time-hd" style={{ width: W }}>{headEls}</div>
                 <div className="gantt-chart-body" style={{ width: W, height: ganttRows.length * ROW }}>
-                  {weekEls}
-                  {gridEls}
-                  {rowStripe}
-                  {bars}
-                  {labels}
+                  {weekEls}{gridEls}{rowStripe}{bars}{labels}
                   {tx >= 0 && tx <= W ? <div className="planner-today" style={{ left: tx }} /> : null}
                   <svg style={{ position: 'absolute', left: 0, top: 0, pointerEvents: 'none' }} width={W} height={Math.max(ganttRows.length * ROW, 44)}>
-                    <defs>
-                      <marker id="planner-a" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
-                        <path d="M0 0L7 3.5L0 7z" fill="#475569" />
-                      </marker>
-                    </defs>
+                    <defs><marker id="planner-a" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0 0L7 3.5L0 7z" fill="#475569" /></marker></defs>
                     {arrows}
                   </svg>
                 </div>
@@ -1705,8 +1794,6 @@ export default function ProjectPlannerPage(): React.JSX.Element {
               <thead>
                 <tr>
                   <th style={{ width: colW ? colW[0] : 64 }}>Task no.</th>
-                  {/* Capped description column: long names scroll inside the
-                      input instead of stretching the table (fixed layout). */}
                   <th style={colW ? { width: colW[1] } : { width: 300 }}>Task description</th>
                   <th style={{ width: colW ? colW[2] : 74 }}>Duration</th>
                   <th style={{ width: colW ? colW[3] : 104 }}>Depends on</th>
@@ -2073,4 +2160,14 @@ const PLANNER_CSS = `
 .planner-root table.l1.l1-w{table-layout:fixed;width:auto;min-width:100%}
 .planner-root table.l1.l1-w th,.planner-root table.l1.l1-w td{overflow:hidden;text-overflow:ellipsis}
 .planner-root table.l1.l1-w td input{white-space:normal}
+
+/* ── Split view: L1 table + Gantt side by side with draggable separator ── */
+.planner-root .planner-split{height:100%;min-height:420px}
+.planner-root .planner-split-left{height:100%;overflow:hidden;display:flex;flex-direction:column;background:#fff}
+.planner-root .planner-split-left .l1-view{flex:1;display:flex;flex-direction:column;overflow:hidden}
+.planner-root .planner-split-left .l1-scroll{flex:1;overflow:auto}
+.planner-root .planner-split-sep{transition:background 0.15s}
+.planner-root .planner-split-sep:hover,.planner-root .planner-split-sep:active{background:#94a3b8!important}
+.planner-root .planner-split-right{height:100%;overflow:hidden;display:flex;flex-direction:column}
+.planner-root .planner-split-right .gantt{flex:1;overflow:auto}
 `;

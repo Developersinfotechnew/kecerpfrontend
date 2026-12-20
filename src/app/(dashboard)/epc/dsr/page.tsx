@@ -2,11 +2,12 @@
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
 
-import { records } from '@/lib/services';
+import { projects, records } from '@/lib/services';
 import { useRowApprovals } from '@/lib/row-approvals';
 import { ApprovalDetailsModal } from '@/components/ApprovalDetailsModal';
 import { Button, Chip, DataTable, Notice, PageHead, Panel } from '@/components/ui';
 import { RecordForm } from '@/components/RecordForm';
+import { useScopeName } from '@/lib/active-scope';
 import type { RecordRow, RecordType } from '@/lib/types';
 
 const DSR_KEY = 'dsr_entries';
@@ -28,6 +29,31 @@ export default function EpcDsrPage() {
   const [editing, setEditing] = useState<RecordRow | null>(null);
   const [filter, setFilter] = useState('');
   const [projectId, setProjectId] = useState('');
+  const scopeName = useScopeName();
+  const [allProjects, setAllProjects] = useState<{ id: string; name: string }[]>([]);
+
+  // Follow the top-bar project switcher so DSR rows and the planner task
+  // dropdowns are scoped to the active project, the same way the planner
+  // screen does it.
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      try {
+        const list = await projects.list();
+        if (cancelled) return;
+        setAllProjects(list.map((p) => ({ id: p.id, name: p.name })));
+        if (scopeName) {
+          const match = list.find((p) => p.name === scopeName);
+          if (match && match.id !== projectId) setProjectId(match.id);
+        }
+      } catch {
+        /* no projects yet */
+      }
+    })();
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [scopeName]);
+
   // Raise-requirement tab (client): one DSR row raises the purchase
   // requirement it is linked to. The PR form opens pre-filled with the
   // report's project, its activity as the item, and the DSR's ref as the
@@ -68,16 +94,18 @@ export default function EpcDsrPage() {
     const lines: string[] = [];
     if (Array.isArray(r.data.planTasks)) {
       for (const row of r.data.planTasks as Array<Record<string, unknown>>) {
-        const main = String(row.mainTask ?? '').trim();
+        const task = String(row.task ?? row.mainTask ?? '').trim();
         const sub = String(row.subTask ?? '').trim();
-        const activity = String(row.activity ?? '').trim();
+        const act = String(row.activity ?? '').trim();
         const pct = String(row.percentComplete ?? '').trim();
-        const task = [main, sub ? `${main ? '·' : ''}${sub}` : '', activity ? `${sub ? '·' : ''}${activity}` : ''].filter((s) => s !== '').join('');
-        lines.push([task, pct ? `${pct}%` : ''].filter((s) => s !== '').join(' '));
+        const files: string[] = Array.isArray(row.files) ? row.files.filter((f) => typeof f === 'string') : [];
+        const taskStr = [task, sub ? `${task ? '·' : ''}${sub}` : '', act ? `${sub ? '·' : ''}${act}` : ''].filter((s) => s !== '').join('');
+        const parts = [taskStr, pct ? `${pct}%` : '', files.length ? `${files.length} file${files.length > 1 ? 's' : ''}` : ''].filter((s) => s !== '');
+        lines.push(parts.join(' ') || '—');
       }
     }
     // Legacy rows kept their single-pick fields.
-    for (const k of ['planTask', 'subTask'] as const) {
+    for (const k of ['planTask', 'subTask', 'mainTask'] as const) {
       const v = String(r.data[k] ?? '').trim();
       if (v) lines.push(v);
     }
@@ -98,7 +126,7 @@ export default function EpcDsrPage() {
     if (!filter.trim()) return rows;
     const q = filter.trim().toLowerCase();
     return rows.filter((r) =>
-      [r.ref, r.data.activity, r.data.item, r.data.status, r.data.planTask, r.data.subTask, ...planTaskLines(r), ...(Array.isArray(r.data.planTasks) ? r.data.planTasks.flatMap((pt) => [pt.activity, pt.subTask, pt.mainTask].map((v) => String(v ?? '')).filter((s) => s !== '') as string[]) : [])]
+      [r.ref, r.data.activity, r.data.item, r.data.status, ...(Array.isArray(r.data.planTasks) ? r.data.planTasks.flatMap((pt) => [String(pt.task ?? ''), String(pt.subTask ?? ''), String(pt.activity ?? '')]).filter((s) => s !== '') as string[] : [])]
         .map((v) => String(v ?? '').toLowerCase())
         .some((v) => v.includes(q)),
     );
@@ -252,6 +280,7 @@ export default function EpcDsrPage() {
           type={type}
           record={editing}
           initialValues={editing ? undefined : { status: 'Submit for approval' }}
+          initialProjectId={projectId || undefined}
           onCancel={() => { setFormOpen(false); setEditing(null); }}
           onSubmit={async (body) => {
             if (editing) {

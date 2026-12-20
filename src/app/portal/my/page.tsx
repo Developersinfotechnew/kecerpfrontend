@@ -2,8 +2,8 @@
 
 import { useEffect, useState } from 'react';
 import Link from 'next/link';
-import { clientPortal } from '@/lib/client-api';
-import type { ClientUpdate, ClientGalleryImage, ClientApproval } from '@/lib/client-api';
+import { portalApi } from '@/lib/portal-api';
+import type { ClientUpdate, ClientGalleryImage, ClientApproval } from '@/lib/portal-api';
 
 export default function ClientDashboard() {
   const [updates, setUpdates] = useState<ClientUpdate[]>([]);
@@ -13,9 +13,9 @@ export default function ClientDashboard() {
 
   useEffect(() => {
     Promise.all([
-      clientPortal.updates().catch(() => [] as ClientUpdate[]),
-      clientPortal.gallery().catch(() => [] as ClientGalleryImage[]),
-      clientPortal.approvals().catch(() => [] as ClientApproval[]),
+      portalApi.updates().catch(() => []),
+      portalApi.gallery().catch(() => []),
+      portalApi.approvals().catch(() => []),
     ]).then(([u, g, a]) => { setUpdates(u); setGallery(g); setApprovals(a); setLoading(false); });
   }, []);
 
@@ -29,19 +29,19 @@ export default function ClientDashboard() {
     <div className="space-y-8">
       <div>
         <h1 className="text-xl font-semibold" style={{ color: 'var(--ink)' }}>Welcome to your Client Portal</h1>
-        <p className="mt-1 text-sm" style={{ color: 'var(--muted)' }}>Project updates, approvals, and site images in one place.</p>
+        <p className="mt-1 text-sm" style={{ color: 'var(--muted)' }}>Project updates, site images, and approvals in one place.</p>
       </div>
 
       <div className="grid gap-4 sm:grid-cols-3">
-        <StatCard label="Updates" value={updates.length} href="/client-portal/updates" color="#6366f1" />
-        <StatCard label="Site Images" value={gallery.length} href="/client-portal/gallery" color="#10b981" />
-        <StatCard label="Pending Approvals" value={pending} href="/client-portal/approvals" color={pending > 0 ? '#f59e0b' : '#6366f1'} />
+        <StatCard label="Updates" value={updates.length} href="/portal/my/updates" color="#6366f1" />
+        <StatCard label="Site Images" value={gallery.length} href="/portal/my/gallery" color="#10b981" />
+        <StatCard label="Pending Approvals" value={pending} href="/portal/my/approvals" color={pending > 0 ? '#f59e0b' : '#6366f1'} />
       </div>
 
       <section>
         <div className="flex items-center justify-between">
           <h2 className="text-base font-semibold" style={{ color: 'var(--ink)' }}>Recent Updates</h2>
-          <Link href="/client-portal/updates" className="text-xs" style={{ color: 'var(--accent)' }}>View all →</Link>
+          <Link href="/portal/my/updates" className="text-xs" style={{ color: 'var(--accent)' }}>View all →</Link>
         </div>
         {updates.length === 0 ? (
           <p className="mt-3 text-sm" style={{ color: 'var(--muted)' }}>No updates yet.</p>

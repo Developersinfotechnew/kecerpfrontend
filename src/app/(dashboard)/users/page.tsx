@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 
 import { admin, projects as projectService } from '@/lib/services';
 import type { ClientEntity, RoleOption, UserOption } from '@/lib/services';
@@ -22,14 +22,6 @@ interface UserRow extends UserOption {}
 
 /** Default password for a freshly created account. The user changes it. */
 const DEFAULT_PASSWORD = 'Change-me-123';
-
-const MODULE_KEYS = [
-  'project', 'workflow', 'dms', 'boq', 'procurement',
-  'billing', 'spares', 'cmms', 'quality', 'she', 'omops',
-  'sla', 'engineering', 'lead', 'contract', 'serviceorder',
-  'hr', 'payroll', 'expense', 'marketing', 'task', 'compliance',
-  'assets', 'manpower', 'utilities', 'sla', 'notification',
-] as const;
 
 export default function UsersPage() {
   const { can } = useSession();
@@ -1032,25 +1024,92 @@ interface ModuleAccessDialogProps {
 }
 
 function ModuleAccessDialog({ user, draft, setDraft, onCancel, onSubmit }: ModuleAccessDialogProps) {
-  // The full module catalogue from the backend; the flat MODULE_KEYS list is
-  // only a fallback for when the fetch fails.
-  const [moduleKeys, setModuleKeys] = useState<string[]>([...MODULE_KEYS]);
+  const [moduleKeys, setModuleKeys] = useState<string[]>([]);
+  const [moduleSuite, setModuleSuite] = useState<Record<string, string>>({});
+  const [activeTab, setActiveTab] = useState<string>('all');
+  const [levels, setLevels] = useState<Record<string, 'view' | 'add' | 'edit' | 'full'>>({});
+  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+
   useEffect(() => {
     admin
       .permissions()
-      .then((m) => setModuleKeys(m.modules))
+      .then((m) => {
+        setModuleKeys(m.modules);
+        setModuleSuite(m.moduleSuite ?? {});
+        setLevels(
+          Object.fromEntries(
+            Object.entries(draft).map(([k, v]) => [k, v as 'view' | 'add' | 'edit' | 'full']),
+          ),
+        );
+      })
       .catch(() => {});
   }, []);
 
+  // Build suite tabs: all unique suites from the module list, in a fixed order.
+  const suiteOrder = ['all', 'backoffice', 'client', 'epc', 'pmc', 'eptp', 'om', 'shared'] as const;
+  const suiteTabs = useMemo(() => {
+    const seen = new Set<string>();
+    const tabs: string[] = ['all'];
+    moduleKeys.forEach((mod) => {
+      const s = moduleSuite[mod] ?? 'shared';
+      if (!seen.has(s)) { seen.add(s); tabs.push(s); }
+    });
+    // Reorder to match the fixed sequence.
+    const reordered: string[] = [];
+    suiteOrder.forEach((s) => { if (tabs.includes(s)) reordered.push(s); });
+    return reordered;
+  }, [moduleKeys, moduleSuite]);
+
+  const suiteLabel: Record<string, string> = {
+    all: 'All',
+    backoffice: 'Head Office',
+    client: 'Client',
+    epc: 'EPC',
+    pmc: 'PMC',
+    eptp: 'EPTP',
+    om: 'O&M',
+    shared: 'Shared',
+  };
+
+  const filteredModules = useMemo(() => {
+    if (activeTab === 'all') return moduleKeys;
+    return moduleKeys.filter((m) => (moduleSuite[m] ?? 'shared') === activeTab);
+  }, [activeTab, moduleKeys, moduleSuite]);
+
   function setLevel(mod: string, lvl: 'view' | 'add' | 'edit' | 'full'): void {
-    setDraft({ ...draft, [mod]: lvl });
+    setLevels((prev) => {
+      const next = { ...prev };
+      if (next[mod] === lvl) delete next[mod];
+      else next[mod] = lvl;
+      return next;
+    });
   }
 
   function clearModule(mod: string): void {
-    const next = { ...draft };
-    delete next[mod];
-    setDraft(next);
+    setLevels((prev) => {
+      const next = { ...prev };
+      delete next[mod];
+      return next;
+    });
   }
+
+  function toggleGroup(suite: string): void {
+    setExpanded((prev) => ({ ...prev, [suite]: !prev[suite] }));
+  }
+
+  // Group modules by suite within the filtered set.
+  const grouped = useMemo(() => {
+    if (activeTab === 'all') {
+      const map: Record<string, string[]> = {};
+      filteredModules.forEach((m) => {
+        const s = moduleSuite[m] ?? 'shared';
+        if (!map[s]) map[s] = [];
+        map[s].push(m);
+      });
+      return map;
+    }
+    return { [activeTab]: filteredModules };
+  }, [activeTab, filteredModules, moduleSuite]);
 
   return (
     <div
@@ -1071,7 +1130,7 @@ function ModuleAccessDialog({ user, draft, setDraft, onCancel, onSubmit }: Modul
           <div>
             <h3 className="m-0 text-[14px] font-semibold">Module access — {user.name}</h3>
             <p className="mb-0 mt-0.5 text-[11.5px]" style={{ color: 'var(--muted)' }}>
-              Unchecked = inherit from role. Checked = override at this level.
+              Pick services to enable the suite tabs for this user. Check a module to override the role default.
             </p>
           </div>
           <button
@@ -1084,55 +1143,141 @@ function ModuleAccessDialog({ user, draft, setDraft, onCancel, onSubmit }: Modul
             ×
           </button>
         </div>
+        {/* Service tabs */}
+        <div
+          className="flex flex-wrap gap-2 px-4 pt-3"
+          style={{ borderBottom: '1px solid var(--line-2)' }}
+        >
+          {suiteTabs.map((tab) => (
+            <button
+              key={tab}
+              type="button"
+              onClick={() => setActiveTab(tab)}
+              className="rounded-full px-3 py-1 text-[12.5px] font-medium"
+              style={{
+                background: activeTab === tab ? 'var(--accent, #1a7f5b)' : 'transparent',
+                color: activeTab === tab ? '#fff' : 'var(--ink)',
+                border: activeTab === tab ? 'none' : '1px solid var(--line)',
+              }}
+            >
+              {suiteLabel[tab] ?? tab}
+            </button>
+          ))}
+        </div>
         <div className="p-4">
-          <div className="flex flex-col gap-2">
-            {moduleKeys.map((mod) => {
-              const current = draft[mod] ?? '';
-              return (
-                <div
-                  key={mod}
-                  className="flex items-center gap-2"
-                  style={{
-                    padding: '6px 8px',
-                    borderRadius: 6,
-                    background: current ? 'var(--accent-soft, #eef5f2)' : undefined,
-                  }}
-                >
-                  <input
-                    type="checkbox"
-                    checked={!!current}
-                    onChange={() => (current ? clearModule(mod) : setLevel(mod, 'view'))}
-                    className="h-4 w-4"
-                  />
-                  <span className="w-20 text-[13px] font-medium capitalize">{mod}</span>
-                  {current ? (
-                    <select
-                      value={current}
-                      onChange={(e) => setLevel(mod, e.target.value as 'view' | 'add' | 'edit' | 'full')}
-                      className="rounded px-2 py-0.5 text-[12px]"
-                      style={{ border: '1px solid var(--line)', background: '#fff' }}
-                    >
-                      <option value="view">view</option>
-                      <option value="add">view + add</option>
-                      <option value="edit">view + add + edit</option>
-                      <option value="full">full (approve)</option>
-                    </select>
-                  ) : (
-                    <span className="text-[12px]" style={{ color: 'var(--muted)' }}>
-                      inherit
+          {activeTab === 'all' ? (
+            // All modules in one flat list for backward compat.
+            <div className="flex flex-col gap-2">
+              {moduleKeys.map((mod) => {
+                const current = levels[mod] ?? '';
+                return (
+                  <div
+                    key={mod}
+                    className="flex items-center gap-2"
+                    style={{ padding: '6px 8px', borderRadius: 6, background: current ? 'var(--accent-soft, #eef5f2)' : undefined }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={!!current}
+                      onChange={() => (current ? clearModule(mod) : setLevel(mod, 'view'))}
+                      className="h-4 w-4"
+                    />
+                    <span className="w-28 text-[13px] font-medium capitalize">{mod}</span>
+                    <span className="text-[11px]" style={{ color: 'var(--muted)' }}>
+                      {moduleSuite[mod] ?? 'shared'}
                     </span>
-                  )}
+                    {current ? (
+                      <select
+                        value={current}
+                        onChange={(e) => setLevel(mod, e.target.value as 'view' | 'add' | 'edit' | 'full')}
+                        className="ml-auto rounded px-2 py-0.5 text-[12px]"
+                        style={{ border: '1px solid var(--line)', background: '#fff' }}
+                      >
+                        <option value="view">view</option>
+                        <option value="add">view + add</option>
+                        <option value="edit">view + add + edit</option>
+                        <option value="full">full (approve)</option>
+                      </select>
+                    ) : (
+                      <span className="ml-auto text-[12px]" style={{ color: 'var(--muted)' }}>inherit</span>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
+            // Grouped modules by sub-suite inside the selected tab.
+            <div className="flex flex-col gap-3">
+              {Object.entries(grouped).map(([suite, mods]) => (
+                <div key={suite}>
+                  {activeTab !== 'all' && Object.keys(grouped).length > 1 ? (
+                    <button
+                      type="button"
+                      onClick={() => toggleGroup(suite)}
+                      className="mb-1 flex w-full items-center gap-1.5 text-left text-[11px] font-semibold uppercase tracking-wide"
+                      style={{ color: 'var(--muted)', background: 'none', border: 'none', padding: 0 }}
+                    >
+                      <span style={{ display: 'inline-block', transition: 'transform 0.1s', transform: expanded[suite] ? 'rotate(90deg)' : 'rotate(0deg)' }}>▶</span>
+                      {suiteLabel[suite] ?? suite}
+                      <span className="num" style={{ color: 'var(--faint)' }}>{mods.length}</span>
+                    </button>
+                  ) : null}
+                  {(expanded[suite] ?? (activeTab !== 'all' || Object.keys(grouped).length === 1)) ? (
+                    <div
+                      className="grid gap-1 rounded"
+                      style={{ background: 'var(--panel-2, #fbfaf9)', padding: '6px 4px' }}
+                    >
+                      {mods.map((mod) => {
+                        const current = levels[mod] ?? '';
+                        return (
+                          <div
+                            key={mod}
+                            className="flex items-center gap-2 rounded px-2 py-1.5"
+                            style={{ background: current ? 'var(--accent-soft, #eef5f2)' : undefined }}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={!!current}
+                              onChange={() => (current ? clearModule(mod) : setLevel(mod, 'view'))}
+                              className="h-4 w-4"
+                            />
+                            <span className="text-[13px] capitalize">{mod}</span>
+                            {current ? (
+                              <select
+                                value={current}
+                                onChange={(e) => setLevel(mod, e.target.value as 'view' | 'add' | 'edit' | 'full')}
+                                className="ml-auto rounded px-2 py-0.5 text-[12px]"
+                                style={{ border: '1px solid var(--line)', background: '#fff' }}
+                              >
+                                <option value="view">view</option>
+                                <option value="add">view + add</option>
+                                <option value="edit">view + add + edit</option>
+                                <option value="full">full (approve)</option>
+                              </select>
+                            ) : (
+                              <span className="ml-auto text-[12px]" style={{ color: 'var(--muted)' }}>inherit</span>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : null}
                 </div>
-              );
-            })}
-          </div>
+              ))}
+            </div>
+          )}
         </div>
         <div
-          className="flex justify-end gap-2 px-4 py-3"
+          className="flex justify-between gap-2 px-4 py-3"
           style={{ borderTop: '1px solid var(--line-2)' }}
         >
-          <Button onClick={onCancel}>Cancel</Button>
-          <Button variant="primary" onClick={onSubmit}>Save</Button>
+          <span className="text-[12px]" style={{ color: 'var(--muted)' }}>
+            {Object.keys(levels).length} module(s) set
+          </span>
+          <div className="flex gap-2">
+            <Button onClick={onCancel}>Cancel</Button>
+            <Button variant="primary" onClick={onSubmit}>Save</Button>
+          </div>
         </div>
       </div>
     </div>

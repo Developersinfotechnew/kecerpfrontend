@@ -381,6 +381,7 @@ const SERVICE_TABS = [
   { key: 'eptp', label: 'EPTP' },
   { key: 'om', label: 'O&M' },
   { key: 'backoffice', label: 'General' },
+  { key: 'client', label: 'Client' },
 ] as const;
 
 const SERVICE_OPTIONS = [
@@ -390,6 +391,7 @@ const SERVICE_OPTIONS = [
   { key: 'pmc', label: 'PMC' },
   { key: 'eptp', label: 'EPTP' },
   { key: 'om', label: 'O&M' },
+  { key: 'client', label: 'Client' },
 ] as const;
 
 /**

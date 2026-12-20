@@ -106,7 +106,7 @@ export default function EpcBoqIndentPage() {
   const mayProcCreate = can('procurement:create');
   const mayProcDelete = can('procurement:delete');
 
-  const [tab, setTab] = useState<'ov' | 'boq' | 'pr' | 'rfq' | 'cmp' | 'pt'>('ov');
+  const [tab, setTab] = useState<'ov' | 'boq' | 'pr' | 'rfq' | 'po' | 'cmp' | 'pt'>('ov');
   const [boqType, setBoqType] = useState<RecordType | null>(null);
   const [boq, setBoq] = useState<RecordRow[]>([]);
   const [indents, setIndents] = useState<RecordRow[]>([]);
@@ -130,6 +130,7 @@ export default function EpcBoqIndentPage() {
   const [quotes, setQuotes] = useState<RecordRow[]>([]);
   const [rfqLoading, setRfqLoading] = useState(true);
   const [rfqError, setRfqError] = useState<string | null>(null);
+  const [vendorMasters, setVendorMasters] = useState<RecordRow[]>([]);
 
   /* lifted RFQ form state — shared so the three start paths (New RFQ on the
      RFQ tab, RFQ from a BOQ line, RFQ from an indent) open the SAME form,
@@ -177,6 +178,11 @@ export default function EpcBoqIndentPage() {
   const [qStatus, setQStatus] = useState('Received');
   const [qRank, setQRank] = useState('');
   const [quoteBusy, setQuoteBusy] = useState(false);
+
+  /* PO tab state */
+  const [pos, setPos] = useState<RecordRow[]>([]);
+  const [poLoading, setPoLoading] = useState(true);
+  const [poError, setPoError] = useState<string | null>(null);
 
   /**
    * Reloads both registers and reports whether the indent list itself read.
@@ -244,6 +250,20 @@ export default function EpcBoqIndentPage() {
     } catch (err) {
       failed.push(`Quotes: ${err instanceof Error ? err.message : 'could not load'}`);
     }
+    // Load vendor master records so the vendor dropdown is fully dynamic.
+    try {
+      const allTypes = await records.types();
+      const vendorKey = allTypes.find((t) => /vendor/i.test(t.key || t.label || t.description || ''));
+      if (vendorKey) {
+        const v = await records.list(vendorKey.key, { limit: 500 });
+        setVendorMasters(v.items);
+        // Debug: log what the vendor register looks like.
+        if (typeof console !== 'undefined') {
+          console.log('[vendors] register key:', vendorKey.key, 'label:', vendorKey.label, 'fields:', vendorKey.fields?.map((f: any) => f.key).join(', '));
+          console.log('[vendors] sample row:', JSON.stringify(v.items[0]?.data).slice(0, 500));
+        }
+      }
+    } catch { /* vendor master is optional — leave dropdown empty */ }
     if (failed.length > 0) setRfqError(failed.join(' · '));
     setRfqLoading(false);
   }, []);
@@ -254,6 +274,23 @@ export default function EpcBoqIndentPage() {
   useEffect(() => {
     if (tab === 'rfq' || tab === 'cmp') void reloadRfqs();
   }, [tab, reloadRfqs]);
+
+  /* PO tab loads independently. */
+  const reloadPos = useCallback(async (): Promise<void> => {
+    setPoLoading(true);
+    setPoError(null);
+    try {
+      const r = await records.list('purchase_orders', { limit: 500 });
+      setPos(r.items);
+    } catch (err) {
+      setPoError(err instanceof Error ? err.message : 'could not load');
+    }
+    setPoLoading(false);
+  }, []);
+
+  useEffect(() => {
+    if (tab === 'po') void reloadPos();
+  }, [tab, reloadPos]);
 
   /**
    * After a write: reload, then say what actually happened.
@@ -544,6 +581,116 @@ export default function EpcBoqIndentPage() {
     }
   }
 
+  /* PO helpers: placed here so the render and RfqTab share them. */
+  async function createPoFromAward(q: RecordRow): Promise<void> {
+    const vendor = String(q.data.vendor ?? '').trim();
+    const item = String(q.data.boqItemDesc ?? q.data.boqRef ?? '').trim();
+    const rfqRef = String(q.data.rfqRef ?? '').trim();
+    if (!vendor || !item) {
+      toast('Vendor and item are required to create a PO.', 'warn');
+      return;
+    }
+    const qty = Number(q.data.quantity ?? 0);
+    const rate = Number(q.data.unitRate ?? 0);
+    const valueInL = qty > 0 && rate > 0 ? Math.round(((qty * rate) / 100_000) * 100) / 100 : 0;
+    const rfqRow = rfqs.find((r) => r.ref === rfqRef);
+    const dueDate = String(rfqRow?.data.dueDate ?? '');
+    try {
+      const po = await records.create('purchase_orders', {
+        data: {
+          vendor,
+          item,
+          qty,
+          serviceLine: 'EPC',
+          discipline: 'Process',
+          value: valueInL,
+          paymentTerms: String(q.data.paymentTerms ?? ''),
+          gstPct: 0,
+          freight: 0,
+          deliveryDate: dueDate ? addDaysIso(dueDate, Number(q.data.deliveryDays ?? 0)) : '',
+          promised: dueDate ? addDaysIso(dueDate, Number(q.data.deliveryDays ?? 0)) : '',
+          status: 'Draft',
+          prRef: String(q.data.rfqRef ?? ''),
+          rfqRef,
+          deliverySite: String(rfqRow?.data.deliverySite ?? ''),
+          terms: String(rfqRow?.data.rfqTerms ?? 'Standard list'),
+        },
+      });
+      await records.update('rfq_quotes', q.id, { data: { status: 'Accepted' } });
+      const rfqRow = rfqs.find((r) => r.ref === rfqRef);
+      if (rfqRow) await records.update('rfq_registers', rfqRow.id, { data: { status: 'PO placed' } });
+      void reloadRfqs();
+      void reloadPos();
+      toast(`PO ${po.ref} created for ${vendor}.`, 'ok', 8000);
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Could not create PO', 'warn');
+    }
+  }
+
+  function createPoManual(): void {
+    const vendor = prompt('Vendor:');
+    if (!vendor?.trim()) return;
+    const item = prompt('Item / description:');
+    if (!item?.trim()) return;
+    const valStr = prompt('PO value (₹L):');
+    const value = valStr ? Number(valStr) : 0;
+    records
+      .create('purchase_orders', {
+        data: { vendor: vendor.trim(), item: item.trim(), serviceLine: 'EPC', discipline: 'Process', value, status: 'Draft' },
+      })
+      .then((po) => {
+        void reloadPos();
+        toast(`PO ${po.ref} created.`, 'ok');
+      })
+      .catch(() => toast('Could not create PO.', 'warn'));
+  }
+
+  async function removePo(r: RecordRow): Promise<void> {
+    if (!window.confirm(`Delete PO ${r.ref}? This cannot be undone.`)) return;
+    try {
+      await records.remove('purchase_orders', r.id);
+      await reloadPos();
+      toast('PO deleted.', 'ok');
+    } catch {
+      toast('Could not delete.', 'warn');
+    }
+  }
+
+  async function updatePoStatus(r: RecordRow, status: string): Promise<void> {
+    // 2.3: re-check L1 status when the order is issued.
+    if (String(r.data.status ?? '') === 'Draft' && status !== 'Draft' && status !== 'Cancelled') {
+      const rfqRef = String(r.data.rfqRef ?? '').trim();
+      if (rfqRef) {
+        const rfqRow = rfqs.find((x) => x.ref === rfqRef);
+        const rfqQuotes = rfqRow
+          ? quotes.filter((q) => String(q.data.rfqRef ?? '') === rfqRow.ref)
+          : [];
+        if (rfqRow) {
+          const { viewOf, eligible, l1Of, commStats } = await import('@/lib/comparative');
+          const boqRefMap = new Map(boq.map((b) => [b.ref, b]));
+          const view = viewOf(rfqRow, rfqQuotes, undefined);
+          const stats = commStats(view, boqRefMap);
+          const currentL1 = l1Of(stats);
+          const poVendor = String(r.data.vendor ?? '').trim();
+          if (currentL1 && poVendor !== currentL1) {
+            toast(`PO cannot be issued — ${poVendor} is no longer L1. Current L1: ${currentL1}.`, 'warn', 12000);
+            return;
+          }
+          if (currentL1 && !eligible(view, currentL1)) {
+            toast(`PO cannot be issued — L1 vendor ${currentL1} is no longer Qualified in technical evaluation.`, 'warn', 12000);
+            return;
+          }
+        }
+      }
+    }
+    try {
+      await records.update('purchase_orders', r.id, { data: { status } });
+      await reloadPos();
+    } catch {
+      toast('Could not update PO status.', 'warn');
+    }
+  }
+
   /* CR-6: write the awarded vendor's rate into the BOQ register. */
   async function updateBoqRateFromAward(boqRef: string, unitRate: number): Promise<void> {
     const row = boq.find((b) => b.ref === boqRef);
@@ -713,6 +860,7 @@ export default function EpcBoqIndentPage() {
             ['boq', 'BOQ'],
             ['pr', 'Indents / PR'],
             ['rfq', 'RFQ'],
+            ['po', 'PO'],
             ['cmp', 'Comparative statement'],
             ['pt', 'Print and export'],
           ] as const
@@ -847,6 +995,7 @@ export default function EpcBoqIndentPage() {
               rfqTermRows={rfqTermRows}
               setRfqTermRows={setRfqTermRows}
               onNewRfq={() => openRfqFrom('new')}
+              vendorMasters={vendorMasters}
               quoteForm={quoteForm}
               setQuoteForm={setQuoteForm}
               qRfqRef={qRfqRef}
@@ -883,6 +1032,20 @@ export default function EpcBoqIndentPage() {
               setQRank={setQRank}
               quoteBusy={quoteBusy}
               setQuoteBusy={setQuoteBusy}
+              onCreatePoFromQuote={createPoFromAward}
+            />
+          ) : null}
+
+          {tab === 'po' ? (
+            <PoTab
+              pos={pos}
+              loading={poLoading}
+              error={poError}
+              onReload={() => void reloadPos()}
+              onCreateFromAwards={createPoFromAward}
+              onCreateManual={createPoManual}
+              onDelete={(r) => void removePo(r)}
+              onStatus={(r, s) => void updatePoStatus(r, s)}
             />
           ) : null}
 
@@ -893,6 +1056,7 @@ export default function EpcBoqIndentPage() {
               boq={boq}
               indented={indented}
               onOpenRfq={() => setTab('rfq')}
+              onCreatePoFromQuote={createPoFromAward}
             />
           ) : null}
 
@@ -1256,8 +1420,6 @@ function BoqTab({
             { key: 'desc', label: 'Description' },
             { key: 'unit', label: 'Unit' },
             { key: 'qty', label: 'BOQ qty', align: 'right' },
-            { key: 'rate', label: 'Rate', align: 'right' },
-            { key: 'amt', label: 'Amount', align: 'right' },
             { key: 'ind', label: 'Indented', align: 'right' },
             { key: 'bal', label: 'Balance', align: 'right' },
             { key: 'bq', label: 'Best quote', align: 'right' },
@@ -1282,8 +1444,6 @@ function BoqTab({
                   String(b.data.description ?? ''),
                   String(b.data.unit ?? ''),
                   <span key="qty" className="num" title={lump ? 'Lump-sum line: no BOQ qty, so it carries one unit priced at the whole amount.' : units <= 0 ? 'No amount and no BOQ qty: nothing to price or cap against.' : undefined}>{q > 0 ? qtyf(q) : lump ? 'lump sum' : '—'}</span>,
-                  <span key="rate" className="num">₹{inr(rate)}</span>,
-                  <span key="amt" className="num">₹{inr(lineAmount(b))}</span>,
                   <span key="ind" className="num">{units > 0 ? qtyf(ind) : '—'}</span>,
                   <span key="bal" className="num" style={units > 0 && bal < 0 ? { color: 'var(--danger)' } : undefined}>{units > 0 ? qtyf(bal) : '—'}</span>,
                   <span key="bq" className="num" style={(() => { const bq = bestQuoteByRef.get(b.ref); return bq !== undefined && rate > 0 && bq <= rate ? { color: 'var(--success, #16a34a)', fontWeight: 600 } : bq !== undefined && rate > 0 ? { color: 'var(--warn)' } : undefined; })()}>{(() => { const bq = bestQuoteByRef.get(b.ref); if (bq === undefined) return '—'; const pct = rate > 0 ? Math.round((bq / rate) * 100) : 100; return `₹${inr(bq)} (${pct}%)`; })()}</span>,
@@ -1514,6 +1674,103 @@ function PrintTab({
   );
 }
 
+// ---------------------------------------------------------------------------
+// Tab: Purchase Orders
+// ---------------------------------------------------------------------------
+
+const PO_STATUS_TONE: Record<string, 'ok' | 'info' | 'warn' | 'bad' | 'mute'> = {
+  Draft: 'mute',
+  'Pending approval': 'warn',
+  Approved: 'ok',
+  Rejected: 'bad',
+  'In production': 'info',
+  'Part received': 'info',
+  'On track': 'ok',
+  Delayed: 'bad',
+  Delivered: 'ok',
+  Closed: 'mute',
+};
+
+function PoTab({
+  pos,
+  loading,
+  error,
+  onReload,
+  onCreateFromAwards,
+  onCreateManual,
+  onDelete,
+  onStatus,
+}: {
+  pos: RecordRow[];
+  loading: boolean;
+  error: string | null;
+  onReload: () => void;
+  onCreateFromAwards: () => void;
+  onCreateManual: () => void;
+  onDelete: (r: RecordRow) => void;
+  onStatus: (r: RecordRow, s: string) => void;
+}) {
+  return (
+    <Panel title="Purchase orders" sub={`${pos.length} raised`} bodyless actions={
+      <div className="flex flex-wrap gap-2">
+        <Button variant="primary" onClick={onCreateFromAwards}>Create from awarded quotes</Button>
+        <Button onClick={onCreateManual}>Create PO manually</Button>
+      </div>
+    }>
+      {error ? <Notice>{error}</Notice> : null}
+      {loading ? (
+        <div className="py-6 text-center text-[13px]" style={{ color: 'var(--muted)' }}>Loading POs…</div>
+      ) : (
+        <DataTable
+          columns={[
+            { key: 'ref', label: 'PO' },
+            { key: 'item', label: 'Item' },
+            { key: 'vendor', label: 'Vendor' },
+            { key: 'line', label: 'Service line' },
+            { key: 'disc', label: 'Discipline' },
+            { key: 'val', label: 'Value (₹L)', align: 'right' },
+            { key: 'pr', label: 'PR ref' },
+            { key: 'rfq', label: 'RFQ ref' },
+            { key: 'status', label: 'Status' },
+            { key: 'a', label: '' },
+          ]}
+          rows={pos.length === 0
+            ? [['No POs yet. Award a quote in the RFQ tab or create one manually.']]
+            : pos.map((p) => {
+                const s = String(p.data.status ?? 'Draft');
+                return [
+                  <span key="ref" className="num text-[12px]" style={{ color: 'var(--muted)' }}>{p.ref}</span>,
+                  String(p.data.item ?? ''),
+                  String(p.data.vendor ?? ''),
+                  String(p.data.serviceLine ?? ''),
+                  String(p.data.discipline ?? ''),
+                  <span key="val" className="num">₹{Number(p.data.value ?? 0).toLocaleString('en-IN', { maximumFractionDigits: 2 })}</span>,
+                  String(p.data.prRef ?? '') || '—',
+                  String(p.data.rfqRef ?? '') || '—',
+                  <span key="status"><Chip tone={PO_STATUS_TONE[s] ?? 'mute'}>{s || '—'}</Chip></span>,
+                  <span key="actions" className="flex items-center gap-2">
+                    <select
+                      value={s}
+                      onChange={(e) => onStatus(p, e.target.value)}
+                      className="rounded px-1.5 py-1 text-[12px]"
+                      style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }}
+                    >
+                      {Object.keys(PO_STATUS_TONE).map((w) => (
+                        <option key={w} value={w}>{w}</option>
+                      ))}
+                    </select>
+                    <Button variant="small" onClick={() => onDelete(p)}>Delete</Button>
+                  </span>,
+                ];
+              })
+          }
+          empty="No POs yet."
+        />
+      )}
+    </Panel>
+  );
+}
+
 // A tiny empty state with an optional action.
 function Empty({ text, action, onAction }: { text: string; action?: string; onAction?: () => void }) {
   return (
@@ -1548,6 +1805,7 @@ function RfqTab({
   error,
   onReload,
   onAwarded,
+  onCreatePoFromQuote,
   rfqForm,
   setRfqForm,
   rfqItem,
@@ -1619,6 +1877,7 @@ function RfqTab({
   setQRank,
   quoteBusy,
   setQuoteBusy,
+  vendorMasters = [],
 }: {
   boq: RecordRow[];
   indented: Map<string, number>;
@@ -1665,6 +1924,7 @@ function RfqTab({
   onNewRfq: () => void;
   quoteForm: RecordRow | 'new' | null;
   setQuoteForm: (v: RecordRow | 'new' | null) => void;
+  onCreatePoFromQuote?: (q: RecordRow) => void;
   qRfqRef: string;
   setQRfqRef: (v: string) => void;
   qBoqRef: string;
@@ -1699,6 +1959,8 @@ function RfqTab({
   setQRank: (v: string) => void;
   quoteBusy: boolean;
   setQuoteBusy: (v: boolean) => void;
+  vendorMasters: RecordRow[];
+  onCreatePoFromQuote?: (q: RecordRow) => void;
 }) {
   const boqByRef = useMemo(() => {
     const m = new Map<string, RecordRow>();
@@ -1873,6 +2135,7 @@ function RfqTab({
       if (quoteForm === 'new') await records.create('rfq_quotes', body);
       else if (quoteForm) await records.update('rfq_quotes', quoteForm.id, body);
       setQuoteForm(null);
+      void onReload();
     } finally {
       setQuoteBusy(false);
     }
@@ -2117,7 +2380,12 @@ function RfqTab({
                               <span key="s"><Chip tone={QUOTE_STATUS_TONE[s] ?? 'mute'}>{s || '—'}</Chip></span>,
                               <span key="a">
                                 {s !== 'Accepted' && s !== 'Rejected' ? (
-                                  <Button variant="small" onClick={() => awardQuote(q, onAwarded)}>Award</Button>
+                                  <div className="flex items-center gap-1">
+                                    <Button variant="small" onClick={() => awardQuote(q, onAwarded)}>Award</Button>
+                                    {onCreatePoFromQuote ? (
+                                      <Button variant="small" onClick={() => onCreatePoFromQuote(q)}>Create PO</Button>
+                                    ) : null}
+                                  </div>
                                 ) : null}
                               </span>,
                             ];
@@ -2188,7 +2456,7 @@ function RfqTab({
               <button type="button" className="text-[18px] leading-none" style={{ color: 'var(--muted)', background: 'none', border: 'none', cursor: 'pointer' }} onClick={() => setQuoteForm(null)} aria-label="Close">×</button>
             </header>
             <div className="p-4">
-              <QuoteFields existing={quoteForm} rfqRef={qRfqRef} setRfqRef={setQRfqRef} boqRef={qBoqRef} setBoqRef={setQBoqRef} boqItemDesc={qBoqDesc} setBoqItemDesc={setQBoqDesc} boqUnit={qBoqUnit} setBoqUnit={setQBoqUnit} boqQty={qBoqQty} setBoqQty={setQBoqQty} vendor={qVendor} setVendor={setQVendor} quoteDate={qQuoteDate} setQuoteDate={setQQuoteDate} validThrough={qValidThrough} setValidThrough={setQValidThrough} unitRate={qUnitRate} setUnitRate={setQUnitRate} quantity={qQtyOffered} setQuantity={setQQtyOffered} totalAmount={qTotalAmount} setTotalAmount={setQTotalAmount} deliveryDays={qDeliveryDays} setDeliveryDays={setQDeliveryDays} paymentTerms={qPaymentTerms} setPaymentTerms={setQPaymentTerms} remarks={qRemarks} setRemarks={setQRemarks} status={qStatus} setStatus={setQStatus} rank={qRank} setRank={setQRank} />
+              <QuoteFields existing={quoteForm} rfqRef={qRfqRef} setRfqRef={setQRfqRef} boqRef={qBoqRef} setBoqRef={setQBoqRef} boqItemDesc={qBoqDesc} setBoqItemDesc={setQBoqDesc} boqUnit={qBoqUnit} setBoqUnit={setQBoqUnit} boqQty={qBoqQty} setBoqQty={setQBoqQty} vendor={qVendor} setVendor={setQVendor} quoteDate={qQuoteDate} setQuoteDate={setQQuoteDate} validThrough={qValidThrough} setValidThrough={setQValidThrough} unitRate={qUnitRate} setUnitRate={setQUnitRate} quantity={qQtyOffered} setQuantity={setQQtyOffered} totalAmount={qTotalAmount} setTotalAmount={setQTotalAmount} deliveryDays={qDeliveryDays} setDeliveryDays={setQDeliveryDays} paymentTerms={qPaymentTerms} setPaymentTerms={setQPaymentTerms} remarks={qRemarks} setRemarks={setQRemarks} status={qStatus} setStatus={setQStatus} rank={qRank} setRank={setQRank} boqItems={boq} allRfqs={rfqs} vendorMasters={vendorMasters} />
               {qErr ? (
                 <p className="mt-3 mb-0 text-[12.5px]" role="alert" style={{ color: 'var(--danger)' }}>{qErr}</p>
               ) : null}
@@ -2224,6 +2492,9 @@ function QuoteFields({
   remarks, setRemarks,
   status, setStatus,
   rank, setRank,
+  boqItems,
+  allRfqs,
+  vendorMasters = [],
 }: {
   existing: RecordRow | 'new';
   rfqRef: string; setRfqRef: (v: string) => void;
@@ -2242,6 +2513,9 @@ function QuoteFields({
   remarks: string; setRemarks: (v: string) => void;
   status: string; setStatus: (v: string) => void;
   rank: string; setRank: (v: string) => void;
+  boqItems: RecordRow[];
+  allRfqs: RecordRow[];
+  vendorMasters: RecordRow[];
 }) {
   const isNew = existing === 'new';
 
@@ -2265,31 +2539,73 @@ function QuoteFields({
     setRank(String(existing.data.rank ?? ''));
   }, [existing, isNew]);
 
+  // Auto-fill BOQ details when a BOQ ref is picked.
+  function handleBoqChange(v: string) {
+    setBoqRef(v);
+    const row = boqItems.find((b) => b.ref === v);
+    if (row) {
+      setBoqItemDesc(String(row.data.description ?? ''));
+      setBoqUnit(String(row.data.unit ?? ''));
+      setBoqQty(String(row.data.quantity ?? '0'));
+    }
+  }
+
   return (
     <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
       <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
         RFQ reference
-        <input className="mt-1 w-full rounded px-2.5 py-[6px] text-[13px] outline-none" style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }} value={rfqRef} onChange={(e) => setRfqRef(e.target.value)} />
+        <select className="mt-1 w-full rounded px-2.5 py-[6px] text-[13px] outline-none" style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }} value={rfqRef} onChange={(e) => setRfqRef(e.target.value)}>
+          <option value="">— select RFQ —</option>
+          {allRfqs.map((r) => (
+            <option key={r.ref} value={r.ref}>{r.ref} — {String(r.data.item ?? '')} ({fmtDay(r.data.dueDate)})</option>
+          ))}
+        </select>
       </label>
       <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
         BOQ reference
-        <input className="mt-1 w-full rounded px-2.5 py-[6px] text-[13px] outline-none" style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }} value={boqRef} onChange={(e) => setBoqRef(e.target.value)} />
+        <select className="mt-1 w-full rounded px-2.5 py-[6px] text-[13px] outline-none" style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }} value={boqRef} onChange={(e) => handleBoqChange(e.target.value)}>
+          <option value="">— select BOQ line —</option>
+          {boqItems.map((b) => (
+            <option key={b.ref} value={b.ref}>{b.ref} — {String(b.data.description ?? '')}</option>
+          ))}
+        </select>
       </label>
       <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
         BOQ description
-        <input className="mt-1 w-full rounded px-2.5 py-[6px] text-[13px] outline-none" style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }} value={boqItemDesc} onChange={(e) => setBoqItemDesc(e.target.value)} />
+        <input className="mt-1 w-full rounded px-2.5 py-[6px] text-[13px] outline-none" style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }} value={boqItemDesc} readOnly />
       </label>
       <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
         Unit
-        <input className="mt-1 w-full rounded px-2.5 py-[6px] text-[13px] outline-none" style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }} value={boqUnit} onChange={(e) => setBoqUnit(e.target.value)} />
+        <input className="mt-1 w-full rounded px-2.5 py-[6px] text-[13px] outline-none" style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }} value={boqUnit} readOnly />
       </label>
       <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
         BOQ quantity
-        <input type="number" min={0} className="mt-1 w-full rounded px-2.5 py-[6px] text-[13px] outline-none" style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }} value={boqQty} onChange={(e) => setBoqQty(e.target.value)} />
+        <input type="number" min={0} className="mt-1 w-full rounded px-2.5 py-[6px] text-[13px] outline-none" style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }} value={boqQty} readOnly />
       </label>
       <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
         Vendor
-        <input className="mt-1 w-full rounded px-2.5 py-[6px] text-[13px] outline-none" style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }} value={vendor} onChange={(e) => setVendor(e.target.value)} />
+        <select className="mt-1 w-full rounded px-2.5 py-[6px] text-[13px] outline-none" style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }} value={vendor} onChange={(e) => setVendor(e.target.value)}>
+          <option value="">— select vendor —</option>
+          {(() => {
+            // Primary: vendor names from the onboarding/master register.
+            const names = new Set<string>();
+            if (vendorMasters.length > 0) {
+              vendorMasters.forEach((v) => {
+                const n = String(v.data?.vendor ?? v.data?.name ?? '').trim();
+                if (n) names.add(n);
+              });
+            } else {
+              // Fallback: names from RFQ invite lists.
+              allRfqs.forEach((r) => {
+                (r.data.suppliers ?? []).forEach((s: any) => {
+                  const n = typeof s === 'string' ? s.trim() : String(s?.s ?? s?.name ?? '').trim();
+                  if (n) names.add(n);
+                });
+              });
+            }
+            return [...names].sort().map((s) => <option key={s} value={s}>{s}</option>);
+          })()}
+        </select>
       </label>
       <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
         Quote date

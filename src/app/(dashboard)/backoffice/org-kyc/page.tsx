@@ -23,21 +23,19 @@ import type { RecordRow } from '@/lib/types';
 interface DocSpec {
   key: string;
   label: string;
-  verify: string;
 }
 
 // The eight organizational documents and their status field keys. The
-// document set is the client's list from the meeting, fixed. FRD pass: each
-// document's verification word lives on the sibling key below it.
+// document set is the client's list from the meeting, fixed.
 const DOCS: DocSpec[] = [
-  { key: 'gstStatus', label: 'GST', verify: 'gstVerify' },
-  { key: 'firmPanStatus', label: 'Firm PAN', verify: 'firmPanVerify' },
-  { key: 'tanStatus', label: 'TAN', verify: 'tanVerify' },
-  { key: 'partnershipDeedStatus', label: 'Partnership deed', verify: 'partnershipDeedVerify' },
-  { key: 'llpAgreementStatus', label: 'LLP agreement', verify: 'llpAgreementVerify' },
-  { key: 'incorporationStatus', label: 'Incorporation', verify: 'incorporationVerify' },
-  { key: 'aoaStatus', label: 'Articles of assoc.', verify: 'aoaVerify' },
-  { key: 'moaStatus', label: 'Memorandum of assoc.', verify: 'moaVerify' },
+  { key: 'gstStatus', label: 'GST' },
+  { key: 'firmPanStatus', label: 'Firm PAN' },
+  { key: 'tanStatus', label: 'TAN' },
+  { key: 'partnershipDeedStatus', label: 'Partnership deed' },
+  { key: 'llpAgreementStatus', label: 'LLP agreement' },
+  { key: 'incorporationStatus', label: 'Incorporation' },
+  { key: 'aoaStatus', label: 'Articles of assoc.' },
+  { key: 'moaStatus', label: 'Memorandum of assoc.' },
 ];
 
 export default function BackofficeOrgKycPage() {
@@ -71,13 +69,11 @@ export default function BackofficeOrgKycPage() {
       rows.map((r) => {
         const attached = DOCS.filter((d) => String(r.data[d.key] ?? '') === 'Attached').length;
         const na = DOCS.filter((d) => String(r.data[d.key] ?? '') === 'Not applicable').length;
-        const verified = DOCS.filter((d) => String(r.data[d.verify] ?? '') === 'Verified').length;
         return {
           ref: r.ref,
           org: String(r.data.orgName ?? '—'),
           attached,
           na,
-          verified,
           total: DOCS.length,
           gstNumber: String(r.data.gstNumber ?? ''),
           firmPan: String(r.data.firmPanNumber ?? ''),
@@ -91,7 +87,6 @@ export default function BackofficeOrgKycPage() {
   // how many have none yet — the two ends of the coverage band.
   const completeCount = coverage.filter((c) => c.attached + c.na === c.total).length;
   const partialCount = coverage.filter((c) => c.attached + c.na > 0 && c.attached + c.na < c.total).length;
-  const fullyVerified = coverage.filter((c) => c.verified === c.total).length;
 
   return (
     <>
@@ -108,12 +103,11 @@ export default function BackofficeOrgKycPage() {
         </Panel>
       ) : (
         <KpiGrid
-          cols={4}
+          cols={3}
           items={[
             { label: 'Organizations', value: String(coverage.length), note: 'In the organizational KYC register' },
             { label: 'Fully documented', value: String(completeCount), tone: 'good', note: 'Every applicable document attached' },
             { label: 'Partially documented', value: String(partialCount), tone: 'warn', note: 'Some documents attached' },
-            { label: 'Fully verified', value: String(fullyVerified), tone: fullyVerified > 0 ? 'good' : undefined, note: 'All eight document groups Verified' },
           ]}
         />
       )}
@@ -166,7 +160,7 @@ export default function BackofficeOrgKycPage() {
       <Register
         typeKey="client_org_kyc"
         title="Organizational KYC register"
-        description="Add, edit and delete organization document sets. Each document group carries its status word (Attached / Not attached / Not applicable where the FRD names it), its reference number, the certificate date, the uploads and its independent verification status. Entity-specific documents (partnership deed, LLP agreement, incorporation, AOA, MOA) are marked Not applicable by the operator when the entity category does not carry them."
+        description="Add, edit and delete organization document sets. Each document group carries its status word (Attached / Not attached / Not applicable where the FRD names it), its reference number, the certificate date and the uploads. Entity-specific documents (partnership deed, LLP agreement, incorporation, AOA, MOA) are marked Not applicable by the operator when the entity category does not carry them."
       />
     </>
   );

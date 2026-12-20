@@ -22,8 +22,12 @@ export interface ImportResult {
 const cleanNum = (s: string): string =>
   s
     .split('.')
-    .map((seg) => (seg === '0' ? '0' : seg.replace(/^0+(?=\d)/, '')))
-    .join('.');
+    .map((seg) => {
+      const trimmed = seg.replace(/0+$/, '');
+      return trimmed === '' ? '0' : trimmed;
+    })
+    .join('.')
+    .replace(/\.0+$/, '');
 
 const depKeys = (raw: string): string[] =>
   raw
@@ -207,6 +211,8 @@ export function importScheduleGrid(grid: string[][]): ImportResult {
 
   const byNum = new Map<string, PTask>();
   const roots: PTask[] = [];
+  /** Tracks the first occurrence of each raw Excel task number for auto-reparenting. */
+  const firstByExcelNum = new Map<string, PTask>();
 
   interface PendingNode {
     node: PTask;
@@ -214,14 +220,35 @@ export function importScheduleGrid(grid: string[][]): ImportResult {
   }
   const pending: PendingNode[] = [];
 
-  const addNode = (num: string, name: string, dur: number, depRaw: string, status: string, rem: string, off: number, peRaw: string, startIso: string | null): void => {
+  const addNode = (num: string, name: string, dur: number, depRaw: string, status: string, rem: string, off: number, peRaw: string, startIso: string | null, rawExcelNum: string): void => {
     const node = newTask(name, dur, statusToPct(status));
     node.rem = rem;
     if (off > 0 && !startIso) node.off = off;
     const peDate = tryParseDate(peRaw);
     if (peDate) node.pe = localIso(peDate);
-    byNum.set(num, node);
-    const parentNum = num.includes('.') ? num.slice(0, num.lastIndexOf('.')) : null;
+    // If this task number already appeared in the sheet, the first
+    // occurrence is the parent/summary — nest subsequent duplicates
+    // under it (matches the Excel's indented structure).
+    const existing = firstByExcelNum.get(rawExcelNum);
+    if (existing) {
+      node.parent = existing;
+      existing.kids.push(node);
+      // Also register under the cleaned number so dep resolution works.
+      const mapKey = byNum.has(num) ? `${num}_${byNum.size + 1}` : num;
+      byNum.set(mapKey, node);
+      node.pred = depKeys(depRaw)
+        .map((k) => byNum.get(k)?.id)
+        .filter((x): x is number => x !== undefined && x !== node.id);
+      pending.push({ node, startDate: startIso });
+      return;
+    }
+    firstByExcelNum.set(rawExcelNum, node);
+    // If this task number already exists (cleaned key collision), keep the
+    // original for parent/dependency lookups but store the new node under a
+    // suffixed key so earlier rows are not lost.
+    const mapKey = byNum.has(num) ? `${num}_${byNum.size + 1}` : num;
+    byNum.set(mapKey, node);
+    const parentNum = num.includes('.') ? cleanNum(num.slice(0, num.lastIndexOf('.'))) : null;
     if (parentNum) {
       const parent = byNum.get(parentNum);
       if (parent) {
@@ -255,9 +282,11 @@ export function importScheduleGrid(grid: string[][]): ImportResult {
 
   for (let r = headerRow + 1; r < grid.length; r += 1) {
     const row = grid[r] ?? [];
-    const num = cell(row, col('num'));
+    const rawNum = cell(row, col('num'));
+    const num = cleanNum(rawNum);
     const name = cell(row, col('name'));
-    if (!num || !name) continue; // the second block's rows leave a column empty
+    if (!num || !name) continue;
+    // the second block's rows leave a column empty
     const isPhaseNum = /^\d+$/.test(num);
     if (!isPhaseNum && !/^\d+\.\d+$/.test(num)) {
       // First non-numeric "number" is the lower "Gantt Timeline" block header — stop.
@@ -281,7 +310,7 @@ export function importScheduleGrid(grid: string[][]): ImportResult {
     const finishRaw = cell(row, col('planend'));
     const peTry = parseStartDate(finishRaw, refYear);
     const peIso = peTry || (tryParseDate(finishRaw) ? localIso(tryParseDate(finishRaw)!) : '');
-    addNode(cleanNum(num), name, dur, cell(row, col('dep')), cell(row, col('status')), cell(row, col('rem')), offRes.off, peIso, offRes.date);
+    addNode(num, name, dur, cell(row, col('dep')), cell(row, col('status')), cell(row, col('rem')), offRes.off, peIso, offRes.date, rawNum);
     if (isPhaseNum) phases += 1;
     else tasks += 1;
   }

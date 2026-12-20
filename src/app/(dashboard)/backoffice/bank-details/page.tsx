@@ -110,17 +110,10 @@ export default function BackofficeBankDetailsPage() {
           bankStatus: String(r.data.bankStatus ?? ''),
           extraAccounts: extra.length,
           chequeCount: cheques.length,
-          // FRD pass: the period reads from / to; a legacy free-text
-          // duration row still shows through the fallback.
           period: periodFrom || periodTo ? `${periodFrom || '…'} – ${periodTo || '…'}` : String(r.data.stmtDuration ?? ''),
           finVersions: finHistory.length,
           finRemark: String(r.data.finStmtRemark ?? ''),
           statuses: Object.fromEntries(LINES.map((l) => [l.key, String(r.data[l.key] ?? '')])),
-          verify: {
-            bank: String(r.data.bankVerify ?? ''),
-            itr: String(r.data.itrVerify ?? ''),
-            fin: String(r.data.finVerify ?? ''),
-          },
         };
       }),
     [rows],
@@ -128,9 +121,6 @@ export default function BackofficeBankDetailsPage() {
 
   const totalCheques = lines.reduce((n, l) => n + l.chequeCount, 0);
   const totalAccounts = lines.reduce((n, l) => n + (l.primaryAcct !== '—' ? 1 : 0) + l.extraAccounts, 0);
-  const verifiedCount = lines.filter((l) =>
-    ['bank', 'itr', 'fin'].every((g) => l.verify[g as 'bank' | 'itr' | 'fin'] === 'Verified'),
-  ).length;
 
   return (
     <>
@@ -147,12 +137,11 @@ export default function BackofficeBankDetailsPage() {
         </Panel>
       ) : (
         <KpiGrid
-          cols={4}
+          cols={3}
           items={[
             { label: 'Organizations', value: String(lines.length), note: 'In the bank details register' },
             { label: 'Bank accounts on file', value: String(totalAccounts), note: 'Primary plus additional accounts' },
             { label: 'Cheques on file', value: String(totalCheques), note: 'Cancelled cheques across all organizations' },
-            { label: 'Fully verified', value: String(verifiedCount), tone: verifiedCount > 0 ? 'good' : undefined, note: 'Bank, ITR and financials all Verified' },
           ]}
         />
       )}
@@ -205,7 +194,7 @@ export default function BackofficeBankDetailsPage() {
       <Register
         typeKey="client_bank_kyc"
         title="Bank details register"
-        description="Add, edit and delete bank evidence sets. The primary account block and the additional-accounts table carry the FRD §4.1 fields; the cheque table names its bank account per row; statements carry their from / to period; ITRs carry their assessment year; financials carry the document type, the not-required remark and the version history; each group has its verification status."
+        description="Add, edit and delete bank evidence sets. The primary account block and the additional-accounts table carry the FRD §4.1 fields; the cheque table names its bank account per row; statements carry their from / to period; ITRs carry their assessment year; financials carry the document type, the not-required remark and the version history; the document uploads."
       />
     </>
   );

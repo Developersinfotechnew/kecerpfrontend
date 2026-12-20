@@ -2,15 +2,15 @@
 
 import { useEffect, useState } from 'react';
 import Image from 'next/image';
-import { clientPortal } from '@/lib/client-api';
-import type { ClientGalleryImage } from '@/lib/client-api';
+import { portalApi } from '@/lib/portal-api';
+import type { ClientGalleryImage } from '@/lib/portal-api';
 
 export default function ClientGalleryPage() {
   const [images, setImages] = useState<ClientGalleryImage[]>([]);
   const [loading, setLoading] = useState(true);
   const [lightbox, setLightbox] = useState<string | null>(null);
 
-  useEffect(() => { clientPortal.gallery().then(setImages).finally(() => setLoading(false)); }, []);
+  useEffect(() => { portalApi.gallery().then(setImages).finally(() => setLoading(false)); }, []);
 
   if (loading) return <p className="text-sm" style={{ color: 'var(--muted)' }}>Loading…</p>;
 

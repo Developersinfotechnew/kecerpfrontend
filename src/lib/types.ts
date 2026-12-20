@@ -34,6 +34,7 @@ export interface SuiteCatalogue {
 export const SUITE_LABELS: Partial<Record<string, string>> = {
   backoffice: 'General',
   shared: 'Head Office',
+  client: 'Client',
   epc: 'EPC',
   pmc: 'PMC',
   eptp: 'EPTP',
@@ -133,14 +134,13 @@ export interface RecordField {
   /**
    * Cell editors for a table field's rows, one spec per row key. A key
    * without a spec gets a free-text cell. A 'select' cell is fed from the
-   * project planner's plan JSON — `level` picks the node tier (root = main
-   * task, child = sub task, grandchild = third level) and `parentCell`
-   * links a child cell to the sibling cell holding the picked parent.
+   * project planner's plan JSON — `parentCell` links a select cell to the
+   * sibling cell holding the picked parent, so any depth works automatically.
    */
   tableColumnSpecs?: Array<{
     key: string;
     label?: string;
-    type: 'text' | 'select' | 'number' | 'percent';
+    type: 'text' | 'select' | 'number' | 'percent' | 'file' | 'files';
     optionsFrom?: string;
     optionsFromScope?: string;
     level?: 'root' | 'child' | 'grandchild';

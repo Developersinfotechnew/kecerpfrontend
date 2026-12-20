@@ -215,8 +215,6 @@ export default function EpcBoqPage() {
             { key: 'd', label: 'Description' },
             { key: 'u', label: 'Unit' },
             { key: 'q', label: 'BOQ qty', align: 'right' },
-            { key: 'r', label: 'Rate (₹)', align: 'right' },
-            { key: 'a', label: 'Amount (₹L)', align: 'right' },
             { key: 'o', label: 'Ordered', align: 'right' },
             { key: 's', label: 'Status', align: 'right' },
             { key: 'edit', label: '' },
@@ -251,24 +249,6 @@ export default function EpcBoqPage() {
                     String(r.data.description ?? ''),
                     String(r.data.unit ?? ''),
                     <span key="q" className="num">{qty > 0 ? qty.toLocaleString('en-IN') : '—'}</span>,
-                    <span
-                      key="r"
-                      className="num"
-                      title={
-                        Number(r.data.rate) > 0
-                          ? undefined
-                          : qty > 0
-                            ? 'No rate typed: derived from the amount ÷ qty.'
-                            : amount > 0
-                              ? 'Lump sum: no BOQ qty, so the whole amount is the price of the line’s single unit. Add the BOQ qty to price per unit.'
-                              : 'No rate and no amount on this line.'
-                      }
-                    >
-                      {money(rate)}
-                    </span>,
-                    <span key="a" className="num" title={amountOff ? `Expected ₹${expectedAmount.toLocaleString('en-IN', { maximumFractionDigits: 2 })}L from qty × rate` : undefined} style={amountOff ? { color: 'var(--red)' } : undefined}>
-                      {amountOff ? `${amount.toLocaleString('en-IN', { maximumFractionDigits: 2 })} ⚠` : amount.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
-                    </span>,
                     <span key="o" className="num">{pctText(qty, orderedQty)}</span>,
                     <Chip key="s" tone={STATUS_TONE[status] ?? 'mute'}>{status}</Chip>,
                     <span key="edit" className="flex items-center justify-end gap-2">
