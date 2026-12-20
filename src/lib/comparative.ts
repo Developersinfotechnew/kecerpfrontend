@@ -416,6 +416,14 @@ export function commStats(v: RfqView, boqByRef: Map<string, RecordRow>): Map<str
   return out;
 }
 
+/** Return the L1 supplier name (rank 1) from the stats map, or undefined. */
+export function l1Of(stats: Map<string, SupplierStats>): string | undefined {
+  for (const [name, s] of stats.entries()) {
+    if (s.rank === 1) return name;
+  }
+  return undefined;
+}
+
 /** Sum of awarded items (qty × rate of the awarded supplier). */
 export function awardedTotal(v: RfqView, awards: Map<string, string>): number {
   let t = 0;
