@@ -596,32 +596,31 @@ export default function EpcBoqIndentPage() {
     const rfqRow = rfqs.find((r) => r.ref === rfqRef);
     const dueDate = String(rfqRow?.data.dueDate ?? '');
     try {
-      const po = await records.create('purchase_orders', {
-        data: {
-          vendor,
-          item,
-          qty,
-          serviceLine: 'EPC',
-          discipline: 'Process',
-          value: valueInL,
-          paymentTerms: String(q.data.paymentTerms ?? ''),
-          gstPct: 0,
-          freight: 0,
-          deliveryDate: dueDate ? addDaysIso(dueDate, Number(q.data.deliveryDays ?? 0)) : '',
-          promised: dueDate ? addDaysIso(dueDate, Number(q.data.deliveryDays ?? 0)) : '',
-          status: 'Draft',
-          prRef: String(q.data.rfqRef ?? ''),
-          rfqRef,
-          deliverySite: String(rfqRow?.data.deliverySite ?? ''),
-          terms: String(rfqRow?.data.rfqTerms ?? 'Standard list'),
-        },
-      });
-      await records.update('rfq_quotes', q.id, { data: { status: 'Accepted' } });
-      const rfqRow = rfqs.find((r) => r.ref === rfqRef);
-      if (rfqRow) await records.update('rfq_registers', rfqRow.id, { data: { status: 'PO placed' } });
-      void reloadRfqs();
-      void reloadPos();
-      toast(`PO ${po.ref} created for ${vendor}.`, 'ok', 8000);
+        const po = await records.create('purchase_orders', {
+          data: {
+            vendor,
+            item,
+            qty,
+            serviceLine: 'EPC',
+            discipline: 'Process',
+            value: valueInL,
+            paymentTerms: String(q.data.paymentTerms ?? ''),
+            gstPct: 0,
+            freight: 0,
+            deliveryDate: dueDate ? addDaysIso(dueDate, Number(q.data.deliveryDays ?? 0)) : '',
+            promised: dueDate ? addDaysIso(dueDate, Number(q.data.deliveryDays ?? 0)) : '',
+            status: 'Draft',
+            prRef: String(q.data.rfqRef ?? ''),
+            rfqRef,
+            deliverySite: String(rfqRow?.data.deliverySite ?? ''),
+            terms: String(rfqRow?.data.rfqTerms ?? 'Standard list'),
+          },
+        });
+        await records.update('rfq_quotes', q.id, { data: { status: 'Accepted' } });
+        if (rfqRow) await records.update('rfq_registers', rfqRow.id, { data: { status: 'PO placed' } });
+        void reloadRfqs();
+        void reloadPos();
+        toast(`PO ${po.ref} created for ${vendor}.`, 'ok', 8000);
     } catch (err) {
       toast(err instanceof Error ? err.message : 'Could not create PO', 'warn');
     }
