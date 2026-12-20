@@ -1041,7 +1041,11 @@ export default function EpcBoqIndentPage() {
               loading={poLoading}
               error={poError}
               onReload={() => void reloadPos()}
-              onCreateFromAwards={createPoFromAward}
+              onCreateFromAwards={async () => {
+                const row = quotes.find((q) => ['Accepted', 'Awarded'].includes(String(q.data.status ?? '')));
+                if (row) await createPoFromAward(row);
+                else toast('No accepted/awarded quotes found.', 'warn');
+              }}
               onCreateManual={createPoManual}
               onDelete={(r) => void removePo(r)}
               onStatus={(r, s) => void updatePoStatus(r, s)}
@@ -1055,7 +1059,6 @@ export default function EpcBoqIndentPage() {
               boq={boq}
               indented={indented}
               onOpenRfq={() => setTab('rfq')}
-              onCreatePoFromQuote={createPoFromAward}
             />
           ) : null}
 
@@ -1959,7 +1962,6 @@ function RfqTab({
   quoteBusy: boolean;
   setQuoteBusy: (v: boolean) => void;
   vendorMasters: RecordRow[];
-  onCreatePoFromQuote?: (q: RecordRow) => void;
 }) {
   const boqByRef = useMemo(() => {
     const m = new Map<string, RecordRow>();
@@ -2596,7 +2598,7 @@ function QuoteFields({
             } else {
               // Fallback: names from RFQ invite lists.
               allRfqs.forEach((r) => {
-                (r.data.suppliers ?? []).forEach((s: any) => {
+                (Array.isArray(r.data.suppliers) ? r.data.suppliers : []).forEach((s) => {
                   const n = typeof s === 'string' ? s.trim() : String(s?.s ?? s?.name ?? '').trim();
                   if (n) names.add(n);
                 });

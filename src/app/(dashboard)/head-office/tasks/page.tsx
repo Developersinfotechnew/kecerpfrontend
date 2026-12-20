@@ -11,6 +11,7 @@ import {
   type HoTask,
   type HoTaskCategory,
   type HoTaskStatus,
+  type HoTaskSummary,
   type HoTaskUserOption,
   type ProjectOption,
 } from '@/lib/services';

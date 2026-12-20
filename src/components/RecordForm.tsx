@@ -1081,7 +1081,7 @@ function TableRow({ index, row, columns, onCell, onRemove, specs, planner, onInj
           return (
             <span key={c} style={{ display: 'block' }}>
               <input list={`dl-${index}-${c}`} value={rawVal} onChange={(e) => onCell(c, e.target.value)} placeholder={missing ? 'Save a plan first' : 'Pick...'} className="w-full rounded px-1.5 py-1 text-[12px]" style={{ border: '1px solid var(--line)', background: 'var(--panel)', maxWidth: 'min(320px, 30vw)', overflow: 'hidden', textOverflow: 'ellipsis' }} />
-              <datalist id={`dl-${index}-${c}`}>{kids.map((o) => <option key={o} value={o} />)}</datalist>
+              <datalist id={`dl-${index}-${c}`}>{kids?.map((o) => <option key={o} value={o} />)}</datalist>
             </span>
           );
         }

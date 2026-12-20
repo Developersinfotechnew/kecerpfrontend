@@ -24,6 +24,7 @@ import {
   techState,
   viewOf,
   type ClearCheck,
+  eligible,
   type CstCriterion,
   type RfqView,
   type SupplierStats,
@@ -212,10 +213,10 @@ export function CmpTab({
     }
   }
 
-  const _loadTimer = useRef<ReturnType<typeof setTimeout>>();
+  const _loadTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const debounceLoad = useCallback(() => {
-    if (_loadTimer.current) clearTimeout(_loadTimer.current);
-    _loadTimer.current = setTimeout(() => { _loadTimer.current = undefined; load(); }, 300);
+    if (_loadTimer.current != null) clearTimeout(_loadTimer.current);
+    _loadTimer.current = setTimeout(() => { _loadTimer.current = null; load(); }, 300);
   }, [load]);
 
   function onCstField(key: string, value: string | boolean): void {
