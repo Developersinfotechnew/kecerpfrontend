@@ -1313,7 +1313,7 @@ function Overview({
                 {
                   label: 'Balance value',
                   value: `₹${inr(boqValue - indentedValue)}`,
-                  tone: boqValue - indentedValue < 0 ? 'bad' : undefined,
+                  tone: boqValue - indentedValue < 0 ? ('bad' as const) : undefined,
                 },
               ]
             : []),
