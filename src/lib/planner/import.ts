@@ -19,11 +19,18 @@ export interface ImportResult {
   projStart: string | null;
 }
 
+/**
+ * Normalise a WBS task number for lookup: drop segment padding
+ * (leading zeros, "01" -> "1") and a float-display tail ("9.0" -> "9").
+ * Trailing zeros inside a segment are SIGNIFICANT — WBS "10", "20",
+ * "10.01" must not collapse onto "1", "2", "1.1", or the sub-rows of
+ * phase 10 get grafted onto phase 1's node on import.
+ */
 const cleanNum = (s: string): string =>
   s
     .split('.')
     .map((seg) => {
-      const trimmed = seg.replace(/0+$/, '');
+      const trimmed = seg.replace(/^0+/, '');
       return trimmed === '' ? '0' : trimmed;
     })
     .join('.')
