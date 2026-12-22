@@ -760,7 +760,7 @@ export default function EpcBoqIndentPage() {
         {
           title: 'Bill of Quantities',
           head: ['Sl', 'Item no', 'Description', 'Unit', 'Qty', ...(money ? ['Rate', 'Amount'] : [])],
-          aligns: ['left', 'left', 'left', 'left', 'right', ...(money ? ['right', 'right'] : [])],
+          aligns: ['left', 'left', 'left', 'left', 'right', ...(money ? ['right' as const, 'right' as const] : [])],
           rows: boq.map((b, i) => {
             const r = rowRate(b);
             const q = Number(b.data.quantity) || 0;
@@ -806,7 +806,7 @@ export default function EpcBoqIndentPage() {
         {
           title: 'Item lines',
           head: ['Sl', 'Item no', 'Description', 'Unit', 'BOQ qty', 'Indent qty', ...(money ? ['Est. amount'] : [])],
-          aligns: ['left', 'left', 'left', 'left', 'right', 'right', ...(money ? ['right'] : [])],
+          aligns: ['left', 'left', 'left', 'left', 'right', 'right', ...(money ? ['right' as const] : [])],
           rows: lines.map((l, i) => {
             const b = boq.find((x) => x.ref === l.boqRef);
             const q = Number(b?.data.quantity ?? 0);
