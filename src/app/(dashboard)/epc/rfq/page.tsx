@@ -130,6 +130,9 @@ export default function EpcRfqPage() {
   /* BOQ + indents feed the shared form's item table and its balance column. */
   const [boq, setBoq] = useState<RecordRow[]>([]);
   const [indents, setIndents] = useState<RecordRow[]>([]);
+  /* Vendor master: the New RFQ form's invite picker draws its options from
+     this register, so vendors are picked, not typed. */
+  const [vendorMasters, setVendorMasters] = useState<RecordRow[]>([]);
 
   const indented = useMemo(() => {
     const byRef = new Map<string, number>();
@@ -211,6 +214,14 @@ export default function EpcRfqPage() {
     } catch {
       setBoq([]);
       setIndents([]);
+    }
+    // Vendor master feeds the RFQ form's invite picker. A failed read must
+    // not blank the RFQ list: the picker degrades to its number input.
+    try {
+      const vPage = await records.list('vendor_master', { limit: 500 });
+      setVendorMasters(vPage.items);
+    } catch {
+      setVendorMasters([]);
     }
     if (failed.length > 0) setError(failed.join(' · '));
     setLoading(false);
@@ -841,6 +852,7 @@ export default function EpcRfqPage() {
                     rfqTerms={rfqTerms} setRfqTerms={setRfqTerms}
                     sourceNote={rfqPrRef ? `Source: indent ${rfqPrRef}` : 'Source: BOQ balances'}
                     indents={indents}
+                    vendorMasters={vendorMasters}
                   />
                   {rfqErr ? (
                     <p className="mt-2 mb-0 text-[12.5px]" role="alert" style={{ color: 'var(--danger)' }}>{rfqErr}</p>

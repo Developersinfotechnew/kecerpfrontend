@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 
-import { fmtDay, inr, qtyf } from '@/components/IndentDialog';
+import { fmtDay, inr, qtyf, useMoney } from '@/components/IndentDialog';
 import { Button, Chip, Notice, Panel, type ChipTone } from '@/components/ui';
 import { toast } from '@/components/toast';
 import {
@@ -136,6 +136,7 @@ export function CmpTab({
   const { can } = useSession();
   const mayCreate = can('procurement:create');
   const mayBoq = can('boq:update');
+  const money = useMoney();
 
   const [csts, setCsts] = useState<RecordRow[]>([]);
   const [awards, setAwards] = useState<RecordRow[]>([]);
@@ -635,31 +636,39 @@ export function CmpTab({
     const terms = view.terms;
     const head = [
       'Sl', 'Item no', 'Description', 'Unit', 'Qty',
-      ...Q.flatMap((s) => [`${s} (₹/unit)`, `${s} amount`]),
-      'Lowest', 'Awarded to',
+      ...(money ? [
+        ...Q.flatMap((s) => [`${s} (₹/unit)`, `${s} amount`]),
+        'Lowest',
+      ] : []),
+      'Awarded to',
     ];
     const SUPPLIER_COL_ALIGNS: Array<'left' | 'right'> = ['right', 'right'];
     const aligns: Array<'left' | 'right'> = [
       'left', 'left', 'left', 'left', 'right',
-      ...Q.flatMap(() => SUPPLIER_COL_ALIGNS),
-      'right', 'left',
+      ...(money ? [...Q.flatMap(() => SUPPLIER_COL_ALIGNS), 'right' as const] : []),
+      'left',
     ];
     const lineRows = view.lines.map((l, i) => {
       const b = boqByRef.get(l.boqRef);
       const lo = lowestOf(view, l.boqRef, true);
       const row: string[] = [String(i + 1), l.boqRef, b ? String(b.data.description ?? '') : l.boqRef, b ? String(b.data.unit ?? '') : '', String(l.qty)];
-      for (const s of Q) {
-        const v = qrate(view, s, l.boqRef);
-        row.push(v > 0 ? inr(v) : '-', v > 0 ? inr(v * l.qty) : '-');
+      if (money) {
+        for (const s of Q) {
+          const v = qrate(view, s, l.boqRef);
+          row.push(v > 0 ? inr(v) : '-', v > 0 ? inr(v * l.qty) : '-');
+        }
+        row.push(lo ? inr(lo.rate) : '-');
       }
-      row.push(lo ? inr(lo.rate) : '-', viewAwards.get(l.boqRef) ?? '');
+      row.push(viewAwards.get(l.boqRef) ?? '');
       return row;
     });
-    const tail = 5 + Q.length * 2 + 2;
+    const tail = head.length;
     const pad = (row: string[]): string[] => {
       while (row.length < tail) row.push('');
       return row;
     };
+    const supplierCells = (fn: (s: string) => string): string[] =>
+      Q.flatMap((s) => [fn(s), '']);
     openPrintReport({
       title: 'Commercial Comparative Statement',
       sub: `${String(rfq.data.item ?? rfq.ref)} — ${String(rfq.data.remarks ?? '')}`,
@@ -671,15 +680,17 @@ export function CmpTab({
           aligns,
           rows: [
             ...lineRows,
-            pad(['', 'Basic total (₹)', '', '', '', ...Q.flatMap((s) => [inr(stats.get(s)?.basic ?? 0), ''])]),
-            pad(['', 'GST', '', '', '', ...Q.flatMap((s) => [`${terms.get(s)?.gst ?? ''}%`, ''])]),
-            pad(['', 'Freight & other (₹)', '', '', '', ...Q.flatMap((s) => [inr(Number(terms.get(s)?.freight) || 0), ''])]),
-            pad(['', 'Landed total (₹)', '', '', '', ...Q.flatMap((s) => [inr(stats.get(s)?.landed ?? 0), ''])]),
-            pad(['', 'Rank', '', '', '', ...Q.flatMap((s) => [stats.get(s)?.rank ? `L${stats.get(s)?.rank}` : 'Partial', ''])]),
+            ...(money ? [
+              pad(['', 'Basic total (₹)', '', '', '', ...supplierCells((s) => inr(stats.get(s)?.basic ?? 0))]),
+              pad(['', 'GST', '', '', '', ...supplierCells((s) => `${terms.get(s)?.gst ?? ''}%`)]),
+              pad(['', 'Freight & other (₹)', '', '', '', ...supplierCells((s) => inr(Number(terms.get(s)?.freight) || 0))]),
+              pad(['', 'Landed total (₹)', '', '', '', ...supplierCells((s) => inr(stats.get(s)?.landed ?? 0))]),
+              pad(['', 'Rank', '', '', '', ...supplierCells((s) => (stats.get(s)?.rank ? `L${stats.get(s)?.rank}` : 'Partial'))]),
+            ] : []),
           ],
         },
       ],
-      notes: `Total of awarded items: ${inr(Math.round(awardedTotal(view, viewAwards) * 100) / 100)}`,
+      notes: money ? `Total of awarded items: ${inr(Math.round(awardedTotal(view, viewAwards) * 100) / 100)}` : '',
       signatures: ['Prepared by', 'Checked by', 'Purchase manager', 'Approved by'],
     });
   }
@@ -723,9 +734,10 @@ export function CmpTab({
     const Q = [...stats.keys()];
     const terms = view.terms;
     const head = [
-      'Sl', 'Item No', 'Description', 'Unit', 'Qty', 'BOQ Rate',
-      ...Q.flatMap((s) => [`${s} Rate`, `${s} Amount`]),
-      'Lowest Rate', 'Awarded To', 'Awarded Amount',
+      'Sl', 'Item No', 'Description', 'Unit', 'Qty',
+      ...(money ? ['BOQ Rate', ...Q.flatMap((s) => [`${s} Rate`, `${s} Amount`]), 'Lowest Rate'] : []),
+      'Awarded To',
+      ...(money ? ['Awarded Amount'] : []),
     ];
     const rows: (string | number)[][] = [
       [String(rfq.data.item ?? rfq.ref)],
@@ -741,21 +753,29 @@ export function CmpTab({
         b ? String(b.data.description ?? '') : '',
         b ? String(b.data.unit ?? '') : '',
         l.qty,
-        b ? lineRate(b) : '',
       ];
-      for (const s of Q) {
-        const v = qrate(view, s, l.boqRef);
-        row.push(v > 0 ? v : '', v > 0 ? Math.round(v * l.qty * 100) / 100 : '');
+      if (money) {
+        row.push(b ? lineRate(b) : '');
+        for (const s of Q) {
+          const v = qrate(view, s, l.boqRef);
+          row.push(v > 0 ? v : '', v > 0 ? Math.round(v * l.qty * 100) / 100 : '');
+        }
+        row.push(lo ? lo.rate : '');
       }
-      row.push(lo ? lo.rate : '', aw, aw ? Math.round(qrate(view, aw, l.boqRef) * l.qty * 100) / 100 : '');
+      row.push(aw);
+      if (money) row.push(aw ? Math.round(qrate(view, aw, l.boqRef) * l.qty * 100) / 100 : '');
       rows.push(row);
     });
-    rows.push(['', 'Basic total', '', '', '', '', ...Q.flatMap((s) => [stats.get(s)?.basic ?? 0, '']), '', '', '']);
-    rows.push(['', 'GST %', '', '', '', '', ...Q.flatMap((s) => [Number(terms.get(s)?.gst) || 0, '']), '', '', '']);
-    rows.push(['', 'Freight', '', '', '', '', ...Q.flatMap((s) => [Number(terms.get(s)?.freight) || 0, '']), '', '', '']);
-    rows.push(['', 'Landed total', '', '', '', '', ...Q.flatMap((s) => [Math.round((stats.get(s)?.landed ?? 0) * 100) / 100, '']), '', '', '']);
-    rows.push(['', 'Rank', '', '', '', '', ...Q.flatMap((s) => [stats.get(s)?.rank ? `L${stats.get(s)?.rank}` : 'Partial', '']), '', '', '']);
-    rows.push(['', 'Total of awarded items', '', '', '', '', '', '', '', Math.round(awardedTotal(view, viewAwards) * 100) / 100]);
+    if (money) {
+      const supplierCells = (fn: (s: string) => string | number): (string | number)[] =>
+        Q.flatMap((s) => [fn(s), '']);
+      rows.push(['', 'Basic total', '', '', '', '', ...supplierCells((s) => stats.get(s)?.basic ?? 0), '', '', '']);
+      rows.push(['', 'GST %', '', '', '', '', ...supplierCells((s) => Number(terms.get(s)?.gst) || 0), '', '', '']);
+      rows.push(['', 'Freight', '', '', '', '', ...supplierCells((s) => Number(terms.get(s)?.freight) || 0), '', '', '']);
+      rows.push(['', 'Landed total', '', '', '', '', ...supplierCells((s) => Math.round((stats.get(s)?.landed ?? 0) * 100) / 100), '', '', '']);
+      rows.push(['', 'Rank', '', '', '', '', ...supplierCells((s) => (stats.get(s)?.rank ? `L${stats.get(s)?.rank}` : 'Partial')), '', '', '']);
+      rows.push(['', 'Total of awarded items', '', '', '', '', '', '', '', Math.round(awardedTotal(view, viewAwards) * 100) / 100]);
+    }
     downloadCsv(`Commercial-${String(rfq.data.item ?? rfq.ref)}.csv`, rows);
   }
 
@@ -800,6 +820,7 @@ export function CmpTab({
     onUpdateBoq: () => void updateBoqRates(),
     onTerm: (s: string, k: 'pay' | 'days' | 'valid' | 'gst' | 'freight', v: string) => void setTerm(s, k, v),
     onOpenRfq,
+    money,
     onPrintTcs: printTcs,
     onPrintCcs: printCcs,
     onCsvTcs: exportTcsCsv,
@@ -928,6 +949,8 @@ interface Ctx {
   onUpdateBoq: () => void;
   onTerm: (s: string, key: 'pay' | 'days' | 'valid' | 'gst' | 'freight', value: string) => void;
   onOpenRfq?: () => void;
+  /** Execution lens: money cells stay hidden (rates, amounts, totals). */
+  money: boolean;
   onPrintTcs: () => void;
   onPrintCcs: () => void;
   onCsvTcs: () => void;
@@ -1300,23 +1323,24 @@ function TechView({ ctx }: { ctx: Ctx }) {
 function CommView({ ctx }: { ctx: Ctx }) {
   const view = ctx.view;
   if (!view) return null;
+  const money = ctx.money;
   const Q = [...ctx.stats.keys()];
   const terms = view.terms;
   const l1 = l1Of(ctx.stats);
   const outside = view.sups.filter((s) => !Q.includes(s));
 
   const fixedRows: Array<{ label: string; fn: (s: string) => string; bold?: boolean }> = [
-    { label: 'Basic total', fn: (s) => inr(ctx.stats.get(s)?.basic ?? 0) },
-    {
+    ...(money ? [{ label: 'Basic total', fn: (s: string) => inr(ctx.stats.get(s)?.basic ?? 0) }] : []),
+    ...(money ? [{
       label: 'Against BOQ rate',
-      fn: (s) => {
+      fn: (s: string) => {
         const x = ctx.stats.get(s);
         if (!x || x.boqBase <= 0) return '—';
         return `${x.vsBoqPct > 0 ? '+' : ''}${x.vsBoqPct.toFixed(1)}%`;
       },
-    },
-    { label: 'GST amount', fn: (s) => inr(ctx.stats.get(s)?.gstAmt ?? 0) },
-    { label: 'Landed total', fn: (s) => inr(ctx.stats.get(s)?.landed ?? 0), bold: true },
+    }] : []),
+    ...(money ? [{ label: 'GST amount', fn: (s: string) => inr(ctx.stats.get(s)?.gstAmt ?? 0) }] : []),
+    ...(money ? [{ label: 'Landed total', fn: (s: string) => inr(ctx.stats.get(s)?.landed ?? 0), bold: true }] : []),
     { label: 'Rank', fn: (s) => (ctx.stats.get(s)?.rank ? `L${ctx.stats.get(s)?.rank}` : 'Partial quote') },
   ];
 
@@ -1325,20 +1349,25 @@ function CommView({ ctx }: { ctx: Ctx }) {
     { label: 'Delivery (days)', key: 'days' },
     { label: 'Validity (days)', key: 'valid' },
     { label: 'GST (%)', key: 'gst' },
-    { label: 'Freight & other (₹)', key: 'freight' },
+    ...(money ? [{ label: 'Freight & other (₹)', key: 'freight' as const }] : []),
   ];
 
   return (
     <Panel title="Commercial comparison" bodyless>
       <div className="flex flex-wrap items-center gap-2 p-3">
-        <Button variant="small" onClick={() => ctx.onAwardAll('lowest')}>Award lowest per item</Button>
-        <Button variant="small" onClick={ctx.onAwardL1}>Award all to L1{l1 ? ` (${l1})` : ''}</Button>
-        <Button variant="small" onClick={ctx.onCreatePos}>Create POs from awards</Button>
-        <Button variant="small" onClick={ctx.onUpdateBoq}>Update BOQ rates from awards</Button>
+        {money ? (
+          <>
+            <Button variant="small" onClick={() => ctx.onAwardAll('lowest')}>Award lowest per item</Button>
+            <Button variant="small" onClick={ctx.onAwardL1}>Award all to L1{l1 ? ` (${l1})` : ''}</Button>
+            <Button variant="small" onClick={ctx.onCreatePos}>Create POs from awards</Button>
+            <Button variant="small" onClick={ctx.onUpdateBoq}>Update BOQ rates from awards</Button>
+          </>
+        ) : null}
         <span className="text-[12px]" style={{ color: 'var(--muted)' }}>
           Compared on {Q.length} qualified supplier{Q.length === 1 ? '' : 's'}.
           {outside.length > 0 ? ` Not compared (disqualified): ${outside.join(', ')}.` : ''}
-          {l1 ? ` L1: ${l1}.` : ''} Total of awarded items: {inr(Math.round(awardedTotal(view, ctx.viewAwards) * 100) / 100)}.
+          {l1 ? ` L1: ${l1}.` : ''}
+          {money ? ` Total of awarded items: ${inr(Math.round(awardedTotal(view, ctx.viewAwards) * 100) / 100)}.` : ''}
         </span>
       </div>
       <div className="overflow-x-auto p-3 pt-0">
@@ -1349,13 +1378,13 @@ function CommView({ ctx }: { ctx: Ctx }) {
               <th className="px-2 py-1 text-left" style={{ ...TH, minWidth: 200 }}>Description</th>
               <th className="px-2 py-1 text-left" style={TH}>Unit</th>
               <th className="px-2 py-1 text-right" style={TH}>Qty</th>
-              <th className="px-2 py-1 text-right" style={TH}>BOQ rate</th>
-              {Q.map((s) => (
+              {money ? <th className="px-2 py-1 text-right" style={TH}>BOQ rate</th> : null}
+              {money ? Q.map((s) => (
                 <th key={s} className="num px-2 py-1 text-right" style={TH}>{s}</th>
-              ))}
-              <th className="px-2 py-1 text-right" style={TH}>Lowest</th>
+              )) : null}
+              {money ? <th className="px-2 py-1 text-right" style={TH}>Lowest</th> : null}
               <th className="px-2 py-1 text-left" style={TH}>Award to</th>
-              <th className="px-2 py-1 text-right" style={TH}>Awarded amount</th>
+              {money ? <th className="px-2 py-1 text-right" style={TH}>Awarded amount</th> : null}
             </tr>
           </thead>
           <tbody>
@@ -1369,8 +1398,8 @@ function CommView({ ctx }: { ctx: Ctx }) {
                   <td className="px-2 py-1" style={CELL_BORDER}>{b ? String(b.data.description ?? '') : l.boqRef}</td>
                   <td className="px-2 py-1" style={CELL_BORDER}>{b ? String(b.data.unit ?? '') : ''}</td>
                   <td className="num px-2 py-1 text-right" style={CELL_BORDER}>{qtyf(l.qty)}</td>
-                  <td className="num px-2 py-1 text-right" style={CELL_BORDER}>{b ? inr(lineRate(b)) : '—'}</td>
-                  {Q.map((s) => {
+                  {money ? <td className="num px-2 py-1 text-right" style={CELL_BORDER}>{b ? inr(lineRate(b)) : '—'}</td> : null}
+                  {money ? Q.map((s) => {
                     const v = qrate(view, s, l.boqRef);
                     const isLo = lo !== null && v === lo.rate && v > 0;
                     return (
@@ -1387,8 +1416,8 @@ function CommView({ ctx }: { ctx: Ctx }) {
                         {v > 0 ? inr(v) : '—'}
                       </td>
                     );
-                  })}
-                  <td className="num px-2 py-1 text-right font-semibold" style={CELL_BORDER}>{lo ? inr(lo.rate) : '—'}</td>
+                  }) : null}
+                  {money ? <td className="num px-2 py-1 text-right font-semibold" style={CELL_BORDER}>{lo ? inr(lo.rate) : '—'}</td> : null}
                   <td className="px-2 py-1" style={CELL_BORDER}>
                     <select
                       className="w-[150px] rounded px-1.5 py-1 text-[12.5px] outline-none"
@@ -1402,9 +1431,11 @@ function CommView({ ctx }: { ctx: Ctx }) {
                       ))}
                     </select>
                   </td>
-                  <td className="num px-2 py-1 text-right" style={CELL_BORDER}>
-                    {sid ? inr(qrate(view, sid, l.boqRef) * l.qty) : ''}
-                  </td>
+                  {money ? (
+                    <td className="num px-2 py-1 text-right" style={CELL_BORDER}>
+                      {sid ? inr(qrate(view, sid, l.boqRef) * l.qty) : ''}
+                    </td>
+                  ) : null}
                 </tr>
               );
             })}
@@ -1412,19 +1443,19 @@ function CommView({ ctx }: { ctx: Ctx }) {
           <tfoot style={{ background: 'var(--panel-2)' }}>
             {fixedRows.map((fr) => (
               <tr key={fr.label}>
-                <td colSpan={5} className="num px-2 py-1 text-right font-semibold" style={CELL_BORDER}>{fr.label}</td>
-                {Q.map((s) => (
+                <td colSpan={money ? 5 : 3} className="num px-2 py-1 text-right font-semibold" style={CELL_BORDER}>{fr.label}</td>
+                {money ? Q.map((s) => (
                   <td key={s} className="num px-2 py-1 text-right" style={{ ...CELL_BORDER, fontWeight: fr.bold ? 700 : undefined }}>
                     {fr.fn(s)}
                   </td>
-                ))}
-                <td colSpan={3} style={CELL_BORDER} />
+                )) : null}
+                <td colSpan={money ? 3 : 1} style={CELL_BORDER} />
               </tr>
             ))}
             {termRowsDef.map((tr) => (
               <tr key={tr.key}>
-                <td colSpan={5} className="num px-2 py-1 text-right" style={CELL_BORDER}>{tr.label}</td>
-                {Q.map((s) => (
+                <td colSpan={money ? 5 : 3} className="num px-2 py-1 text-right" style={CELL_BORDER}>{tr.label}</td>
+                {money ? Q.map((s) => (
                   <td key={s} className="px-2 py-1 text-right" style={CELL_BORDER}>
                     <input
                       inputMode="decimal"
@@ -1435,8 +1466,8 @@ function CommView({ ctx }: { ctx: Ctx }) {
                       onBlur={(e) => ctx.onTerm(s, tr.key, e.target.value)}
                     />
                   </td>
-                ))}
-                <td colSpan={3} style={CELL_BORDER} />
+                )) : null}
+                <td colSpan={money ? 3 : 2} style={CELL_BORDER} />
               </tr>
             ))}
           </tfoot>

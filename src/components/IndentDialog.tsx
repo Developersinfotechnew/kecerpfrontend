@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useRef, useState, type CSSProperties } from 'react';
+import { createContext, useContext, useEffect, useRef, useState, type CSSProperties } from 'react';
 
 import { Button } from '@/components/ui';
 import { hasBidQty, isLumpSum, lineRate, lineUnits } from '@/lib/boq-price';
@@ -60,6 +60,16 @@ export const inr = (n: number): string =>
 
 /** Whole-number Indian grouping, for quantities. */
 export const qtyf = (n: number): string => (n || 0).toLocaleString('en-IN');
+
+/**
+ * BOQ Indent Desk lens: the Execution desk hides every money surface
+ * (rates, amounts, values, totals); the Commercial desk shows them. One
+ * flag, consumed at each money cell — defaulting to visible so screens that
+ * render without a provider (the purchase & procurement screen, the RFQ
+ * module, the comparative screen) keep their full commercial view.
+ */
+export const MoneyCtx = createContext<boolean>(true);
+export const useMoney = (): boolean => useContext(MoneyCtx);
 
 /** A stored date as 12 Sep 2026, or an em dash when absent. */
 export const fmtDay = (v: unknown): string => {
@@ -127,6 +137,9 @@ export function IndentDialog({
    */
   onSaved: (ref: string) => void | Promise<void>;
 }) {
+  // The BOQ Indent Desk's Execution lens masks every money surface; screens
+  // without the provider keep the full commercial view (context default true).
+  const money = useMoney();
   const inp = 'w-full rounded px-2.5 py-[6px] text-[13px] outline-none';
   const inpStyle: CSSProperties = { border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' };
 
@@ -225,7 +238,9 @@ export function IndentDialog({
       // its amount, so only a line with neither a rate nor an amount lands
       // here.
       if (rateOf(b.ref) <= 0 && !firstErr) {
-        firstErr = `Item ${b.ref}: no rate and no amount, so this line would indent at ₹0. Price it on the BOQ tab first.`;
+        firstErr = money
+          ? `Item ${b.ref}: no rate and no amount, so this line would indent at ₹0. Price it on the BOQ tab first.`
+          : `Item ${b.ref}: the BOQ line has no price yet. Price it on the BOQ tab first.`;
       }
       lines.push({ boqRef: b.ref, qty: n });
     }
@@ -367,7 +382,7 @@ export function IndentDialog({
               style={{ ...inpStyle, flex: 1 }}
             />
             <span className="whitespace-nowrap text-[12px]" style={{ color: 'var(--muted)' }}>
-              {nSel} item{nSel === 1 ? '' : 's'} selected · value ₹{inr(total)}
+              {nSel} item{nSel === 1 ? '' : 's'} selected{money ? ` · value ₹${inr(total)}` : ''}
             </span>
           </div>
 
@@ -375,7 +390,10 @@ export function IndentDialog({
             <table className="w-full border-collapse text-[12.5px]">
               <thead style={{ background: 'var(--panel-2)' }}>
                 <tr>
-                  {['Item no', 'Description', 'Unit', 'BOQ qty', 'Balance', 'Rate', 'Indent qty', 'Amount'].map((h, i) => (
+                  {(money
+                    ? ['Item no', 'Description', 'Unit', 'BOQ qty', 'Balance', 'Rate', 'Indent qty', 'Amount']
+                    : ['Item no', 'Description', 'Unit', 'BOQ qty', 'Balance', 'Indent qty']
+                  ).map((h, i) => (
                     <th
                       key={i}
                       className="px-2 py-1 text-[11px] font-semibold"
@@ -395,7 +413,7 @@ export function IndentDialog({
               <tbody>
                 {shown.length === 0 ? (
                   <tr>
-                    <td colSpan={8} className="px-3 py-6 text-center" style={{ color: 'var(--muted)' }}>
+                    <td colSpan={money ? 8 : 6} className="px-3 py-6 text-center" style={{ color: 'var(--muted)' }}>
                       {boq.length === 0 ? 'Add BOQ items first.' : 'No items match the filter.'}
                     </td>
                   </tr>
@@ -423,6 +441,7 @@ export function IndentDialog({
                         <td className="num px-2 py-1.5 text-right" style={{ border: '1px solid var(--line)', color: isCap && bal < 0 ? 'var(--danger)' : undefined }} title="Balance">
                           {isCap ? qtyf(bal) : '—'}
                         </td>
+                        {money ? (
                         <td
                           className="num px-2 py-1.5 text-right"
                           style={{
@@ -446,6 +465,7 @@ export function IndentDialog({
                         >
                           {rateOf(b.ref) > 0 ? `₹${inr(rateOf(b.ref))}` : 'no rate'}
                         </td>
+                        ) : null}
                         <td className="px-2 py-1.5" style={{ border: '1px solid var(--line)' }}>
                           <input
                             inputMode="decimal"
@@ -461,9 +481,11 @@ export function IndentDialog({
                         </td>
                         {/* Auto amount: indent qty times the BOQ rate. The live
                             total above and the saved est value follow it. */}
+                        {money ? (
                         <td className="num px-2 py-1.5 text-right" style={{ border: '1px solid var(--line)' }}>
                           {Number(v) > 0 ? inr(Number(v) * rateOf(b.ref)) : '—'}
                         </td>
+                        ) : null}
                       </tr>
                     );
                   })
@@ -474,7 +496,10 @@ export function IndentDialog({
 
           <p className="mt-2 min-h-[16px] text-[12.5px]" style={{ color: err ? 'var(--danger)' : 'var(--muted)' }}>
             {err ||
-              'Amounts calculate from the BOQ rate as you type — enter a quantity and the value follows. Quantities are checked against the BOQ balance, so you cannot indent more than was bid. A “lump sum” line has no BOQ qty: it counts as one unit, priced at the whole line amount.'}
+              (money
+                ? 'Amounts calculate from the BOQ rate as you type — enter a quantity and the value follows. Quantities are checked against the BOQ balance, so you cannot indent more than was bid. A “lump sum” line has no BOQ qty: it counts as one unit, priced at the whole line amount.'
+                : 'Quantities are checked against the BOQ balance, so you cannot indent more than was bid. Rates and amounts are not shown in the Execution view — the Commercial view carries them.') ||
+              ''}
           </p>
 
           <div className="mt-2 flex justify-end gap-2">

@@ -1,6 +1,7 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, Suspense, useEffect, useMemo, useRef, useState } from 'react';
+import { useRouter, useSearchParams } from 'next/navigation';
 
 import { RecordForm } from '@/components/RecordForm';
 import { ImportExcelModal } from '@/components/ImportExcelModal';
@@ -8,12 +9,14 @@ import {
   BOQ_KEY,
   IND_KEY,
   IndentDialog,
+  MoneyCtx,
   counts,
   fmtDay,
   inr,
   isoDay,
   linesOf,
   qtyf,
+  useMoney,
 } from '@/components/IndentDialog';
 import { RFQ_DEFAULT_TERMS, RfqFormBody, type RfqSupplierRow, type RfqTermRow } from '@/components/RfqFormBody';
 import { CmpTab } from '@/components/CmpStatement';
@@ -99,6 +102,16 @@ const SAMPLE_SITES = ['Block A', 'Block B', 'Podium level', 'Basement raft', 'Si
 const STATUS_TONE: Record<string, ChipTone> = { Draft: 'mute', Submitted: 'warn', Approved: 'ok', Ordered: 'ok', Rejected: 'bad' };
 const STATUS_WORDS = ['Draft', 'Submitted', 'Approved', 'Ordered', 'Rejected'];
 
+/** The desk's tab keys. ?tab= on the URL is one of these: a sidebar row can
+ *  open the desk directly on a tab (the Execution "Indents / PR" row lands
+ *  on ?lens=execution&tab=pr), so the first paint and LensSync both read it. */
+const DESK_TABS = new Set(['ov', 'boq', 'pr', 'rfq', 'po', 'cmp', 'pt']);
+function tabFromUrl(): 'ov' | 'boq' | 'pr' | 'rfq' | 'po' | 'cmp' | 'pt' {
+  if (typeof window === 'undefined') return 'ov';
+  const t = new URLSearchParams(window.location.search).get('tab');
+  return t && DESK_TABS.has(t) ? (t as 'ov' | 'boq' | 'pr' | 'rfq' | 'po' | 'cmp' | 'pt') : 'ov';
+}
+
 export default function EpcBoqIndentPage() {
   const { can } = useSession();
   const mayCreate = can('boq:create');
@@ -106,7 +119,34 @@ export default function EpcBoqIndentPage() {
   const mayProcCreate = can('procurement:create');
   const mayProcDelete = can('procurement:delete');
 
-  const [tab, setTab] = useState<'ov' | 'boq' | 'pr' | 'rfq' | 'po' | 'cmp' | 'pt'>('ov');
+  const [tab, setTab] = useState<'ov' | 'boq' | 'pr' | 'rfq' | 'po' | 'cmp' | 'pt'>(() => tabFromUrl());
+  /** Execution / Commercial lens: the Execution lens never surfaces money
+   *  (rates, amounts, values); Commercial shows the full desk. The URL is
+   *  the source of truth — the sidebar carries two rows onto one screen
+   *  (Execution group: ?lens=execution, Commercial group: plain path) — so
+   *  LensSync below follows ?lens= and this switcher writes back to it. */
+  // First paint straight from the URL so the Commercial row (plain path)
+  // never flashes the masked view; LensSync then tracks sidebar navigations.
+  const [mode, setMode] = useState<'execution' | 'commercial'>(() =>
+    typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('lens') === 'execution'
+      ? 'execution'
+      : 'commercial',
+  );
+  const money = mode === 'commercial';
+  const router = useRouter();
+
+  /** The two sidebar rows share this one route. The switcher writes the
+   *  lens back to the URL so the sidebar highlight, the link and a refresh
+   *  all agree; LensSync reads it back when a sidebar row is clicked. */
+  function switchMode(k: 'execution' | 'commercial'): void {
+    setMode(k);
+    // Keep the operator on their current tab: the URL carries ?tab= too, so
+    // a lens switch is a lens switch, not a jump back to the Overview.
+    const qs = new URLSearchParams(window.location.search);
+    const tabQs = qs.get('tab') ? `&tab=${qs.get('tab')}` : '';
+    router.replace(k === 'execution' ? `/epc/boq-indent?lens=execution${tabQs}` : `/epc/boq-indent${tabQs}`, { scroll: false });
+  }
+
   const [boqType, setBoqType] = useState<RecordType | null>(null);
   const [boq, setBoq] = useState<RecordRow[]>([]);
   const [indents, setIndents] = useState<RecordRow[]>([]);
@@ -631,7 +671,8 @@ export default function EpcBoqIndentPage() {
     if (!vendor?.trim()) return;
     const item = prompt('Item / description:');
     if (!item?.trim()) return;
-    const valStr = prompt('PO value (₹L):');
+    // PO value is a money field — the Execution lens does not surface it.
+    const valStr = money ? prompt('PO value (₹L):') : undefined;
     const value = valStr ? Number(valStr) : 0;
     records
       .create('purchase_orders', {
@@ -714,30 +755,30 @@ export default function EpcBoqIndentPage() {
     openPrintReport({
       title: 'Bill of Quantities',
       sub: 'BOQ schedule',
-      meta: [`BOQ value: ${inr(boqValue)}`],
+      meta: money ? [`BOQ value: ${inr(boqValue)}`] : [],
       tables: [
         {
           title: 'Bill of Quantities',
-          head: ['Sl', 'Item no', 'Description', 'Unit', 'Qty', 'Rate', 'Amount'],
-          aligns: ['left', 'left', 'left', 'left', 'right', 'right', 'right'],
+          head: ['Sl', 'Item no', 'Description', 'Unit', 'Qty', ...(money ? ['Rate', 'Amount'] : [])],
+          aligns: ['left', 'left', 'left', 'left', 'right', ...(money ? ['right', 'right'] : [])],
           rows: boq.map((b, i) => {
             const r = rowRate(b);
             const q = Number(b.data.quantity) || 0;
             // A lump-sum line prints as one unit at the whole amount, so the
             // paper reads the same money the screen does.
-            return [
+            const base: (string | number)[] = [
               String(i + 1),
               b.ref,
               String(b.data.description ?? ''),
               String(b.data.unit ?? ''),
               q > 0 ? qtyf(q) : isLumpSum(b) ? '1 (lump sum)' : '—',
-              inr(r),
-              inr(lineAmount(b)),
             ];
+            // Money columns (Rate, Amount) are dropped in the Execution lens.
+            return money ? [...base, inr(r), inr(lineAmount(b))] : base;
           }),
         },
       ],
-      notes: `Total: ${inr(boqValue)}`,
+      notes: money ? `Total: ${inr(boqValue)}` : '',
       signatures: ['Prepared by', 'Checked by', 'Approved by'],
     });
   }
@@ -764,46 +805,40 @@ export default function EpcBoqIndentPage() {
       tables: [
         {
           title: 'Item lines',
-          head: ['Sl', 'Item no', 'Description', 'Unit', 'BOQ qty', 'Indent qty', 'Est. amount'],
-          aligns: ['left', 'left', 'left', 'left', 'right', 'right', 'right'],
+          head: ['Sl', 'Item no', 'Description', 'Unit', 'BOQ qty', 'Indent qty', ...(money ? ['Est. amount'] : [])],
+          aligns: ['left', 'left', 'left', 'left', 'right', 'right', ...(money ? ['right'] : [])],
           rows: lines.map((l, i) => {
             const b = boq.find((x) => x.ref === l.boqRef);
             const q = Number(b?.data.quantity ?? 0);
-            return [
+            const base: (string | number)[] = [
               String(i + 1),
               l.boqRef,
               String(b?.data.description ?? l.boqRef),
               String(b?.data.unit ?? ''),
               q > 0 ? qtyf(q) : isLumpSum(b) ? 'lump sum' : '—',
               qtyf(l.qty),
-              inr(l.qty * rateOfRef(l.boqRef)),
             ];
+            return money ? [...base, inr(l.qty * rateOfRef(l.boqRef))] : base;
           }),
         },
       ],
       notes:
-        `Estimated total: ${inr(total)}` + (p.data.remarks ? `  ·  Remarks: ${String(p.data.remarks)}` : ''),
+        (money ? `Estimated total: ${inr(total)}  ` : '') + (p.data.remarks ? `Remarks: ${String(p.data.remarks)}` : ''),
       signatures: ['Site engineer', 'Project manager', 'Purchase dept.', 'Approved by'],
     });
   }
 
   function exportCsvBoq(): void {
-    const head = ['Item No', 'Description', 'Unit', 'Qty', 'Rate', 'Amount', 'Indented', 'Balance'];
+    // The Execution lens drops the money columns (Rate, Amount) from the sheet.
+    const head = ['Item No', 'Description', 'Unit', 'Qty', ...(money ? ['Rate', 'Amount'] : []), 'Indented', 'Balance'];
     const rows = boq.map((b) => {
       // Same basis as the BOQ tab: a lump-sum line carries one unit, so the
       // export's Qty/Balance columns match what the screen shows.
       const q = lineUnits(b);
       const ind = indented.get(b.ref) ?? 0;
-      return [
-        b.ref,
-        String(b.data.description ?? ''),
-        String(b.data.unit ?? ''),
-        q,
-        rowRate(b),
-        inr(lineAmount(b)),
-        ind,
-        q - ind,
-      ];
+      const base: (string | number)[] = [b.ref, String(b.data.description ?? ''), String(b.data.unit ?? ''), q];
+      const mid: (string | number)[] = money ? [rowRate(b), inr(lineAmount(b))] : [];
+      return [...base, ...mid, ind, q - ind];
     });
     downloadCsv('BOQ.csv', [head, ...rows]);
   }
@@ -823,12 +858,12 @@ export default function EpcBoqIndentPage() {
       ['Priority', String(p.data.priority ?? '')],
       ['Status', String(p.data.status ?? '')],
       [],
-      ['Item No', 'Description', 'Unit', 'BOQ Qty', 'Indent Qty', 'Rate', 'Est. Amount'],
+      ['Item No', 'Description', 'Unit', 'BOQ Qty', 'Indent Qty', ...(money ? ['Rate', 'Est. Amount'] : [])],
     ];
     const rows = lines.map((l) => {
       const b = boq.find((x) => x.ref === l.boqRef);
       const q = Number(b?.data.quantity ?? 0);
-      return [
+      const base: (string | number)[] = [
         l.boqRef,
         String(b?.data.description ?? l.boqRef),
         String(b?.data.unit ?? ''),
@@ -836,23 +871,68 @@ export default function EpcBoqIndentPage() {
         // amount, so the sheet says so instead of printing 0.
         q > 0 ? q : isLumpSum(b) ? 'lump sum' : 0,
         l.qty,
-        rateOfRef(l.boqRef),
-        inr(l.qty * rateOfRef(l.boqRef)),
       ];
+      // Money columns (Rate, Est. Amount) are dropped in the Execution lens.
+      return money ? [...base, rateOfRef(l.boqRef), inr(l.qty * rateOfRef(l.boqRef))] : base;
     });
     downloadCsv(`${String(p.data.prNo ?? p.ref).replace(/[^a-zA-Z0-9-_]+/g, '-')}.csv`, [...meta, ...rows]);
   }
 
   // --- render -----------------------------------------------------------------
+  // The desk's two lenses ride on one flag: the Execution view masks every
+  // money surface (rates, amounts, values, totals) so execution staff never
+  // see money; the Commercial view shows the full desk. The flag is the
+  // context value, so the shared dialogs (indent / RFQ form) mask in step.
   return (
-    <>
+    <MoneyCtx.Provider value={money}>
+      {/* Follows the sidebar's ?lens= onto this one route: the Execution
+          group row (?lens=execution) and the Commercial row (plain path) both
+          land here, and a query-only nav doesn't remount the page, so the
+          lens is re-derived from the URL. Suspense-wrapped: useSearchParams
+          is not safe during static pre-render. */}
+      <Suspense fallback={null}>
+        <LensSync setMode={setMode} setTab={setTab} />
+      </Suspense>
       <PageHead
         title="BOQ Indent Desk"
         description="Bill of quantities, purchase requests and indents. Quantities are checked against the BOQ balance, so you cannot indent more than was bid."
       />
 
-      {/* Tab bar — the desk's four views. */}
-      <div className="mb-4 flex gap-1 overflow-x-auto" style={{ borderBottom: '1px solid var(--line)' }} role="tablist">
+      {/* Row 1 — the Execution / Commercial lens. One desk, two lenses:
+          Execution is the working view (everything except money); Commercial
+          keeps the rates, values and totals execution staff must not see. */}
+      <div className="flex items-center gap-2" style={{ borderBottom: '1px solid var(--line)', paddingBottom: 8 }}>
+        <div
+          role="group"
+          aria-label="Desk view"
+          className="flex shrink-0 items-center rounded-md"
+          style={{ border: '1px solid var(--line)', background: 'var(--panel)', overflow: 'hidden' }}
+        >
+          {([['execution', 'Execution'], ['commercial', 'Commercial']] as const).map(([k, label]) => (
+            <button
+              key={k}
+              type="button"
+              onClick={() => switchMode(k)}
+              aria-pressed={mode === k}
+              className="px-3 py-1.5 text-[12px] font-semibold"
+              style={{
+                border: 'none',
+                cursor: 'pointer',
+                background: mode === k ? 'var(--accent)' : 'transparent',
+                color: mode === k ? '#fff' : 'var(--muted)',
+              }}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+        <span className="text-[11px]" style={{ color: 'var(--muted)' }}>
+          {mode === 'execution' ? 'Amounts are not visible in this view' : 'Amounts visible'}
+        </span>
+      </div>
+
+      {/* Row 2 — the desk's views, under the lens. */}
+      <div className="mb-4 flex flex-wrap items-center gap-2 overflow-x-auto" style={{ borderBottom: '1px solid var(--line)' }}>
         {(
           [
             ['ov', 'Overview'],
@@ -955,6 +1035,7 @@ export default function EpcBoqIndentPage() {
               indented={indented}
               rfqs={rfqs}
               quotes={quotes}
+              indents={indents}
               loading={rfqLoading}
               error={rfqError}
               onReload={() => void reloadRfqs()}
@@ -1091,7 +1172,14 @@ export default function EpcBoqIndentPage() {
           // belong to the RFQ and PO stages, not the indent-stage item form.
           // Excluded here on this desk only; the generic BOQ screen keeps
           // them, and editing never wipes a value a later stage wrote.
-          excludeFields={['orderedQty', 'vendor', 'poRef']}
+          // While CREATING a line the rate is not even offered: it is
+          // derived from the amount (and qty) and saved with the row. Editing
+          // keeps the full set so a derived rate can be corrected.
+          excludeFields={money
+            ? (boqForm === 'new'
+                ? ['orderedQty', 'vendor', 'poRef', 'rate']
+                : ['orderedQty', 'vendor', 'poRef'])
+            : ['orderedQty', 'vendor', 'poRef', 'rate', 'amount']}
           // Objection 4: the price is never typed. Entering the BOQ qty on an
           // amount-only line splits the amount into a rate, and entering a
           // rate recomputes the amount — the line is priced either way.
@@ -1143,7 +1231,7 @@ export default function EpcBoqIndentPage() {
           onSaved={(ref) => confirmSaved(ref)}
         />
       ) : null}
-    </>
+    </MoneyCtx.Provider>
   );
 }
 
@@ -1178,6 +1266,9 @@ function Overview({
   rfqs: RecordRow[];
   onGoRfq: () => void;
 }) {
+  // The Execution lens: the money KPIs (BOQ value, Indented value, Balance
+  // value) are not shown to execution staff.
+  const money = useMoney();
   const openRfqs = useMemo(
     () => rfqs.filter((r) => {
       const s = String(r.data.status ?? '');
@@ -1205,22 +1296,27 @@ function Overview({
   return (
     <>
       <KpiGrid
-        cols={5}
+        cols={money ? 5 : 3}
         items={[
           { label: 'BOQ items', value: String(boq.length) },
-          { label: 'BOQ value', value: `₹${inr(boqValue)}` },
-          { label: 'Indented value', value: `₹${inr(indentedValue)}` },
-          {
-            label: 'Balance value',
-            value: `₹${inr(boqValue - indentedValue)}`,
-            tone: boqValue - indentedValue < 0 ? 'bad' : undefined,
-          },
           {
             label: 'Open RFQs',
             value: String(openRfqs.length),
             note: 'not awarded or closed',
             tone: openRfqs.length > 0 ? 'warn' : 'good',
           },
+          { label: 'Indents awaiting', value: String(awaiting), note: 'Draft or Submitted' },
+          ...(money
+            ? [
+                { label: 'BOQ value', value: `₹${inr(boqValue)}` },
+                { label: 'Indented value', value: `₹${inr(indentedValue)}` },
+                {
+                  label: 'Balance value',
+                  value: `₹${inr(boqValue - indentedValue)}`,
+                  tone: boqValue - indentedValue < 0 ? 'bad' : undefined,
+                },
+              ]
+            : []),
         ]}
       />
 
@@ -1337,6 +1433,9 @@ function BoqTab({
   onClearAll: () => void;
   mayDelete: boolean;
 }) {
+  // Execution lens: the Best-quote column and the footer money total are
+  // commercial, so they stay out of the execution view.
+  const money = useMoney();
   const [filter, setFilter] = useState('');
   /* The desk's two-step Clear all: the first click arms the button for 3.5 s,
      the second one inside the window does the damage. */
@@ -1424,7 +1523,7 @@ function BoqTab({
             { key: 'qty', label: 'BOQ qty', align: 'right' },
             { key: 'ind', label: 'Indented', align: 'right' },
             { key: 'bal', label: 'Balance', align: 'right' },
-            { key: 'bq', label: 'Best quote', align: 'right' },
+            ...(money ? [{ key: 'bq', label: 'Best quote', align: 'right' as const }] : []),
             { key: 'a', label: '' },
           ]}
           rows={
@@ -1441,6 +1540,16 @@ function BoqTab({
                 const rate = rowRate(b);
                 const ind = indented.get(b.ref) ?? 0;
                 const bal = units - ind;
+                const bqCell = (
+                  <span key="bq" className="num" style={(() => { const bq = bestQuoteByRef.get(b.ref); return bq !== undefined && rate > 0 && bq <= rate ? { color: 'var(--success, #16a34a)', fontWeight: 600 } : bq !== undefined && rate > 0 ? { color: 'var(--warn)' } : undefined; })()}>{(() => { const bq = bestQuoteByRef.get(b.ref); if (bq === undefined) return '—'; const pct = rate > 0 ? Math.round((bq / rate) * 100) : 100; return `₹${inr(bq)} (${pct}%)`; })()}</span>
+                );
+                const actCell = (
+                  <span key="a" className="flex items-center justify-end gap-2 whitespace-nowrap">
+                    <Button variant="small" onClick={() => onCreateRfq(b)}>RFQ</Button>
+                    <Button variant="primary" className="min-w-[60px] justify-center" onClick={() => onEdit(b)}>Edit</Button>
+                    <Button variant="small" onClick={() => onDelete(b)}>Delete</Button>
+                  </span>
+                );
                 return [
                   <span key="ref" className="num text-[12px]" style={{ color: 'var(--muted)' }}>{b.ref}</span>,
                   String(b.data.description ?? ''),
@@ -1448,18 +1557,14 @@ function BoqTab({
                   <span key="qty" className="num" title={lump ? 'Lump-sum line: no BOQ qty, so it carries one unit priced at the whole amount.' : units <= 0 ? 'No amount and no BOQ qty: nothing to price or cap against.' : undefined}>{q > 0 ? qtyf(q) : lump ? 'lump sum' : '—'}</span>,
                   <span key="ind" className="num">{units > 0 ? qtyf(ind) : '—'}</span>,
                   <span key="bal" className="num" style={units > 0 && bal < 0 ? { color: 'var(--danger)' } : undefined}>{units > 0 ? qtyf(bal) : '—'}</span>,
-                  <span key="bq" className="num" style={(() => { const bq = bestQuoteByRef.get(b.ref); return bq !== undefined && rate > 0 && bq <= rate ? { color: 'var(--success, #16a34a)', fontWeight: 600 } : bq !== undefined && rate > 0 ? { color: 'var(--warn)' } : undefined; })()}>{(() => { const bq = bestQuoteByRef.get(b.ref); if (bq === undefined) return '—'; const pct = rate > 0 ? Math.round((bq / rate) * 100) : 100; return `₹${inr(bq)} (${pct}%)`; })()}</span>,
-                  <span key="a" className="flex items-center justify-end gap-2 whitespace-nowrap">
-                    <Button variant="small" onClick={() => onCreateRfq(b)}>RFQ</Button>
-                    <Button variant="primary" className="min-w-[60px] justify-center" onClick={() => onEdit(b)}>Edit</Button>
-                    <Button variant="small" onClick={() => onDelete(b)}>Delete</Button>
-                  </span>,
+                  ...(money ? [bqCell] : []),
+                  actCell,
                 ];
               })
           }
           empty="No items yet."
         />
-        {rows.length > 0 ? (
+        {rows.length > 0 && money ? (
           <div
             className="mt-3 flex items-center justify-end gap-3 text-[13px] font-semibold"
             style={{ borderTop: '1px solid var(--line)', background: 'var(--panel-2)', padding: '8px 12px' }}
@@ -1498,6 +1603,9 @@ function PrTab({
   onDelete: (r: RecordRow) => void;
   onCreateRfq: (indent: RecordRow) => void;
 }) {
+  // Execution lens: the Est. value column is money, so it stays out of the
+  // execution view.
+  const money = useMoney();
   return (
     <Panel
       title="Indents / PR"
@@ -1514,7 +1622,7 @@ function PrTab({
             { key: 'raised', label: 'Raised by' },
             { key: 'prio', label: 'Priority' },
             { key: 'lines', label: 'Lines', align: 'right' },
-            { key: 'val', label: 'Est. value', align: 'right' },
+            ...(money ? [{ key: 'val', label: 'Est. value', align: 'right' as const }] : []),
             { key: 'status', label: 'Status', align: 'right' },
             { key: 'a', label: '' },
           ]}
@@ -1532,7 +1640,7 @@ function PrTab({
                     {String(p.data.priority ?? 'Normal')}
                   </Chip>,
                   <span key="lines" className="num">{linesOf(p).length}</span>,
-                  <span key="val" className="num">₹{inr(indentValue(p))}</span>,
+                  ...(money ? [<span key="val" className="num">₹{inr(indentValue(p))}</span>] : []),
                   <select
                     key="status"
                     value={s}
@@ -1712,6 +1820,9 @@ function PoTab({
   onDelete: (r: RecordRow) => void;
   onStatus: (r: RecordRow, s: string) => void;
 }) {
+  // Execution lens: the PO value is money, so it stays out of the
+  // execution view.
+  const money = useMoney();
   return (
     <Panel title="Purchase orders" sub={`${pos.length} raised`} bodyless actions={
       <div className="flex flex-wrap gap-2">
@@ -1730,7 +1841,7 @@ function PoTab({
             { key: 'vendor', label: 'Vendor' },
             { key: 'line', label: 'Service line' },
             { key: 'disc', label: 'Discipline' },
-            { key: 'val', label: 'Value (₹L)', align: 'right' },
+            ...(money ? [{ key: 'val', label: 'Value (₹L)', align: 'right' as const }] : []),
             { key: 'pr', label: 'PR ref' },
             { key: 'rfq', label: 'RFQ ref' },
             { key: 'status', label: 'Status' },
@@ -1746,7 +1857,7 @@ function PoTab({
                   String(p.data.vendor ?? ''),
                   String(p.data.serviceLine ?? ''),
                   String(p.data.discipline ?? ''),
-                  <span key="val" className="num">₹{Number(p.data.value ?? 0).toLocaleString('en-IN', { maximumFractionDigits: 2 })}</span>,
+                  ...(money ? [<span key="val" className="num">₹{Number(p.data.value ?? 0).toLocaleString('en-IN', { maximumFractionDigits: 2 })}</span>] : []),
                   String(p.data.prRef ?? '') || '—',
                   String(p.data.rfqRef ?? '') || '—',
                   <span key="status"><Chip tone={PO_STATUS_TONE[s] ?? 'mute'}>{s || '—'}</Chip></span>,
@@ -1879,12 +1990,15 @@ function RfqTab({
   setQRank,
   quoteBusy,
   setQuoteBusy,
+  indents,
   vendorMasters = [],
 }: {
   boq: RecordRow[];
   indented: Map<string, number>;
   rfqs: RecordRow[];
   quotes: RecordRow[];
+  /** Indent (PR) records — feed the New RFQ dialog's PR / indent reference picker. */
+  indents: RecordRow[];
   loading: boolean;
   error: string | null;
   onReload: () => void;
@@ -1963,6 +2077,10 @@ function RfqTab({
   setQuoteBusy: (v: boolean) => void;
   vendorMasters: RecordRow[];
 }) {
+  // Execution lens: the quotation rates/totals and the compare-and-award
+  // money columns are commercial; the execution view keeps quantities,
+  // terms and status only.
+  const money = useMoney();
   const boqByRef = useMemo(() => {
     const m = new Map<string, RecordRow>();
     for (const b of boq) m.set(String(b.ref), b);
@@ -2064,7 +2182,7 @@ function RfqTab({
     const carried = stored.filter((c) => !(c.boqRef in rfqLines));
     // The RFQ's invited suppliers and quote terms: the columns the
     // comparative statement builds its grids from.
-    const supOut = rfqSupList.map((s) => ({ s: s.name.trim(), contact: s.contact, phone: s.phone })).filter((x) => x.s);
+    const supOut = rfqSupList.map((s) => ({ s: s.name.trim(), contact: s.contact, phone: s.phone, email: s.email })).filter((x) => x.s);
     const termsOut = Object.entries(rfqTermRows)
       .map(([s, t]) => ({ s, pay: t.pay, days: t.days, valid: t.valid, gst: t.gst, freight: t.freight }))
       .filter((x) => x.s);
@@ -2105,9 +2223,14 @@ function RfqTab({
   }
 
   async function saveQuote(): Promise<void> {
-    const missing = [qRfqRef, qBoqRef, qVendor, qUnitRate].filter((v) => !String(v).trim());
+    // Unit rate is a money field: it is only required in the Commercial lens,
+    // where the input is shown. Execution saves the quote without a rate.
+    const required = money ? [qRfqRef, qBoqRef, qVendor, qUnitRate] : [qRfqRef, qBoqRef, qVendor];
+    const missing = required.filter((v) => !String(v).trim());
     if (missing.length) {
-      setQErr('Fill RFQ reference, BOQ reference, Vendor, and Unit rate before saving.');
+      setQErr(money
+        ? 'Fill RFQ reference, BOQ reference, Vendor, and Unit rate before saving.'
+        : 'Fill RFQ reference, BOQ reference, and Vendor before saving.');
       return;
     }
     setQuoteBusy(true);
@@ -2176,7 +2299,7 @@ function RfqTab({
     const ss = suppliersOf(r);
     setRfqSupList(ss.map((s) => {
       const c = supplierContact(r, s);
-      return { name: s, contact: c.contact, phone: c.phone };
+      return { name: s, contact: c.contact, phone: c.phone, email: c.email };
     }));
     const tt = termsOf(r);
     const initTerms: Record<string, RfqTermRow> = {};
@@ -2305,27 +2428,38 @@ function RfqTab({
 
           <Panel title="Vendor quotations" sub={`${quotes.length} lines`} bodyless actions={<Button variant="primary" onClick={openNewQuote}>Add quote</Button>}>
             <DataTable
-              columns={[
-                { key: 'rfq', label: 'RFQ', align: 'center' },
-                { key: 'boq', label: 'BOQ', align: 'center' },
-                { key: 'vendor', label: 'Vendor', align: 'center' },
-                { key: 'rate', label: 'Unit rate (₹)', align: 'center' },
-                { key: 'qty', label: 'Qty', align: 'center' },
-                { key: 'total', label: 'Total (₹)', align: 'center' },
-                { key: 'deliv', label: 'Delivery (d)', align: 'center' },
-                { key: 'status', label: 'Status', align: 'center' },
-              ]}
+              columns={money
+                ? [
+                    { key: 'rfq', label: 'RFQ', align: 'center' },
+                    { key: 'boq', label: 'BOQ', align: 'center' },
+                    { key: 'vendor', label: 'Vendor', align: 'center' },
+                    { key: 'rate', label: 'Unit rate (₹)', align: 'center' },
+                    { key: 'qty', label: 'Qty', align: 'center' },
+                    { key: 'total', label: 'Total (₹)', align: 'center' },
+                    { key: 'deliv', label: 'Delivery (d)', align: 'center' },
+                    { key: 'status', label: 'Status', align: 'center' },
+                  ]
+                : [
+                    { key: 'rfq', label: 'RFQ', align: 'center' },
+                    { key: 'boq', label: 'BOQ', align: 'center' },
+                    { key: 'vendor', label: 'Vendor', align: 'center' },
+                    { key: 'qty', label: 'Qty', align: 'center' },
+                    { key: 'deliv', label: 'Delivery (d)', align: 'center' },
+                    { key: 'status', label: 'Status', align: 'center' },
+                  ]}
               rows={quotes.length === 0
                 ? [['No quotations yet.']]
                 : quotes.map((q) => {
                   const s = String(q.data.status ?? '');
+                  const rateCell = <span key="rate" className="num">₹{inr(Number(q.data.unitRate ?? 0))}</span>;
+                  const totalCell = <span key="total" className="num">₹{inr(Number(q.data.totalAmount ?? 0))}</span>;
                   return [
                     <span key="rfq" className="num text-[12px]" style={{ color: 'var(--muted)' }}>{String(q.data.rfqRef ?? '')}</span>,
                     <span key="boq" className="num text-[12px]" style={{ color: 'var(--muted)' }}>{String(q.data.boqRef ?? '')}</span>,
                     String(q.data.vendor ?? ''),
-                    <span key="rate" className="num">₹{inr(Number(q.data.unitRate ?? 0))}</span>,
+                    ...(money ? [rateCell] : []),
                     <span key="qty" className="num">{qtyf(Number(q.data.quantity ?? 0))}</span>,
-                    <span key="total" className="num">₹{inr(Number(q.data.totalAmount ?? 0))}</span>,
+                    ...(money ? [totalCell] : []),
                     <span key="deliv" className="num">{String(q.data.deliveryDays ?? '—')}</span>,
                     <span key="s"><Chip tone={QUOTE_STATUS_TONE[s] ?? 'mute'}>{s || '—'}</Chip></span>,
                   ];
@@ -2353,11 +2487,18 @@ function RfqTab({
                         {g.boqRef} — {String(boqRow?.data.description ?? g.boqRef)} {boqRow?.data.unit ? `(${String(boqRow.data.unit)})` : ''}
                       </div>
                       <DataTable
-                        columns={[
+                        columns={money ? [
                           { key: 'vendor', label: 'Vendor', align: 'center' },
                           { key: 'rate', label: 'Unit rate (₹)', align: 'center' },
                           { key: 'qty', label: 'Qty', align: 'center' },
                           { key: 'total', label: 'Total (₹)', align: 'center' },
+                          { key: 'deliv', label: 'Delivery (d)', align: 'center' },
+                          { key: 'pay', label: 'Payment terms', align: 'center' },
+                          { key: 'status', label: 'Status', align: 'center' },
+                          { key: 'award', label: '', align: 'center' },
+                        ] : [
+                          { key: 'vendor', label: 'Vendor', align: 'center' },
+                          { key: 'qty', label: 'Qty', align: 'center' },
                           { key: 'deliv', label: 'Delivery (d)', align: 'center' },
                           { key: 'pay', label: 'Payment terms', align: 'center' },
                           { key: 'status', label: 'Status', align: 'center' },
@@ -2371,11 +2512,13 @@ function RfqTab({
                             const s = String(q.data.status ?? '');
                             const isLoRate = loRate !== undefined && r > 0 && r === loRate;
                             const isLoTotal = loTotal !== undefined && t > 0 && t === loTotal;
+                            const rateCell = <span key="rate" className="num" style={isLoRate ? { color: 'var(--success, #16a34a)', fontWeight: 700 } : undefined}>₹{inr(r)}</span>;
+                            const totalCell = <span key="total" className="num" style={isLoTotal ? { color: 'var(--success, #16a34a)', fontWeight: 700 } : undefined}>₹{inr(t)}</span>;
                             return [
                               <span key="v" className="font-medium">{String(q.data.vendor ?? '')}</span>,
-                              <span key="rate" className="num" style={isLoRate ? { color: 'var(--success, #16a34a)', fontWeight: 700 } : undefined}>₹{inr(r)}</span>,
+                              ...(money ? [rateCell] : []),
                               <span key="qty" className="num">{qtyf(Number(q.data.quantity ?? 0))}</span>,
-                              <span key="total" className="num" style={isLoTotal ? { color: 'var(--success, #16a34a)', fontWeight: 700 } : undefined}>₹{inr(t)}</span>,
+                              ...(money ? [totalCell] : []),
                               <span key="deliv" className="num">{String(q.data.deliveryDays ?? '—')}</span>,
                               String(q.data.paymentTerms ?? '—'),
                               <span key="s"><Chip tone={QUOTE_STATUS_TONE[s] ?? 'mute'}>{s || '—'}</Chip></span>,
@@ -2394,9 +2537,9 @@ function RfqTab({
                         empty="No quotes yet." />
                         <div className="mt-2 flex items-center justify-between">
                           <span className="text-[12px]" style={{ color: 'var(--muted)' }}>
-                            Awarded: {awardedByBoq.has(g.boqRef) ? `₹${inr(awardedByBoq.get(g.boqRef) ?? 0)}` : '—'}
+                            {money ? <>Awarded: {awardedByBoq.has(g.boqRef) ? `₹${inr(awardedByBoq.get(g.boqRef) ?? 0)}` : '—'}</> : 'Awarded: —'}
                           </span>
-                          {!awardedByBoq.has(g.boqRef) && loRate !== undefined ? (
+                          {money && !awardedByBoq.has(g.boqRef) && loRate !== undefined ? (
                             <Button variant="small" onClick={() => awardLowest(g, onAwarded)}>Award lowest per item</Button>
                           ) : null}
                         </div>
@@ -2438,6 +2581,8 @@ function RfqTab({
                 suppliers={rfqSupList} setSuppliers={setRfqSupList}
                 terms={rfqTermRows} setTerms={setRfqTermRows}
                 sourceNote={rfqPrRef ? `Source: indent ${rfqPrRef}` : 'Source: BOQ balances'}
+                indents={indents}
+                vendorMasters={vendorMasters}
               />
               <div className="mt-4 flex justify-end gap-2">
                 <Button variant="small" onClick={() => setRfqForm(null)}>Cancel</Button>
@@ -2519,6 +2664,7 @@ function QuoteFields({
   vendorMasters: RecordRow[];
 }) {
   const isNew = existing === 'new';
+  const money = useMoney();
 
   useEffect(() => {
     if (isNew) return;
@@ -2616,6 +2762,7 @@ function QuoteFields({
         Valid through
         <input type="date" className="mt-1 w-full rounded px-2.5 py-[6px] text-[13px] outline-none" style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }} value={validThrough} onChange={(e) => setValidThrough(e.target.value)} />
       </label>
+      {money ? (
       <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
         Unit rate (₹)
         <input type="number" min={0} step="0.01" className="mt-1 w-full rounded px-2.5 py-[6px] text-[13px] outline-none" style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }} value={unitRate} onChange={(e) => {
@@ -2624,6 +2771,7 @@ function QuoteFields({
           if (q && r) setTotalAmount(String(q * r));
         }} />
       </label>
+      ) : null}
       <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
         Qty offered
         <input type="number" min={0} className="mt-1 w-full rounded px-2.5 py-[6px] text-[13px] outline-none" style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }} value={quantity} onChange={(e) => {
@@ -2632,10 +2780,12 @@ function QuoteFields({
           if (q && r) setTotalAmount(String(q * r));
         }} />
       </label>
+      {money ? (
       <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
         Total amount (₹)
         <input type="number" min={0} step="0.01" className="mt-1 w-full rounded px-2.5 py-[6px] text-[13px] outline-none" style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }} value={totalAmount} onChange={(e) => setTotalAmount(e.target.value)} />
       </label>
+      ) : null}
       <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
         Delivery (days)
         <input type="number" min={0} className="mt-1 w-full rounded px-2.5 py-[6px] text-[13px] outline-none" style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }} value={deliveryDays} onChange={(e) => setDeliveryDays(e.target.value)} />
@@ -2683,4 +2833,29 @@ function downloadCsv(name: string, rows: (string | number)[][]): void {
   a.download = name;
   a.click();
   URL.revokeObjectURL(url);
+}
+
+/**
+ * Follows the sidebar's `?lens=` onto this one route. Both lens rows link
+ * here — Execution group: `/epc/boq-indent?lens=execution`, Commercial
+ * group: the plain path — and a query-only navigation does not remount the
+ * page, so the lens must be re-derived from the URL. Absent param = the
+ * Commercial full view.
+ */
+function LensSync({
+  setMode,
+  setTab,
+}: {
+  setMode: (m: 'execution' | 'commercial') => void;
+  setTab: (t: 'ov' | 'boq' | 'pr' | 'rfq' | 'po' | 'cmp' | 'pt') => void;
+}) {
+  const searchParams = useSearchParams();
+  useEffect(() => {
+    setMode(searchParams.get('lens') === 'execution' ? 'execution' : 'commercial');
+    // A sidebar row may target a tab directly (?tab=pr). Follow it; a plain
+    // ?lens= row (no ?tab=) leaves the operator where they already are.
+    const t = searchParams.get('tab');
+    if (t && DESK_TABS.has(t)) setTab(t as 'ov' | 'boq' | 'pr' | 'rfq' | 'po' | 'cmp' | 'pt');
+  }, [searchParams, setMode, setTab]);
+  return null;
 }

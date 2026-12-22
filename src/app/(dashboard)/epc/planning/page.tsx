@@ -101,13 +101,15 @@ export default function ProjectPlannerPage(): React.JSX.Element {
    *  owns the full width — "show me just the graph", no side scroll. */
   const [ganttChartOnly, setGanttChartOnly] = useState(false);
 
-  // ── Split view: both L1 table and Gantt chart visible side-by-side ─────
+  // ── Split view: both L1 table and Gantt chart visible side-by-side,
+  //    resizable like the full chart — the Gantt refits as the right panel
+  //    changes width, so the zoom tracks the split.
   const [splitOn, setSplitOn] = useState(false);
   const [splitLeftPct, setSplitLeftPct] = useState(45); // % width for L1 panel
   const splitDragRef = useRef<{ startX: number; startPct: number } | null>(null);
   const splitWrapRef = useRef<HTMLDivElement | null>(null);
 
-  const onSplitDragStart = (e: React.MouseEvent) => {
+  const onSplitDragStart = (e: React.MouseEvent): void => {
     e.preventDefault();
     splitDragRef.current = { startX: e.clientX, startPct: splitLeftPct };
     const onMove = (ev: MouseEvent) => {
@@ -115,14 +117,17 @@ export default function ProjectPlannerPage(): React.JSX.Element {
       const wrap = splitWrapRef.current.getBoundingClientRect();
       const dx = ev.clientX - splitDragRef.current.startX;
       const dPct = (dx / wrap.width) * 100;
-      const next = Math.min(70, Math.max(20, splitDragRef.current.startPct + dPct));
-      setSplitLeftPct(next);
+      setSplitLeftPct(Math.min(70, Math.max(20, splitDragRef.current.startPct + dPct)));
     };
     const onUp = () => {
       splitDragRef.current = null;
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onUp);
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
     };
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
     window.addEventListener('mousemove', onMove);
     window.addEventListener('mouseup', onUp);
   };
@@ -1125,6 +1130,34 @@ export default function ProjectPlannerPage(): React.JSX.Element {
   /** Width of the sticky task table in the unified Gantt (bars start after it). */
   const GANTT_TABLE_W = 640;
   const DAY = 86_400_000;
+
+  // Full chart: the divider at the task table's right edge is draggable, like
+  // an Excel column edge. Drag it to widen / narrow the table — the timeline
+  // start moves with it, so the chart fills whatever room is left. Slide it
+  // left to read more of the task columns, right to see more of the timeline.
+  // The panel and split views keep the fixed GANTT_TABLE_W.
+  const [fullTableW, setFullTableW] = useState(GANTT_TABLE_W);
+  const fullDragRef = useRef<{ startX: number; startW: number } | null>(null);
+  const onFullTableDrag = (e: React.MouseEvent): void => {
+    e.preventDefault();
+    fullDragRef.current = { startX: e.clientX, startW: fullTableW };
+    const onMove = (ev: MouseEvent): void => {
+      if (!fullDragRef.current) return;
+      const dx = ev.clientX - fullDragRef.current.startX;
+      setFullTableW(Math.round(Math.min(1400, Math.max(480, fullDragRef.current.startW + dx))));
+    };
+    const onUp = (): void => {
+      fullDragRef.current = null;
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+    };
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
   const visible = res?.visible ?? [];
 
   /**
@@ -1569,7 +1602,7 @@ export default function ProjectPlannerPage(): React.JSX.Element {
                 setGanttChartOnly(false);
                 // Entering from the stats row: fit the plan to the full
                 // window so the chart needs no side scroll on entry.
-                fitGantt(window.innerWidth - GANTT_TABLE_W - 80);
+                fitGantt(window.innerWidth - fullTableW - 80);
               }
             }}
           />
@@ -1720,8 +1753,9 @@ export default function ProjectPlannerPage(): React.JSX.Element {
                 <button type="button" onClick={() => setGanttFull(false)} title="Exit full screen (Esc)">✕</button>
               </div>
             ) : null}
-            <div className="gantt-inner" style={{ width: (ganttChartOnly ? 0 : GANTT_TABLE_W) + W, height: 44 + ganttRows.length * ROW }}>
-              <div className="gantt-table" style={{ width: GANTT_TABLE_W, display: ganttChartOnly ? 'none' : undefined }}>
+            <div className="gantt-inner" style={{ width: (ganttChartOnly ? 0 : fullTableW) + W, height: 44 + ganttRows.length * ROW }}>
+              <div className="gantt-table" style={{ width: fullTableW, display: ganttChartOnly ? 'none' : undefined }}>
+                <div className="gantt-resize" title="Drag to widen / narrow the task table" onMouseDown={onFullTableDrag} />
                 <table>
                   <thead>
                     <tr>
@@ -1757,7 +1791,7 @@ export default function ProjectPlannerPage(): React.JSX.Element {
                   </tbody>
                 </table>
               </div>
-              <div className="gantt-chart" style={{ left: ganttChartOnly ? 0 : GANTT_TABLE_W, width: W }}>
+              <div className="gantt-chart" style={{ left: ganttChartOnly ? 0 : fullTableW, width: W }}>
                 <div className="gantt-time-hd" style={{ width: W }}>{headEls}</div>
                 <div className="gantt-chart-body" style={{ width: W, height: ganttRows.length * ROW }}>
                   {weekEls}{gridEls}{rowStripe}{bars}{labels}
@@ -2042,6 +2076,11 @@ const PLANNER_CSS = `
 .planner-root .gantt-full-hd button:hover{background:#e2e8f0}
 .planner-root .gantt-inner{position:relative}
 .planner-root .gantt-table{position:sticky;left:0;z-index:4;background:#fff;border-right:2px solid #cbd5e1;box-shadow:2px 0 6px rgba(15,23,42,.12)}
+/* Draggable table-edge handle, full chart only: an Excel-style divider the
+   user slides to resize the task table; the timeline reflows around it. */
+.planner-root .gantt-table .gantt-resize{position:absolute;top:0;right:-3px;width:7px;height:100%;cursor:col-resize;z-index:6}
+.planner-root .gantt-table .gantt-resize:after{content:"";position:absolute;top:calc(50% - 14px);left:50%;width:2px;height:28px;margin-left:-1px;border-radius:2px;background:#cbd5e1}
+.planner-root .gantt-table .gantt-resize:hover:after,.planner-root .gantt-table .gantt-resize:active:after{background:#1d4ed8}
 .planner-root .gantt-table table{border-collapse:collapse;width:100%;font-size:13px;color:#1e293b}
 .planner-root .gantt-table thead th{position:sticky;top:0;background:#e2e8f0;height:44px;text-align:left;padding:0 5px;z-index:2;font-size:12px;font-weight:600;color:#475569}
 .planner-root .gantt-table td{height:34px;padding:0 4px;border-bottom:1px solid #e5e7eb;white-space:nowrap}

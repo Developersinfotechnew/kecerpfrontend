@@ -694,7 +694,7 @@ export default function EpcComparativePage() {
     const ss = suppliersOf(row);
     setSupList(ss.map((s) => {
       const c = supplierContact(row, s);
-      return { name: s, contact: c.contact, phone: c.phone };
+      return { name: s, contact: c.contact, phone: c.phone, email: c.email };
     }));
     const tt = termsOf(row);
     const initTerms: Record<string, RfqTermRow> = {};
@@ -720,7 +720,7 @@ export default function EpcComparativePage() {
     }
     const stored = rfqForm !== 'new' && rfqForm ? linesOf(rfqForm) : [];
     const carried = stored.filter((c) => !(c.boqRef in fLines));
-    const supOut = supList.map((s) => ({ s: s.name.trim(), contact: s.contact, phone: s.phone })).filter((x) => x.s);
+    const supOut = supList.map((s) => ({ s: s.name.trim(), contact: s.contact, phone: s.phone, email: s.email })).filter((x) => x.s);
     const termsOut = Object.entries(termRows)
       .map(([s, t]) => ({ s, pay: t.pay, days: t.days, valid: t.valid, gst: t.gst, freight: t.freight }))
       .filter((x) => x.s);

@@ -1,8 +1,8 @@
 'use client';
 
 import Link from 'next/link';
-import { usePathname, useRouter } from 'next/navigation';
-import { useEffect, useMemo, useState } from 'react';
+import { usePathname, useRouter, useSearchParams } from 'next/navigation';
+import { Suspense, useEffect, useMemo, useState } from 'react';
 import Image from 'next/image';
 import { useSession } from '../session';
 import { SUITE_LABELS } from '@/lib/types';
@@ -356,32 +356,9 @@ export default function DashboardLayout({
           })}
         </div>
 
-        <nav className="flex-1 px-2.5 pt-3 pb-6" aria-label="Modules">
-          {active?.groups.map((group) => (
-            <div key={group.group}>
-              <div className="px-2.5 pt-3.5 pb-1.5 text-[10px] font-semibold uppercase tracking-wider" style={{ color: 'var(--rail-faint)' }}>
-                {group.group.toUpperCase()}
-              </div>
-              {group.items.map((item) => {
-                const isActive = pathname === item.path;
-                return (
-                  <Link
-                    key={item.path}
-                    href={item.path}
-                    className="mb-px flex items-center justify-between gap-2 rounded-md px-[9px] py-[7px] text-[13.2px] no-underline"
-                    style={
-                      isActive
-                        ? { background: 'var(--accent)', color: '#fff', fontWeight: 500 }
-                        : { color: 'var(--rail-text)' }
-                    }
-                  >
-                    <span>{item.label}</span>
-                  </Link>
-                );
-              })}
-            </div>
-          ))}
-        </nav>
+        <Suspense fallback={null}>
+          <ModuleNav active={active} />
+        </Suspense>
 
         {/* quick shortcuts — approval and access admin, gated on admin:approve */}
         {user?.permissions.includes('admin:approve') ? (
@@ -579,5 +556,63 @@ export default function DashboardLayout({
         <main className="mx-auto w-full max-w-[1500px] flex-1 px-6 pt-5 pb-14">{children}</main>
       </div>
     </div>
+  );
+}
+
+/**
+ * The module nav groups, extracted into their own component so they can use
+ * useSearchParams (Suspense-safe at the call site). Two nav rows may point
+ * at one screen with a different lens query — the Execution group's
+ * /epc/boq-indent?lens=execution and the Commercial group's plain row — and
+ * only the live query string keeps both highlights distinct.
+ */
+function ModuleNav({ active }: { active: SuiteCatalogue | undefined }) {
+  const pathname = usePathname();
+  const searchParams = useSearchParams();
+  if (!active) return null;
+  return (
+    <nav className="flex-1 px-2.5 pt-3 pb-6" aria-label="Modules">
+      {active.groups.map((group) => (
+        <div key={group.group}>
+          <div className="px-2.5 pt-3.5 pb-1.5 text-[10px] font-semibold uppercase tracking-wider" style={{ color: 'var(--rail-faint)' }}>
+            {group.group.toUpperCase()}
+          </div>
+          {group.items.map((item) => {
+            const itemBase = item.path.split('?')[0];
+            const itemQuery = item.path.includes('?') ? item.path.slice(item.path.indexOf('?')) : '';
+            // Rows carry up to two query signals (the BOQ desk's ?lens= and
+            // ?tab=). Rules:
+            //  - a plain row lights only on a plain URL;
+            //  - a row targeting a tab (?tab=pr) lights when every row param
+            //    matches live — the specific row wins over its parent row;
+            //  - a row without a tab (?lens=execution) lights when its params
+            //    match AND the live URL carries no tab yet.
+            const live = new URLSearchParams(searchParams.toString());
+            const row = new URLSearchParams(itemQuery.startsWith('?') ? itemQuery.slice(1) : itemQuery);
+            const rowMatches = [...row.entries()].every(([k, v]) => live.get(k) === v);
+            const isActive =
+              itemQuery === ''
+                ? pathname === itemBase && live.toString() === ''
+                : pathname === itemBase &&
+                  rowMatches &&
+                  (row.has('tab') ? true : live.get('tab') === null);
+            return (
+              <Link
+                key={item.path}
+                href={item.path}
+                className="mb-px flex items-center justify-between gap-2 rounded-md px-[9px] py-[7px] text-[13.2px] no-underline"
+                style={
+                  isActive
+                    ? { background: 'var(--accent)', color: '#fff', fontWeight: 500 }
+                    : { color: 'var(--rail-text)' }
+                }
+              >
+                <span>{item.label}</span>
+              </Link>
+            );
+          })}
+        </div>
+      ))}
+    </nav>
   );
 }

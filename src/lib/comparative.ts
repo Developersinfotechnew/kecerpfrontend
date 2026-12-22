@@ -129,16 +129,21 @@ export function suppliersOf(rfq: RecordRow | undefined, quotes: RecordRow[] = []
   return [...names].sort();
 }
 
-export function supplierContact(rfq: RecordRow | undefined, s: string): { contact: string; phone: string } {
+/**
+ * The invited-supplier row's contact fields. `email` was added after the
+ * register shipped: rows saved before it simply carry no email key, so the
+ * read back is '' rather than a crash.
+ */
+export function supplierContact(rfq: RecordRow | undefined, s: string): { contact: string; phone: string; email: string } {
   const t = rfq?.data?.suppliers;
   if (Array.isArray(t)) {
     for (const r of t) {
       if (r && typeof r === 'object' && !Array.isArray(r) && String(r.s ?? '').trim() === s) {
-        return { contact: String(r.contact ?? ''), phone: String(r.phone ?? '') };
+        return { contact: String(r.contact ?? ''), phone: String(r.phone ?? ''), email: String(r.email ?? '') };
       }
     }
   }
-  return { contact: '', phone: '' };
+  return { contact: '', phone: '', email: '' };
 }
 
 /** Quote terms { s, pay, days, valid, gst, freight } keyed by supplier. */

@@ -287,10 +287,15 @@ export default function EpcBoqPage() {
           record={editing}
           // Objection 4: qty × rate fills the amount, and a qty typed on an
           // amount-only line derives its rate — the price is never typed.
+          // Rate is not even offered as an input while creating a line: it
+          // is derived from amount (and qty) via deriveBoqLine and priced on
+          // the indent desk. Editing keeps the full field set, so a derived
+          // rate can still be inspected and corrected there.
           // Ordered qty / Vendor / PO reference are kept on this register
           // screen: it is the BOQ management surface where later-stage
           // values are tracked. The indent/PR desk hides them instead.
           deriveFrom={deriveBoqLine}
+          excludeFields={editing ? [] : ['rate']}
           onCancel={() => setFormOpen(false)}
           onSubmit={async (body) => {
             if (editing) {
