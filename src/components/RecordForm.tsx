@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactElement } from 'react';
 
 import { projects as projectService, records, uploads as uploadService } from '@/lib/services';
 import { latestPlanJson, plannerChildrenFor } from '@/lib/planner/plan';
@@ -374,31 +374,6 @@ export function RecordForm({ type, record, initialValues, initialProjectId, onCa
     }
   }
 
-  // Inline upload for table `files` cells: pick a file, upload it immediately,
-  // store the descriptor in the matching row+column.
-  const handleTableFilePick = useCallback(async (fk: string, ri: number, ck: string, file: File): Promise<void> => {
-    try {
-      const descriptor = await uploadService.upload(file, `${type.permissionModule}:create`);
-      setValues((prev) => {
-        const existingTable = Array.isArray(prev[fk])
-          ? (prev[fk] as Array<Record<string, unknown>>)
-          : [];
-        const nextTable = existingTable.map((r, i) => {
-          if (i !== ri) return r;
-          const prevRowFiles = Array.isArray(r[ck])
-            ? (r[ck] as Array<{ url: string; name: string; size: number; mimetype: string }>)
-            : r[ck]
-              ? [r[ck] as { url: string; name: string; size: number; mimetype: string }]
-              : [];
-          return { ...r, [ck]: [...prevRowFiles, descriptor] };
-        });
-        return { ...prev, [fk]: nextTable };
-      });
-    } catch {
-      // Upload failed: the cell stays empty; user can try again.
-    }
-  }, [type.permissionModule, uploadService, setValues]);
-
   return (
     <div
       className="fixed inset-0 z-50 grid place-items-center p-4"
@@ -588,13 +563,20 @@ function Input({ field, value, onChange, planner, pending, uploading, onPick, on
     case 'percent': return <input type="number" value={str} onChange={(e) => onChange(e.target.value)} step={field.type === 'percent' ? '0.1' : '1'} className={INPUT_CLASS} style={INPUT_STYLE} />;
     case 'boolean': return <input type="checkbox" checked={value === true || value === 'true'} onChange={(e) => onChange(e.target.checked)} style={{ accentColor: 'var(--accent)' }} />;
 
-    case 'table': return (
+    case 'table': {
+      const isPlannerTable = (field.tableColumnSpecs ?? []).some((s) => s.optionsFrom === 'planner');
+      // Planner-backed plan-task tables read "Task"; a generic people table
+      // (Client KYC proprietor/partner/director list) reads its own row label.
+      const rowLabel = field.tableRowLabel ?? (isPlannerTable ? 'Task' : 'Row');
+      return (
       <TableInput
         columns={field.tableColumns ?? []}
         value={Array.isArray(value) ? (value as Array<Record<string, unknown>>) : []}
         onChange={(rows) => onChange(rows)}
         specs={field.tableColumnSpecs}
-        planner={(field.tableColumnSpecs ?? []).some((s) => s.optionsFrom === 'planner')
+        rowLabel={rowLabel}
+        showPlannerHint={isPlannerTable}
+        planner={isPlannerTable
           ? (planner ?? { all: [], children: {}, parentOf: {}, idByName: {}, idToNode: {}, roots: [] })
           : undefined}
         onInjectTask={async (parentName, taskName): Promise<string> => {
@@ -607,11 +589,14 @@ function Input({ field, value, onChange, planner, pending, uploading, onPick, on
         uploading={uploading}
         uploadService={uploadService}
         uploadPermission={`${permissionModule}:create`}
-        onFilePick={(fk, ri, ck, file) => {
-          // Inline table file uploads handled in TableInput via handleTableFilePick.
+        onFilePick={(fk, ri, ck, files) => {
+          // Inline table file uploads are handled inside TableInput (TableInput.handleFilePick);
+          // top-level table fields pass through here as a no-op placeholder.
+          void fk; void ri; void ck; void files;
         }}
       />
-    );
+      );
+    }
 
     case 'file': return (
       <FileInput value={value as { name?: string; url?: string } | null} pending={pendingFiles[0]} uploading={uploading} onPick={onPick} onClear={onClear} onChange={onChange} />
@@ -758,8 +743,65 @@ function FileInput({ value, pending, uploading, onPick, onClear, onChange }: { v
   );
 }
 
+/**
+ * The per-row document upload inside table cards (the "Add person" PAN /
+ * address-proof / photo blocks). Reads like the "Add site images" card the
+ * top-level file fields use: pick several at once, uploaded on save — and
+ * once a batch is on the row, the names render as links the operator can
+ * click to view the document without opening the record.
+ */
+function RowFileCard({ label, savedFiles, isUploading, uploading, onPick }: {
+  label: string;
+  savedFiles: Array<{ url?: string; name?: string }>;
+  isUploading: boolean;
+  uploading?: boolean;
+  onPick: (files: File[]) => void;
+}) {
+  const links = savedFiles.filter((f) => f.url);
+  return (
+    <div>
+      <label className="flex w-full cursor-pointer items-center gap-3 rounded-md px-3.5 py-2.5" style={{ border: '1.5px dashed var(--line)', background: 'var(--panel-2, #f9faf8)', transition: 'border-color 0.15s ease' }}>
+        <svg width="26" height="26" viewBox="0 0 24 24" fill="none" className="flex-none" aria-hidden="true">
+          <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8l-5-5Z" stroke="var(--muted)" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+          <path d="M14 3v4a1 1 0 0 0 1 1h4" stroke="var(--muted)" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+        <span className="text-[12.5px]">
+          <span className="font-semibold" style={{ color: 'var(--ink)' }}>{isUploading ? 'Uploading…' : label}</span>
+          <span className="block text-[11.5px]" style={{ color: 'var(--muted)' }}>Pick several at once - uploaded on save</span>
+        </span>
+        <input
+          type="file"
+          multiple
+          disabled={uploading || isUploading}
+          className="sr-only"
+          tabIndex={-1}
+          aria-hidden="true"
+          onChange={(e) => { const picked = Array.from(e.target.files ?? []); if (picked.length > 0) onPick(picked); e.target.value = ''; }}
+        />
+      </label>
+      {links.length > 0 ? (
+        <div className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5">
+          {links.map((f, i) => (
+            <a
+              key={`${f.url}-${i}`}
+              href={f.url}
+              target="_blank"
+              rel="noreferrer"
+              className="text-[12px] underline"
+              style={{ color: 'var(--accent)' }}
+            >
+              {f.name || 'Document'}
+            </a>
+          ))}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 function TableInput({
   columns, value, onChange, specs, planner, onInjectTask, onScopeBump, fieldKey, uploading, uploadService: _uploadService, uploadPermission, onFilePick,
+  rowLabel, showPlannerHint = false,
 }: {
   columns: string[];
   value: Array<Record<string, unknown>>;
@@ -772,15 +814,20 @@ function TableInput({
   uploading?: boolean;
   uploadService: typeof uploadService;
   uploadPermission: string;
-  onFilePick: (fieldKey: string, rowIdx: number, colKey: string, file: File) => void;
+  onFilePick: (fieldKey: string, rowIdx: number, colKey: string, files: File[]) => void;
+  rowLabel?: string;
+  showPlannerHint?: boolean;
 }) {
+  const label = rowLabel ?? 'Task';
+  // Hooks before any early return so the hook count never varies between
+  // renders of this component.
+  const [addName, setAddName] = useState('');
+  const [addBusy, setAddBusy] = useState(false);
+  const [uploadingRowFile, setUploadingRowFile] = useState<string | null>(null);
   if (columns.length === 0) {
     return <p className="m-0 text-[12px]" style={{ color: 'var(--faint)' }}>No columns declared for this table.</p>;
   }
   const specByKey = new Map((specs ?? []).map((s) => [s.key, s]));
-  const [addName, setAddName] = useState('');
-  const [addBusy, setAddBusy] = useState(false);
-  const [uploadingRowFile, setUploadingRowFile] = useState<string | null>(null);
 
   function cellOptions(col: string, row: Record<string, unknown>): string[] {
     const spec = specByKey.get(col);
@@ -852,19 +899,24 @@ function TableInput({
     onChange(value.filter((_, i) => i !== rowIdx));
   }
 
-  async function handleFilePick(rowIdx: number, colKey: string, file: File): Promise<void> {
+  async function handleFilePick(rowIdx: number, colKey: string, files: File[]): Promise<void> {
+    if (files.length === 0) return;
     const uploadKey = `${rowIdx}|${colKey}`;
     setUploadingRowFile(uploadKey);
     try {
-      const descriptor = await _uploadService.upload(file, uploadPermission);
-      const existing = Array.isArray(value[rowIdx]?.[colKey])
-        ? (value[rowIdx][colKey] as Array<{ url?: string; name?: string; size?: number; mimetype?: string }>)
-        : value[rowIdx]?.[colKey]
-          ? [value[rowIdx][colKey] as { url?: string; name?: string; size?: number; mimetype?: string }]
+      // Several files picked at once: upload them all, then append every
+      // descriptor to the cell so a person's documents stack up like the
+      // site-image batch — not one file per click.
+      const descriptors = await Promise.all(files.map((f) => _uploadService.upload(f, uploadPermission)));
+      const current = value[rowIdx]?.[colKey];
+      const existing = Array.isArray(current)
+        ? current
+        : current
+          ? [current]
           : [];
-      const nextTable = value.map((r, i) => (i !== rowIdx ? r : { ...r, [colKey]: [...existing, descriptor] }));
+      const nextTable = value.map((r, i) => (i !== rowIdx ? r : { ...r, [colKey]: [...existing, ...descriptors] }));
       onChange(nextTable);
-    } catch { /* upload failed: cell stays empty */ }
+    } catch { /* upload failed: cell stays as it was */ }
     setUploadingRowFile(null);
   }
 
@@ -873,11 +925,11 @@ function TableInput({
       <div>
         <div className="flex flex-col gap-2">
           {value.map((row, rowIdx) => (
-            <SpecRowCard key={rowIdx} index={rowIdx + 1} row={row} columns={columns} specs={specs} planner={planner} onCell={(c, v) => setCell(rowIdx, c, v)} onRemove={() => removeRow(rowIdx)} onInjectTask={onInjectTask} onSetAddName={setAddName} addBusy={addBusy} uploading={uploading} uploadService={_uploadService} uploadPermission={uploadPermission} fieldKey={fieldKey} uploadingRowFile={uploadingRowFile} onFilePick={(fk, ri, ck, file) => void handleFilePick(ri, ck, file)} />
+            <SpecRowCard key={rowIdx} index={rowIdx + 1} row={row} columns={columns} specs={specs} planner={planner} rowLabel={label} showPlannerHint={showPlannerHint} onCell={(c, v) => setCell(rowIdx, c, v)} onRemove={() => removeRow(rowIdx)} onInjectTask={onInjectTask} onSetAddName={setAddName} addBusy={addBusy} uploading={uploading} uploadService={_uploadService} uploadPermission={uploadPermission} fieldKey={fieldKey} uploadingRowFile={uploadingRowFile} onFilePick={(fk, ri, ck, files) => void handleFilePick(ri, ck, files)} />
           ))}
-          <button type="button" onClick={addRow} className="w-full rounded-md px-3 py-2 text-[12.5px] font-medium" style={{ border: '1.5px dashed var(--line)', background: 'var(--panel-2, #f9faf8)', color: 'var(--ink)' }}>+ Add task</button>
+          <button type="button" onClick={addRow} className="w-full rounded-md px-3 py-2 text-[12.5px] font-medium" style={{ border: '1.5px dashed var(--line)', background: 'var(--panel-2, #f9faf8)', color: 'var(--ink)' }}>+ Add {label.toLowerCase()}</button>
         </div>
-        {value.length === 0 ? <p className="mt-1.5 m-0 text-[11.5px]" style={{ color: 'var(--faint)' }}>No tasks yet.</p> : null}
+        {value.length === 0 ? <p className="mt-1.5 m-0 text-[11.5px]" style={{ color: 'var(--faint)' }}>No {label.toLowerCase()}s yet.</p> : null}
       </div>
     );
   }
@@ -894,7 +946,7 @@ function TableInput({
         <span />
 
         {value.map((row, rowIdx) => (
-          <TableRow key={rowIdx} index={rowIdx + 1} row={row} columns={columns} specs={specs} planner={planner} onCell={(c, v) => setCell(rowIdx, c, v)} onRemove={() => removeRow(rowIdx)} onInjectTask={onInjectTask} fieldKey={fieldKey} uploadingRowFile={uploadingRowFile} uploading={uploading} onFilePick={(fk, ri, ck, file) => handleFilePick(ri, ck, file)} />
+          <TableRow key={rowIdx} index={rowIdx + 1} row={row} columns={columns} specs={specs} planner={planner} onCell={(c, v) => setCell(rowIdx, c, v)} onRemove={() => removeRow(rowIdx)} onInjectTask={onInjectTask} fieldKey={fieldKey} uploadingRowFile={uploadingRowFile} uploading={uploading} onFilePick={(fk, ri, ck, files) => handleFilePick(ri, ck, files)} />
         ))}
 
         <div className="col-span-full">
@@ -908,7 +960,7 @@ function TableInput({
 
 const TASK_CELL_CLASS = 'w-full rounded px-2 py-1.5 text-[12.5px]';
 
-function SpecRowCard({ index, row, columns, specs, planner, onCell, onRemove, onInjectTask, onSetAddName, addBusy, uploading, uploadService: _uploadService, uploadPermission, fieldKey, uploadingRowFile, onFilePick }: { index: number; row: Record<string, unknown>; columns: string[]; specs: NonNullable<RecordField['tableColumnSpecs']>; planner?: PlannerOptions; onCell: (col: string, v: string) => void; onRemove: () => void; onInjectTask?: (parentName: string | null, name: string) => Promise<string>; onSetAddName: (v: string) => void; addBusy: boolean; uploading?: boolean; uploadService: typeof uploadService; uploadPermission: string; fieldKey: string; uploadingRowFile: string | null; onFilePick?: (fieldKey: string, rowIdx: number, colKey: string, file: File) => void; }) {
+function SpecRowCard({ index, row, columns, specs, planner, onCell, onRemove, onInjectTask, onSetAddName, addBusy, uploading, uploadService: _uploadService, uploadPermission, fieldKey, uploadingRowFile, onFilePick, rowLabel = 'Task', showPlannerHint = false }: { index: number; row: Record<string, unknown>; columns: string[]; specs: NonNullable<RecordField['tableColumnSpecs']>; planner?: PlannerOptions; onCell: (col: string, v: string) => void; onRemove: () => void; onInjectTask?: (parentName: string | null, name: string) => Promise<string>; onSetAddName: (v: string) => void; addBusy: boolean; uploading?: boolean; uploadService: typeof uploadService; uploadPermission: string; fieldKey: string; uploadingRowFile: string | null; onFilePick?: (fieldKey: string, rowIdx: number, colKey: string, files: File[]) => void; rowLabel?: string; showPlannerHint?: boolean; }) {
   const specByKey = new Map(specs.map((s) => [s.key, s]));
   const cellVal = (c: string): string => row[c] === undefined || row[c] === null ? '' : String(row[c]);
   const selectCols = columns.filter((c) => specByKey.get(c)?.type === 'select');
@@ -933,20 +985,43 @@ function SpecRowCard({ index, row, columns, specs, planner, onCell, onRemove, on
     return unique;
   }
 
-  const filesOf = new Map(filesCols.map((c) => [c, specByKey.get(c)!]));
   const isFileCol = new Set(filesCols);
   const fileMap = new Map<string, string>();
   for (let i = 0; i < columns.length - 1; i++) {
     const next = columns[i + 1];
     if (next.startsWith('files') && isFileCol.has(next)) fileMap.set(columns[i], next);
   }
+  // File columns that render under their previous column (DSR plan pattern).
+  // Every other files column is standalone and gets its own block below.
+  const attachedFiles = new Set(fileMap.values());
+
+  const fileBlock = (colKey: string): ReactElement => {
+    const fc = specByKey.get(colKey)!;
+    const current = row[colKey] as Array<{ url?: string; name?: string }> | undefined;
+    const savedFiles = Array.isArray(current) ? current : current ? [current] : [];
+    const isUploading = uploadingRowFile === `${index - 1}|${colKey}`;
+    return (
+      <div style={{ marginTop: 6 }}>
+        <span className="mb-0.5 flex items-center gap-1 text-[10.5px] font-medium" style={{ color: 'var(--muted)' }}>{fc.label ?? colKey.replace(/([A-Z])/g, ' $1').toLowerCase()}</span>
+        <RowFileCard
+          label={isUploading ? 'Uploading…' : `${fc.label ?? colKey.replace(/([A-Z])/g, ' $1').toLowerCase()}`}
+          savedFiles={savedFiles}
+          isUploading={isUploading}
+          uploading={uploading}
+          onPick={(files) => { if (onFilePick) onFilePick(fieldKey, index - 1, colKey, files); }}
+        />
+      </div>
+    );
+  };
 
   return (
     <div style={{ border: '1px solid var(--line)', background: 'var(--panel)', borderRadius: 6, padding: 10 }}>
       <div className="flex items-center justify-between" style={{ marginBottom: 8 }}>
-        <span className="text-[11px] font-semibold uppercase tracking-wide" style={{ color: 'var(--muted)' }}>Task {index}</span>
-        {planner ? <span style={{ fontSize: 10, color: '#888' }}>planner: {planner.roots.length} roots / {Object.keys(planner.children).length} groups / {Object.keys(planner.idToNode).length} nodes</span> : <span style={{ fontSize: 10, color: '#888' }}>no planner</span>}
-        <button type="button" onClick={onRemove} className="text-[15px] leading-none" style={{ color: 'var(--muted)' }} aria-label={`Remove task ${index}`}>x</button>
+        <span className="text-[11px] font-semibold uppercase tracking-wide" style={{ color: 'var(--muted)' }}>{rowLabel} {index}</span>
+        {showPlannerHint ? (
+          planner ? <span style={{ fontSize: 10, color: '#888' }}>planner: {planner.roots.length} roots / {Object.keys(planner.children).length} groups / {Object.keys(planner.idToNode).length} nodes</span> : <span style={{ fontSize: 10, color: '#888' }}>no planner</span>
+        ) : null}
+        <button type="button" onClick={onRemove} className="text-[15px] leading-none" style={{ color: 'var(--muted)' }} aria-label={`Remove ${rowLabel.toLowerCase()} ${index}`}>x</button>
       </div>
       <div className="grid gap-3">
         {columns.map((c) => {
@@ -960,7 +1035,13 @@ function SpecRowCard({ index, row, columns, specs, planner, onCell, onRemove, on
           const val = cellVal(c);
           const isOther = isSelect && val === 'Others';
 
-          if (isFile) return null; // files render inline below their select
+          if (isFile) {
+            // Attached file columns (keyed 'files…') render below their
+            // previous column; the rest (KYC PAN / address-proof / photo
+            // docs) get their own labeled upload block.
+            if (attachedFiles.has(c)) return null;
+            return <div key={c}>{fileBlock(c)}</div>;
+          }
 
           const commitOthers = async (text: string): Promise<void> => {
             if (!text || !onInjectTask || !isSelect) { onCell(c, text); return; }
@@ -998,11 +1079,13 @@ function SpecRowCard({ index, row, columns, specs, planner, onCell, onRemove, on
                 return (
                   <div style={{ marginTop: 6 }}>
                     <span className="mb-0.5 flex items-center gap-1 text-[10.5px] font-medium" style={{ color: 'var(--muted)' }}>{fc.label ?? attachedFile.replace(/([A-Z])/g, ' $1').toLowerCase()}</span>
-                    <label className="inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-1 text-[10px] font-medium" style={{ border: '1px dashed var(--line)', background: 'var(--panel)', color: 'var(--accent)' }}>
-                      <input type="file" multiple disabled={uploading || isUploading} className="sr-only" onChange={(e) => { const picked = Array.from(e.target.files ?? []); if (picked.length > 0 && onFilePick) onFilePick(fieldKey, index - 1, attachedFile, picked[0]); e.target.value = ''; }} />
-                      {isUploading ? 'Uploading...' : uploading ? 'Saving...' : 'Add files'}
-                    </label>
-                    {savedFiles.length > 0 && <span className="mt-0.5 block text-[10px]" style={{ color: 'var(--muted)' }}>{savedFiles.map((f) => f.name || 'File').join(', ')}</span>}
+                    <RowFileCard
+                      label={isUploading ? 'Uploading…' : `${fc.label ?? attachedFile.replace(/([A-Z])/g, ' $1').toLowerCase()}`}
+                      savedFiles={savedFiles}
+                      isUploading={isUploading}
+                      uploading={uploading}
+                      onPick={(files) => { if (onFilePick) onFilePick(fieldKey, index - 1, attachedFile, files); }}
+                    />
                   </div>
                 );
               })()}
@@ -1035,7 +1118,7 @@ function SpecRowCard({ index, row, columns, specs, planner, onCell, onRemove, on
   );
 }
 
-function TableRow({ index, row, columns, onCell, onRemove, specs, planner, onInjectTask, fieldKey, uploadingRowFile, uploading, onFilePick }: { index: number; row: Record<string, unknown>; columns: string[]; onCell: (col: string, v: string) => void; onRemove: () => void; specs?: NonNullable<RecordField['tableColumnSpecs']>; planner?: PlannerOptions; onInjectTask?: (parentName: string | null, name: string) => Promise<string>; fieldKey: string; uploadingRowFile: string | null; uploading?: boolean; onFilePick?: (fieldKey: string, rowIdx: number, colKey: string, file: File) => void; }) {
+function TableRow({ index, row, columns, onCell, onRemove, specs, planner, onInjectTask, fieldKey, uploadingRowFile, uploading, onFilePick }: { index: number; row: Record<string, unknown>; columns: string[]; onCell: (col: string, v: string) => void; onRemove: () => void; specs?: NonNullable<RecordField['tableColumnSpecs']>; planner?: PlannerOptions; onInjectTask?: (parentName: string | null, name: string) => Promise<string>; fieldKey: string; uploadingRowFile: string | null; uploading?: boolean; onFilePick?: (fieldKey: string, rowIdx: number, colKey: string, files: File[]) => void; }) {
   const specByKey = new Map((specs ?? []).map((s) => [s.key, s]));
   return (
     <>
@@ -1046,13 +1129,16 @@ function TableRow({ index, row, columns, onCell, onRemove, specs, planner, onInj
           const current = row[c] as Array<{ url?: string; name?: string }> | undefined;
           const savedFiles = Array.isArray(current) ? current : current ? [current] : [];
           const isUploading = uploadingRowFile === `${index - 1}|${c}`;
+          const label = fieldSpec.label ?? c.replace(/([A-Z])/g, ' $1').toLowerCase();
           return (
             <span key={c} style={{ display: 'block' }}>
-              <label className="inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-1 text-[10px] font-medium" style={{ border: '1px dashed var(--line)', background: 'var(--panel)', color: 'var(--accent)' }}>
-                <input type="file" multiple disabled={uploading || isUploading} className="sr-only" onChange={(e) => { const picked = Array.from(e.target.files ?? []); if (picked.length > 0 && onFilePick) onFilePick(fieldKey, index - 1, c, picked[0]); e.target.value = ''; }} />
-                {isUploading ? 'Uploading...' : uploading ? 'Saving...' : 'Add files'}
-              </label>
-              {savedFiles.length > 0 && <span className="mt-0.5 block text-[10px]" style={{ color: 'var(--muted)' }}>{savedFiles.map((f) => f.name || 'File').join(', ')}</span>}
+              <RowFileCard
+                label={isUploading ? 'Uploading…' : label}
+                savedFiles={savedFiles}
+                isUploading={isUploading}
+                uploading={uploading}
+                onPick={(files) => { if (onFilePick) onFilePick(fieldKey, index - 1, c, files); }}
+              />
             </span>
           );
         }

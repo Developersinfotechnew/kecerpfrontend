@@ -50,7 +50,12 @@ export default function BackofficeOnboardingPage() {
     () =>
       rows.map((r) => {
         const code = String(r.data.fileCode ?? '');
-        const year = String(r.data.year ?? '');
+        // year is a calendar date now: the file number carries its year part.
+        // Legacy fiscal-year strings ("2025-26") that do not parse as a
+        // date fall through to the raw value.
+        const yearRaw = String(r.data.year ?? '');
+        const yearParsed = new Date(yearRaw);
+        const year = Number.isNaN(yearParsed.getTime()) ? yearRaw : String(yearParsed.getFullYear());
         const persons = Array.isArray(r.data.persons) ? (r.data.persons as unknown[]) : [];
         return {
           ref: r.ref,
@@ -128,7 +133,7 @@ export default function BackofficeOnboardingPage() {
               { key: 'org', label: 'Organization' },
               { key: 'file', label: 'File number' },
               { key: 'entity', label: 'Entity category' },
-              { key: 'ib', label: 'Introduced by' },
+              { key: 'ib', label: 'KEC employee' },
               { key: 'od', label: 'Onboarding date' },
               { key: 'proj', label: 'Linked project' },
               { key: 'pc', label: 'Persons', align: 'right' },

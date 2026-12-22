@@ -132,6 +132,13 @@ export interface RecordField {
   /** CR-11: row keys for a table field. Absent for every other type. */
   tableColumns?: string[];
   /**
+   * What the table editor calls each row (its card header, the remove button
+   * and the add button). Planner-backed task tables default to "Task"; a
+   * people table such as the Client KYC proprietor/partner/director list
+   * sets its own label. Absent = "Task" for planner tables, "Row" otherwise.
+   */
+  tableRowLabel?: string;
+  /**
    * Cell editors for a table field's rows, one spec per row key. A key
    * without a spec gets a free-text cell. A 'select' cell is fed from the
    * project planner's plan JSON — `parentCell` links a select cell to the

@@ -564,12 +564,19 @@ export function DataTable({
   rows,
   empty = 'Nothing to show.',
   dense,
+  onRowClick,
 }: {
   columns: Column[];
   rows: ReactNode[][];
   empty?: string;
   /** Tighter cells for wide registers: less row height, narrower column gaps. */
   dense?: boolean;
+  /**
+   * Register rows: clicking anywhere on the row opens it. Elements that
+   * keep their own behaviour (Edit / Delete buttons) stop the click from
+   * propagating to the row.
+   */
+  onRowClick?: (index: number) => void;
 }) {
   if (!rows.length) {
     return (
@@ -606,7 +613,12 @@ export function DataTable({
         </thead>
         <tbody>
           {rows.map((row, ri) => (
-            <tr key={ri} className="hover:bg-[#fafbfa]">
+            <tr
+              key={ri}
+              className={onRowClick ? 'hover:bg-[#fafbfa] cursor-pointer' : 'hover:bg-[#fafbfa]'}
+              onClick={onRowClick ? () => onRowClick(ri) : undefined}
+              style={onRowClick ? { userSelect: 'none' } : undefined}
+            >
               {row.map((cell, ci) => (
                 <td
                   key={ci}
