@@ -20,21 +20,32 @@ export interface ImportResult {
 }
 
 /**
- * Normalise a WBS task number for lookup: drop segment padding
- * (leading zeros, "01" -> "1") and a float-display tail ("9.0" -> "9").
- * Trailing zeros inside a segment are SIGNIFICANT — WBS "10", "20",
- * "10.01" must not collapse onto "1", "2", "1.1", or the sub-rows of
- * phase 10 get grafted onto phase 1's node on import.
+ * Normalise a WBS task number for lookup.
+ *
+ * The client's sheets store WBS as NUMBER cells, so the string the xlsx
+ * reader hands us carries the stored double's precision noise — 10.0601
+ * arrives as "10.060099999999998", 10.011 as "10.010999999999999".
+ * Trailing digits are SIGNIFICANT — "10", "20", "10.01" must never
+ * collapse onto "1", "2", "1.1", or the sub-rows of phase 10 get grafted
+ * onto phase 1's node on import.
  */
-const cleanNum = (s: string): string =>
-  s
+const cleanNum = (s: string): string => {
+  const t = s.trim();
+  if (/^-?\d+(\.\d+)?$/.test(t)) {
+    // Shortest decimal that round-trips the stored double — the Excel
+    // number cell "10.011" arrives as "10.010999999999999" and comes back
+    // to "10.011" here. Integer values lose their ".0" ("10.0" -> "10").
+    return String(Number(t));
+  }
+  // Non-numeric WBS text: strip leading-zero padding per segment only.
+  return t
     .split('.')
     .map((seg) => {
       const trimmed = seg.replace(/^0+/, '');
       return trimmed === '' ? '0' : trimmed;
     })
-    .join('.')
-    .replace(/\.0+$/, '');
+    .join('.');
+};
 
 const depKeys = (raw: string): string[] =>
   raw
@@ -255,7 +266,18 @@ export function importScheduleGrid(grid: string[][]): ImportResult {
     // suffixed key so earlier rows are not lost.
     const mapKey = byNum.has(num) ? `${num}_${byNum.size + 1}` : num;
     byNum.set(mapKey, node);
-    const parentNum = num.includes('.') ? cleanNum(num.slice(0, num.lastIndexOf('.'))) : null;
+    // Parent = the longest EXISTING string prefix of this number. The
+    // client's WBS is a flat decimal — 10 -> 10.01 (group) -> 10.011
+    // (activity under the group) — so "strip the last dot-segment" is wrong:
+    // the parent of 10.011 is 10.01, not 10. Walking from the longest prefix
+    // down (10.01 -> 10) lands on the deepest summary already imported.
+    let parentNum: string | null = null;
+    if (num.includes('.')) {
+      for (let len = num.length - 1; len >= 1; len -= 1) {
+        const pre = num.slice(0, len);
+        if (byNum.has(pre)) { parentNum = pre; break; }
+      }
+    }
     if (parentNum) {
       const parent = byNum.get(parentNum);
       if (parent) {
