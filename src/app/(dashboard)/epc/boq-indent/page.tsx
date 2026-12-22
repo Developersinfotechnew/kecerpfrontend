@@ -766,7 +766,7 @@ export default function EpcBoqIndentPage() {
             const q = Number(b.data.quantity) || 0;
             // A lump-sum line prints as one unit at the whole amount, so the
             // paper reads the same money the screen does.
-            const base: (string | number)[] = [
+            const base: string[] = [
               String(i + 1),
               b.ref,
               String(b.data.description ?? ''),
@@ -810,7 +810,7 @@ export default function EpcBoqIndentPage() {
           rows: lines.map((l, i) => {
             const b = boq.find((x) => x.ref === l.boqRef);
             const q = Number(b?.data.quantity ?? 0);
-            const base: (string | number)[] = [
+            const base: string[] = [
               String(i + 1),
               l.boqRef,
               String(b?.data.description ?? l.boqRef),
