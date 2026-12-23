@@ -256,3 +256,54 @@ export function buildL1PoDrafts(args: {
     drafts,
   };
 }
+
+/**
+ * Singular form: the whole RFQ as ONE purchase order — every awarded line
+ * on a single order, the RFQ's freight in full, numbers starting from the
+ * per-item series. The screens that draft a single PO row from an RFQ
+ * (boq-indent desk, comparative, cmp statement) hold and write this.
+ * null when buildL1PoDrafts has nothing to build.
+ */
+export function buildL1PoDraft(args: {
+  rfq: RecordRow;
+  view: RfqView;
+  stats: Map<string, SupplierStats>;
+  boqByRef: Map<string, RecordRow>;
+  projectSites: string[];
+  pos: RecordRow[];
+  vendors?: RecordRow[];
+  defaultTerms?: string;
+}): L1PoDraft | null {
+  const build = buildL1PoDrafts(args);
+  if (!build || build.drafts.length === 0) return null;
+  const basic = build.drafts.reduce((s, d) => s + d.basic, 0);
+  const gstAmt = Math.round(build.drafts.reduce((s, d) => s + d.gstAmt, 0) * 100) / 100;
+  const freight = build.drafts.reduce((s, d) => s + (Number(d.freight) || 0), 0);
+  const qty = build.drafts.reduce((s, d) => s + (Number(d.itemQty) || 0), 0);
+  return {
+    poNo: build.drafts[0].poNo,
+    item: build.drafts.map((d) => d.item).join('; '),
+    itemQty: String(qty),
+    lines: build.lines,
+    vendor: build.l1,
+    vendorGstin: build.vendorGstin,
+    vendorAddress: build.vendorAddress,
+    contact: build.contact,
+    phone: build.phone,
+    paymentTerms: build.paymentTerms,
+    gstPct: build.gstPct,
+    freight: freight > 0 ? String(Math.round(freight * 100) / 100) : '',
+    deliveryDays: build.deliveryDays,
+    deliveryDate: build.deliveryDate,
+    deliverySite: build.deliverySite,
+    value: String(Math.round((build.total / 100000) * 100) / 100),
+    basic,
+    gstAmt,
+    total: build.total,
+    totalWords: build.totalWords,
+    terms: build.terms,
+    remarks: '',
+    issuedBy: '',
+    sourceRfq: build.sourceRfq,
+  };
+}
