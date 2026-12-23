@@ -31,6 +31,7 @@ import {
   type SupplierStats,
 } from '@/lib/comparative';
 import { lineRate } from '@/lib/boq-price';
+import { rupeesInWords } from '@/lib/amount-words';
 import { buildL1PoDraft, poDraftData } from '@/lib/po-draft';
 import { openPrintReport } from '@/lib/print-report';
 import { projects, records } from '@/lib/services';
@@ -866,7 +867,7 @@ export function CmpTab({
       rows.push(['', 'Landed total', '', '', '', '', ...supplierCells((s) => Math.round((stats.get(s)?.landed ?? 0) * 100) / 100), '', '', '']);
       rows.push(['', 'Rank', '', '', '', '', ...supplierCells((s) => (stats.get(s)?.rank ? `L${stats.get(s)?.rank}` : 'Partial')), '', '', '']);
       rows.push(['', 'Total of awarded items', '', '', '', '', '', '', '', Math.round(awardedTotal(view, viewAwards) * 100) / 100]);
-      rows.push(['', 'Amount in words', '', '', '', '', '', '', '', inWords(Math.round(awardedTotal(view, viewAwards) * 100) / 100)]);
+      rows.push(['', 'Amount in words', '', '', '', '', '', '', '', rupeesInWords(Math.round(awardedTotal(view, viewAwards) * 100) / 100)]);
     }
     downloadCsv(`Commercial-${String(rfq.data.item ?? rfq.ref)}.csv`, rows);
   }
