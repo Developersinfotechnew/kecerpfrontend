@@ -20,13 +20,17 @@ import {
 } from '@/components/IndentDialog';
 import { RFQ_DEFAULT_TERMS, RfqFormBody, type RfqSupplierRow, type RfqTermRow } from '@/components/RfqFormBody';
 import { CmpTab } from '@/components/CmpStatement';
-import { supplierContact, suppliersOf, termsOf } from '@/lib/comparative';
+import { TermsEditor } from '@/components/TermsEditor';
+import { clausesFromTerms, standardPoTermsText } from '@/lib/po-terms';
+import { AWD_KEY, commStats, eligible, isCleared, l1Of, supplierContact, suppliersOf, termsOf, viewOf } from '@/lib/comparative';
 import { Button, Chip, DataTable, Grid, KpiGrid, Notice, PageHead, Panel } from '@/components/ui';
 import type { ChipTone } from '@/components/ui';
 import { toast } from '@/components/toast';
 import { deriveBoqLine, isLumpSum, lineAmount, lineRate, lineUnits, round2 } from '@/lib/boq-price';
+import { rupeesInWords } from '@/lib/amount-words';
+import { buildL1PoDraft, poDraftData, type L1PoDraft } from '@/lib/po-draft';
 import { openPrintReport } from '@/lib/print-report';
-import { records } from '@/lib/services';
+import { projects, records } from '@/lib/services';
 import { useSession } from '@/app/session';
 import type { RecordRow, RecordType } from '@/lib/types';
 
@@ -224,6 +228,25 @@ export default function EpcBoqIndentPage() {
   const [poLoading, setPoLoading] = useState(true);
   const [poError, setPoError] = useState<string | null>(null);
 
+  /* 3.1/4: the "Create PO to L1" draft on the Purchase order tab — pick an
+     RFQ, and the PO draft opens pre-filled from it and its L1 quotation. */
+  const [poType, setPoType] = useState<RecordType | null>(null);
+  const [l1RfqSel, setL1RfqSel] = useState('');
+  const [l1Busy, setL1Busy] = useState(false);
+  const [poDraft, setPoDraft] = useState<L1PoDraft | null>(null);
+  /* 4.1: the company GSTIN, entered under Company and project in the Print
+     and export tab and printed on every PO. */
+  const [companyGstin, setCompanyGstin] = useState('');
+  const [companyGstinBusy, setCompanyGstinBusy] = useState(false);
+  /* 5.2/5.3(e): the saved default terms (company_profile.defaultTerms) —
+     every new PO draft starts from them; the nine standard terms otherwise. */
+  const [defaultTerms, setDefaultTerms] = useState('');
+  const [defaultTermsBusy, setDefaultTermsBusy] = useState(false);
+  /* 3.2 delivery-site fallback (project names) + the vendor master the draft
+     lifts its GSTIN and registered address from. */
+  const [projectSites, setProjectSites] = useState<string[]>([]);
+  const [vendors, setVendors] = useState<RecordRow[]>([]);
+
   /**
    * Reloads both registers and reports whether the indent list itself read.
    *
@@ -310,9 +333,10 @@ export default function EpcBoqIndentPage() {
 
   /* RFQ + comparative tabs load independently so a missing register does not
      blank the desk; the comparative statement is built from the RFQ and quote
-     registers. */
+     registers. The po tab joins in 3.1: "Create PO to L1" picks an RFQ, so
+     the RFQ and quote registers are read there too. */
   useEffect(() => {
-    if (tab === 'rfq' || tab === 'cmp') void reloadRfqs();
+    if (tab === 'rfq' || tab === 'cmp' || tab === 'po') void reloadRfqs();
   }, [tab, reloadRfqs]);
 
   /* PO tab loads independently. */
@@ -331,6 +355,13 @@ export default function EpcBoqIndentPage() {
   useEffect(() => {
     if (tab === 'po') void reloadPos();
   }, [tab, reloadPos]);
+
+  /* 4.1: the L1-draft metadata and the company GSTIN load once on mount,
+     so the Print and export tab's Company and project entry is prefilled. */
+  useEffect(() => {
+    void loadPoMeta();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   /**
    * After a write: reload, then say what actually happened.
@@ -529,15 +560,27 @@ export default function EpcBoqIndentPage() {
   }
 
   /** The desk's Clear-all: every BOQ item, indent, RFQ and quote in the
-   *  desk's four registers. Callers arm the button first. */
+   *  desk's four registers. Callers arm the button first.
+   *
+   *  6.3: an RFQ that has a PO cannot be deleted until the PO is deleted —
+   *  a live PO still standing on an RFQ blocks the whole clear, named so
+   *  the operator knows which order to cancel or delete first. */
   async function clearAllData(): Promise<void> {
     try {
-      const [b, i, r, q] = await Promise.all([
+      const [b, i, r, q, poPage] = await Promise.all([
         records.list(BOQ_KEY, { limit: 1000 }),
         records.list(IND_KEY, { limit: 1000 }),
         records.list('rfq_registers', { limit: 1000 }),
         records.list('rfq_quotes', { limit: 1000 }),
+        records.list('purchase_orders', { limit: 1000 }),
       ]);
+      // 6.3: the live POs (anything not Cancelled or Closed) hold their RFQs.
+      const livePos = poPage.items.filter((p) => !['Cancelled', 'Closed'].includes(String(p.data.status ?? '')));
+      if (livePos.length > 0) {
+        const holdRefs = [...new Set(livePos.map((p) => String(p.data.poNo ?? p.ref)))];
+        toast(`Cannot clear — ${livePos.length} live PO${livePos.length === 1 ? '' : 's'} still stand${livePos.length === 1 ? 's' : ''} on the RFQs (${holdRefs.slice(0, 3).join(', ')}${holdRefs.length > 3 ? '…' : ''}). Cancel or delete them first.`, 'warn', 14000);
+        return;
+      }
       await Promise.all([
         ...q.items.map((x) => records.remove('rfq_quotes', x.id)),
         ...r.items.map((x) => records.remove('rfq_registers', x.id)),
@@ -653,7 +696,8 @@ export default function EpcBoqIndentPage() {
             prRef: String(q.data.rfqRef ?? ''),
             rfqRef,
             deliverySite: String(rfqRow?.data.deliverySite ?? ''),
-            terms: String(rfqRow?.data.rfqTerms ?? 'Standard list'),
+            // 5.2: start from the nine standard terms, not a stray RFQ text.
+            terms: standardPoTermsText(),
           },
         });
         await records.update('rfq_quotes', q.id, { data: { status: 'Accepted' } });
@@ -685,49 +729,372 @@ export default function EpcBoqIndentPage() {
       .catch(() => toast('Could not create PO.', 'warn'));
   }
 
+  /* 3.1/3.2 — "Create PO to L1": the metadata the draft pulls from.
+     Returns the fresh values (projectSites, vendors, companyGstin) so the
+     caller builds the draft from what was just read, not the last render's
+     state. */
+  async function loadPoMeta(): Promise<{ projectSites: string[]; vendors: RecordRow[]; companyGstin: string; defaultTerms: string }> {
+    let sites: string[] = [];
+    let vRows: RecordRow[] = [];
+    let gstin = '';
+    let terms = '';
+    try { setPoType(await records.type('purchase_orders')); } catch { setPoType(null); }
+    try {
+      const stages = await projects.list({ kind: 'stage' });
+      const names = new Set<string>();
+      for (const p of stages) if (String(p.name ?? '').trim()) names.add(String(p.name).trim());
+      sites = [...names];
+    } catch { sites = []; }
+    try { vRows = (await records.list('vendor_master', { limit: 500 })).items; } catch { vRows = []; }
+    /* 4.1: the company GSTIN and 5.2: the default terms — both read off the
+       one company_profile row. */
+    try {
+      const cp = (await records.list('company_profile', { limit: 1 })).items;
+      gstin = String(cp[0]?.data.gstNo ?? '').trim();
+      terms = String(cp[0]?.data.defaultTerms ?? '').trim();
+    } catch { /* the row may not exist yet */ }
+    setProjectSites(sites);
+    setVendors(vRows);
+    setCompanyGstin(gstin);
+    setDefaultTerms(terms);
+    return { projectSites: sites, vendors: vRows, companyGstin: gstin, defaultTerms: terms };
+  }
+
+  async function createPoFromL1(): Promise<void> {
+    const sel = String(l1RfqSel || '').trim();
+    const rfq = rfqs.find((r) => r.id === sel);
+    if (!rfq) {
+      toast('Pick an RFQ first, then Create PO to L1.', 'warn');
+      return;
+    }
+    setL1Busy(true);
+    try {
+      // The L1 ranking lives on the comparative statement: only a cleared
+      // statement's qualified suppliers are compared. Load the row here —
+      // a view built without it has no ranked suppliers at all.
+      let cstRow: RecordRow | undefined;
+      try {
+        const csts = (await records.list('comparative_statements', { limit: 500 })).items;
+        cstRow = csts.find((c) => String(c.data.rfqRef ?? '') === rfq.ref);
+      } catch { /* no statement register yet */ }
+      const rfqQuotes = quotes.filter((q) => String(q.data.rfqRef ?? '') === rfq.ref);
+      const boqRefMap = new Map(boq.map((b) => [b.ref, b]));
+      const view = viewOf(rfq, rfqQuotes, cstRow);
+      if (!isCleared(view.cst)) {
+        toast('Clear the technical evaluation before pulling the L1 PO draft.', 'warn', 8000);
+        return;
+      }
+      const stats = commStats(view, boqRefMap);
+      const meta = await loadPoMeta();
+      const draft = buildL1PoDraft({ rfq, view, stats, boqByRef: boqRefMap, projectSites: meta.projectSites, pos, vendors: meta.vendors, defaultTerms: meta.defaultTerms });
+      if (!draft) {
+        toast('No L1 supplier — no vendor has quoted every item on this RFQ.', 'warn', 8000);
+        return;
+      }
+      setPoDraft(draft);
+    } finally {
+      setL1Busy(false);
+    }
+  }
+
+  /** RecordForm hands back { data }; the draft is written to a PO row. */
+  async function savePoDraftL1(body: Record<string, unknown>): Promise<void> {
+    const data = (body.data ?? {}) as Record<string, unknown>;
+    try {
+      await records.create('purchase_orders', { data });
+      setPoDraft(null);
+      await reloadPos();
+      toast(`PO ${String(data.poNo ?? 'draft')} drafted from ${poDraft?.sourceRfq ?? 'the RFQ'} — vendor and rates inherited from the L1 quote.`, 'ok', 10000);
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Could not create the PO draft', 'warn', 10000);
+    }
+  }
+
+  /* 4.1/4.3 — the PO print: company GSTIN on the letterhead, item table
+     with the locked L1 rates, on-screen totals and the total in words. */
+  function printPoL1(po: RecordRow): void {
+    const d = po.data;
+    const rows = Array.isArray(d.lines) ? d.lines : [];
+    const basic = rows.reduce((s: number, r: Record<string, unknown>) => s + (Number(r.qty) || 0) * (Number(r.rate) || 0), 0);
+    const gstPct = Number(d.gstPct) || 0;
+    const gstAmt = (basic * gstPct) / 100;
+    const freight = Number(d.freight) || 0;
+    const total = basic + gstAmt + freight;
+    // 6.2: the printed copy of a cancelled order carries the CANCELLED mark.
+    const cancelled = String(d.status ?? '') === 'Cancelled';
+    openPrintReport({
+      title: 'Purchase Order',
+      sub: cancelled ? `${String(d.poNo ?? po.ref)} — CANCELLED` : String(d.poNo ?? po.ref),
+      meta: [
+        `Vendor: ${String(d.vendor ?? '')}`,
+        `Vendor GSTIN: ${String(d.vendorGstin ?? '') || '—'}`,
+        `Delivery: ${String(d.deliverySite ?? '') || '—'}`,
+      ],
+      tables: [
+        {
+          title: 'Items',
+          head: ['Sl', 'BOQ item', 'Description', 'Qty', 'Rate (₹)', 'Amount (₹)'],
+          aligns: ['left', 'left', 'left', 'right', 'right', 'right'],
+          rows: rows.map((r, i) => {
+            const amt = Math.round((Number(r.qty) || 0) * (Number(r.rate) || 0) * 100) / 100;
+            return [String(i + 1), String(r.boqRef ?? ''), String(r.desc ?? ''), String(r.qty ?? ''), String(r.rate ?? ''), inr(amt)];
+          }),
+        },
+      ],
+      notes: [
+        `Basic ${inr(basic)}  ·  GST ${gstPct}% ${inr(gstAmt)}  ·  Freight ${inr(freight)}  ·  Total ${inr(total)}`,
+        `Total in words: ${rupeesInWords(total)}`,
+        `Payment terms: ${String(d.paymentTerms ?? '') || '—'}  ·  Delivery date: ${fmtDay(d.deliveryDate)}`,
+        `Remarks: ${String(d.remarks ?? '') || '—'}`,
+        // 5.1: the terms are ours, printed on the order as numbered clauses.
+        // Each PO keeps its own copy, so this is exactly this order's list.
+        ...clausesFromTerms(String(d.terms ?? '')).map((c, i) => `Terms — ${i + 1}. ${c}`),
+      ].join('\n'),
+      signatures: [`Issued by: ${String(d.issuedBy ?? '')}`, 'Authorised signatory'],
+      companyGstin,
+    });
+  }
+
+  /* 4.1: write (or update) the single company_profile row. The GSTIN prints
+     on every PO, so there is exactly one row. */
+  async function saveCompanyGstin(gstin: string): Promise<void> {
+    setCompanyGstinBusy(true);
+    try {
+      const existing = (await records.list('company_profile', { limit: 1 })).items;
+      // One row per company: update the existing row in place, keep whatever
+      // company name it already carries.
+      const data = {
+        company: existing.length ? String(existing[0].data.company ?? 'KEC Agritech') : 'KEC Agritech',
+        gstNo: gstin,
+      };
+      if (existing.length) await records.update('company_profile', existing[0].id, { data });
+      else await records.create('company_profile', { data });
+      setCompanyGstin(gstin);
+      toast('Company GSTIN saved — it now prints on every PO.', 'ok', 6000);
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Could not save the company GSTIN.', 'warn', 8000);
+    } finally {
+      setCompanyGstinBusy(false);
+    }
+  }
+
+  /* 5.3(e): "Save these as default terms" — the clause list typed in a PO
+     draft becomes the starting list for every new PO. A $set patch on the
+     same company_profile row: it touches defaultTerms only, the GSTIN is
+     kept. Issued orders are untouched — each keeps its own copy. */
+  async function saveDefaultTerms(terms: string): Promise<void> {
+    setDefaultTermsBusy(true);
+    try {
+      const existing = (await records.list('company_profile', { limit: 1 })).items;
+      const id = existing.length ? existing[0].id : null;
+      if (id) await records.update('company_profile', id, { data: { defaultTerms: terms } });
+      else await records.create('company_profile', { data: { company: 'KEC Agritech', defaultTerms: terms } });
+      setDefaultTerms(terms);
+      toast('Default terms saved — every new PO starts from this list.', 'ok', 6000);
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Could not save the default terms.', 'warn', 8000);
+    } finally {
+      setDefaultTermsBusy(false);
+    }
+  }
+
+  /* Spec 6 — issue, cancellation and correction.
+   *
+   *   6.1  Issue is accepted only when the vendor is still Qualified and
+   *        L1, at least one item has a quantity, and the delivery date and
+   *        the issuer's name are filled.
+   *   6.2  On issue the status changes to Issued, the date is recorded, the
+   *        entries lock, the items are marked as awarded to the vendor, and
+   *        the RFQ shows Awarded.
+   *
+   * The row actions (the PoTab's action column):
+   *   Cancel PO      issued orders. Printed copy then carries a CANCELLED mark.
+   *   Revert to draft issued orders that need correction.
+   *   Reopen as draft cancelled orders, if no other live PO exists on the same RFQ.
+   *   Delete         Drafts only.
+   */
+
+  /** The award lines for one RFQ, live from the award_lines register. */
+  async function awardsOfRfq(rfqRef: string): Promise<RecordRow[]> {
+    try {
+      const page = await records.list(AWD_KEY, { limit: 500 });
+      return page.items.filter((a) => String(a.data.rfqRef ?? '') === rfqRef);
+    } catch {
+      return [];
+    }
+  }
+
+  /** 6.2: mark the RFQ's items as awarded to the vendor (or un-mark on
+   *  cancel/revert). The RFQ shows Awarded while an order stands. */
+  async function markAwards(rfqRef: string, vendor: string, on: boolean): Promise<void> {
+    const awards = await awardsOfRfq(rfqRef);
+    for (const a of awards) {
+      try {
+        await records.update(AWD_KEY, a.id, {
+          data: on
+            ? { status: 'Awarded', vendor }
+            : { status: 'Cancelled' },
+        });
+      } catch { /* one line failing must not stop the rest */ }
+    }
+    const rfqRow = rfqs.find((x) => x.ref === rfqRef);
+    if (rfqRow) {
+      try {
+        // On: the RFQ shows Awarded. Off: back to the post-evaluation state
+        // an issued order used to land in.
+        await records.update('rfq_registers', rfqRow.id, {
+          data: { status: on ? 'Awarded' : 'PO placed' },
+        });
+      } catch { /* the PO itself is the source of truth */ }
+    }
+  }
+
+  /** A live PO on an RFQ: anything that is not Cancelled and not Closed.
+   *  `excludeId` drops the order itself — it is still counted live in the
+   *  in-memory list the moment it goes Cancelled. */
+  function livePoCount(ref: string, excludeId?: string): number {
+    return pos.filter(
+      (p) =>
+        p.id !== excludeId &&
+        String(p.data.rfqRef ?? '').trim() === ref &&
+        !['Cancelled', 'Closed'].includes(String(p.data.status ?? '')),
+    ).length;
+  }
+
+  /** 6.1: issue the draft order after checking the preview. */
+  async function issuePo(r: RecordRow): Promise<void> {
+    const poVendor = String(r.data.vendor ?? '').trim();
+    const deliveryDate = String(r.data.deliveryDate ?? '').trim();
+    if (!deliveryDate) {
+      toast('The delivery date must be filled before the order is issued.', 'warn', 8000);
+      return;
+    }
+    // 6.1: at least one item carries a quantity.
+    const lineRows = Array.isArray(r.data.lines) ? r.data.lines : [];
+    const qtyOk = Number(r.data.qty) > 0 || lineRows.some((l: Record<string, unknown>) => Number(l.qty) > 0);
+    if (!qtyOk) {
+      toast('At least one item needs a quantity before the order is issued.', 'warn', 8000);
+      return;
+    }
+    // 2.3/6.1: re-check the vendor is still Qualified and L1 when issuing.
+    const rfqRef = String(r.data.rfqRef ?? '').trim();
+    if (rfqRef) {
+      const rfqRow = rfqs.find((x) => x.ref === rfqRef);
+      if (rfqRow) {
+        const rfqQuotes = quotes.filter((q) => String(q.data.rfqRef ?? '') === rfqRow.ref);
+        const boqRefMap = new Map(boq.map((b) => [b.ref, b]));
+        const view = viewOf(rfqRow, rfqQuotes, undefined);
+        const stats = commStats(view, boqRefMap);
+        const currentL1 = l1Of(stats);
+        if (currentL1 && poVendor !== currentL1) {
+          toast(`PO cannot be issued — ${poVendor} is no longer L1. Current L1: ${currentL1}.`, 'warn', 12000);
+          return;
+        }
+        if (currentL1 && !eligible(view, currentL1)) {
+          toast(`PO cannot be issued — L1 vendor ${currentL1} is no longer Qualified in technical evaluation.`, 'warn', 12000);
+          return;
+        }
+      }
+    }
+    // 4.4/6.1: the issuer's name is filled.
+    const issuedBy = String(r.data.issuedBy ?? '').trim();
+    const name = issuedBy || String(window.prompt('Name of the person issuing the order:') ?? '').trim();
+    if (!name) {
+      toast('The issuer name is required before the order can be issued.', 'warn', 10000);
+      return;
+    }
+    const today = new Date();
+    const issuedOn = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
+    try {
+      await records.update('purchase_orders', r.id, {
+        data: { status: 'Issued', issuedBy: name, issuedOn },
+      });
+      // 6.2: the items are marked as awarded to this vendor, the RFQ shows Awarded.
+      if (rfqRef) await markAwards(rfqRef, poVendor, true);
+      await reloadPos();
+      toast(`PO ${String(r.data.poNo ?? r.ref)} issued and locked on ${issuedOn}.`, 'ok', 8000);
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Could not issue the PO.', 'warn', 10000);
+    }
+  }
+
+  /** A plain status move that is not issue/cancel (e.g. In production,
+   *  Delivered) — the entries on an issued order are locked, so these are
+   *  recorded without re-checking L1. */
+  async function setPoStatus(r: RecordRow, status: string): Promise<void> {
+    try {
+      await records.update('purchase_orders', r.id, { data: { status } });
+      await reloadPos();
+      toast(`PO ${String(r.data.poNo ?? r.ref)} is now ${status}.`, 'ok', 6000);
+    } catch {
+      toast('Could not update PO status.', 'warn');
+    }
+  }
+
+  /** 6.2 action: cancel an issued order. The armed second-click on the row
+   *  button is the confirmation; the printed copy then carries the
+   *  CANCELLED mark, and the award lines and the RFQ are un-marked when no
+   *  other live PO stands on the RFQ. */
+  async function cancelPo(r: RecordRow): Promise<void> {
+    try {
+      await records.update('purchase_orders', r.id, { data: { status: 'Cancelled' } });
+      const rfqRef = String(r.data.rfqRef ?? '').trim();
+      if (rfqRef && livePoCount(rfqRef, r.id) === 0) await markAwards(rfqRef, '', false);
+      await reloadPos();
+      toast(`PO ${String(r.data.poNo ?? r.ref)} cancelled.`, 'ok', 6000);
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Could not cancel the PO.', 'warn', 8000);
+    }
+  }
+
+  /** 6.2 action: revert an issued order that needs correction. The armed
+   *  second-click on the row button is the confirmation. Back to Draft with
+   *  its values intact — the corrections happen, then issue again. */
+  async function revertPoToDraft(r: RecordRow): Promise<void> {
+    try {
+      await records.update('purchase_orders', r.id, { data: { status: 'Draft' } });
+      const rfqRef = String(r.data.rfqRef ?? '').trim();
+      if (rfqRef && livePoCount(rfqRef, r.id) === 0) await markAwards(rfqRef, '', false);
+      await reloadPos();
+      toast(`PO ${String(r.data.poNo ?? r.ref)} is a draft again — correct it and issue.`, 'ok', 8000);
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Could not revert the PO to draft.', 'warn', 8000);
+    }
+  }
+
+  /** 6.2 action: reopen a cancelled order as a live draft — only while no
+   *  other live PO exists on the same RFQ. (The order itself is already
+   *  Cancelled, so it is not in the live count: the gate is "any other".) */
+  async function reopenPo(r: RecordRow): Promise<void> {
+    const rfqRef = String(r.data.rfqRef ?? '').trim();
+    if (rfqRef && livePoCount(rfqRef) > 0) {
+      toast('Another live PO already exists on this RFQ — the cancelled order cannot be reopened.', 'warn', 10000);
+      return;
+    }
+    try {
+      await records.update('purchase_orders', r.id, { data: { status: 'Draft' } });
+      await reloadPos();
+      toast(`PO ${String(r.data.poNo ?? r.ref)} reopened as a draft.`, 'ok', 6000);
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Could not reopen the PO.', 'warn', 8000);
+    }
+  }
+
+  /** 6.2 action: delete — Drafts only. The armed second-click on the row
+   *  button is the confirmation; the button labels the state ("Delete" →
+   *  "Click to delete"). */
   async function removePo(r: RecordRow): Promise<void> {
-    if (!window.confirm(`Delete PO ${r.ref}? This cannot be undone.`)) return;
+    const s = String(r.data.status ?? 'Draft');
+    if (s !== 'Draft') {
+      toast('Only draft orders can be deleted. Cancel it first.', 'warn', 8000);
+      return;
+    }
     try {
       await records.remove('purchase_orders', r.id);
       await reloadPos();
       toast('PO deleted.', 'ok');
     } catch {
       toast('Could not delete.', 'warn');
-    }
-  }
-
-  async function updatePoStatus(r: RecordRow, status: string): Promise<void> {
-    // 2.3: re-check L1 status when the order is issued.
-    if (String(r.data.status ?? '') === 'Draft' && status !== 'Draft' && status !== 'Cancelled') {
-      const rfqRef = String(r.data.rfqRef ?? '').trim();
-      if (rfqRef) {
-        const rfqRow = rfqs.find((x) => x.ref === rfqRef);
-        const rfqQuotes = rfqRow
-          ? quotes.filter((q) => String(q.data.rfqRef ?? '') === rfqRow.ref)
-          : [];
-        if (rfqRow) {
-          const { viewOf, eligible, l1Of, commStats } = await import('@/lib/comparative');
-          const boqRefMap = new Map(boq.map((b) => [b.ref, b]));
-          const view = viewOf(rfqRow, rfqQuotes, undefined);
-          const stats = commStats(view, boqRefMap);
-          const currentL1 = l1Of(stats);
-          const poVendor = String(r.data.vendor ?? '').trim();
-          if (currentL1 && poVendor !== currentL1) {
-            toast(`PO cannot be issued — ${poVendor} is no longer L1. Current L1: ${currentL1}.`, 'warn', 12000);
-            return;
-          }
-          if (currentL1 && !eligible(view, currentL1)) {
-            toast(`PO cannot be issued — L1 vendor ${currentL1} is no longer Qualified in technical evaluation.`, 'warn', 12000);
-            return;
-          }
-        }
-      }
-    }
-    try {
-      await records.update('purchase_orders', r.id, { data: { status } });
-      await reloadPos();
-    } catch {
-      toast('Could not update PO status.', 'warn');
     }
   }
 
@@ -1129,7 +1496,17 @@ export default function EpcBoqIndentPage() {
               }}
               onCreateManual={createPoManual}
               onDelete={(r) => void removePo(r)}
-              onStatus={(r, s) => void updatePoStatus(r, s)}
+              onIssue={(r) => void issuePo(r)}
+              onCancel={(r) => void cancelPo(r)}
+              onRevert={(r) => void revertPoToDraft(r)}
+              onReopen={(r) => void reopenPo(r)}
+              onSetStatus={(r, s) => void setPoStatus(r, s)}
+              rfqs={rfqs}
+              l1RfqSel={l1RfqSel}
+              onL1RfqSel={(id) => setL1RfqSel(id)}
+              onCreateL1={createPoFromL1}
+              l1Busy={l1Busy}
+              onPrintPo={(r) => printPoL1(r)}
             />
           ) : null}
 
@@ -1158,6 +1535,10 @@ export default function EpcBoqIndentPage() {
               onNew={() => setDlg('new')}
               mayNew={mayCreate}
               onGoPr={() => setTab('pr')}
+              companyGstin={companyGstin}
+              onCompanyGstin={setCompanyGstin}
+              onSaveCompanyGstin={(v) => void saveCompanyGstin(v)}
+              companyGstinBusy={companyGstinBusy}
             />
           ) : null}
         </>
@@ -1191,6 +1572,51 @@ export default function EpcBoqIndentPage() {
             setBoqForm(null);
             await load();
           }}
+        />
+      ) : null}
+
+      {/* 3.1/4 — the L1 PO draft: the PO form opens pre-filled from the
+          chosen RFQ and its L1 quotation; the 4.3 on-screen totals ride on
+          the strip under the title. */}
+      {poType && poDraft ? (
+        <RecordForm
+          type={poType}
+          record={null}
+          initialValues={{
+            ...poDraftData(poDraft),
+            item: poDraft.lines.map((l) => `${l.boqRef} ${l.desc}`.trim()).join('; ') || poDraft.poNo,
+            qty: String(poDraft.lines.reduce((s, l) => s + (Number(l.qty) || 0), 0)),
+            status: 'Draft',
+            serviceLine: 'EPC',
+            discipline: 'Process',
+            prRef: poDraft.sourceRfq,
+            rfqRef: poDraft.sourceRfq,
+          }}
+          headerNote={
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px 18px' }}>
+              <span>Source RFQ: <b>{poDraft.sourceRfq}</b> · Vendor (L1): <b>{poDraft.vendor}</b></span>
+              <span>Basic ₹{poDraft.basic.toLocaleString('en-IN', { maximumFractionDigits: 2 })}</span>
+              <span>GST {Number(poDraft.gstPct) || 0}% ₹{poDraft.gstAmt.toLocaleString('en-IN', { maximumFractionDigits: 2 })}</span>
+              <span>Freight ₹{poDraft.freight ? Number(poDraft.freight).toLocaleString('en-IN', { maximumFractionDigits: 2 }) : '0'}</span>
+              <span style={{ fontWeight: 600 }}>Total ₹{poDraft.total.toLocaleString('en-IN', { maximumFractionDigits: 2 })}</span>
+              <span>{poDraft.totalWords}</span>
+            </div>
+          }
+          fieldOverrides={{
+            /* 5.3: the terms field renders the clause editor instead of a
+               plain input — the value still lands on the row as the
+               numbered clause list. */
+            terms: ({ value, onChange }) => (
+              <TermsEditor
+                value={String(value ?? '')}
+                onChange={(t) => onChange(t)}
+                onSaveDefault={saveDefaultTerms}
+                savingDefault={defaultTermsBusy}
+              />
+            ),
+          }}
+          onCancel={() => setPoDraft(null)}
+          onSubmit={savePoDraftL1}
         />
       ) : null}
 
@@ -1272,7 +1698,9 @@ function Overview({
   const openRfqs = useMemo(
     () => rfqs.filter((r) => {
       const s = String(r.data.status ?? '');
-      return s !== 'Awarded' && s !== 'Closed';
+      // 6.2: Awarded is a live state — the L1 PO stands on the RFQ, so it
+      // stays in the open list exactly like PO placed does.
+      return s !== 'Closed';
     }),
     [rfqs],
   );
@@ -1334,7 +1762,7 @@ function Overview({
                   <div key={r.id} className="flex flex-wrap items-center gap-2 py-1.5 text-[13px]">
                     <span className="num text-[12px]" style={{ color: 'var(--muted)' }}>{r.ref}</span>
                     <span className="font-medium">{String(r.data.item ?? '')}</span>
-                    <Chip tone={s === 'Closed' || s === 'PO placed' ? 'ok' : s === 'Awaiting offers' ? 'warn' : 'mute'}>{s || '—'}</Chip>
+                    <Chip tone={s === 'Closed' || s === 'PO placed' || s === 'Awarded' ? 'ok' : s === 'Awaiting offers' ? 'warn' : 'mute'}>{s || '—'}</Chip>
                     <span className="num ml-auto text-[12px]" style={{ color: 'var(--muted)' }}>
                       {String(r.data.vendorsInvited ?? 0)} vendors
                     </span>
@@ -1687,6 +2115,10 @@ function PrintTab({
   onNew,
   mayNew,
   onGoPr,
+  companyGstin,
+  onCompanyGstin,
+  onSaveCompanyGstin,
+  companyGstinBusy,
 }: {
   doc: 'boq' | 'pr';
   prId: string;
@@ -1702,6 +2134,12 @@ function PrintTab({
   onNew: () => void;
   mayNew: boolean;
   onGoPr: () => void;
+  /* 4.1: "Our company GSTIN is entered once under Company and project in the
+     Print and export tab and appears on every PO." */
+  companyGstin: string;
+  onCompanyGstin: (v: string) => void;
+  onSaveCompanyGstin: (v: string) => void;
+  companyGstinBusy: boolean;
 }) {
   const sel = (
     <select
@@ -1730,6 +2168,28 @@ function PrintTab({
 
   return (
     <>
+      {/* 4.1: the company identity for the print letterhead — entered once,
+          printed on every PO. */}
+      <Panel title="Company and project" sub="The company GSTIN appears on every PO print.">
+        <div className="flex flex-wrap items-end gap-2">
+          <label className="text-[12px]" style={{ color: 'var(--muted)', width: 280 }}>
+            Company GSTIN
+            <input
+              className="mt-1 w-full rounded px-2.5 py-[6px] text-[13px] outline-none"
+              style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }}
+              value={companyGstin}
+              onChange={(e) => onCompanyGstin(e.target.value)}
+              placeholder="e.g. 29ABCCL1234D1Z5"
+            />
+          </label>
+          <Button variant="primary" disabled={companyGstinBusy} onClick={() => onSaveCompanyGstin(companyGstin)}>
+            {companyGstinBusy ? 'Saving…' : 'Save'}
+          </Button>
+          <span className="text-[12px]" style={{ color: 'var(--muted)' }}>
+            {companyGstin.trim() ? 'Printed on every PO.' : 'Not entered yet — PO prints carry an empty GSTIN field.'}
+          </span>
+        </div>
+      </Panel>
       <Panel title="Document">
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
@@ -1793,6 +2253,8 @@ const PO_STATUS_TONE: Record<string, 'ok' | 'info' | 'warn' | 'bad' | 'mute'> = 
   'Pending approval': 'warn',
   Approved: 'ok',
   Rejected: 'bad',
+  Issued: 'ok',
+  Cancelled: 'bad',
   'In production': 'info',
   'Part received': 'info',
   'On track': 'ok',
@@ -1809,7 +2271,17 @@ function PoTab({
   onCreateFromAwards,
   onCreateManual,
   onDelete,
-  onStatus,
+  onIssue,
+  onCancel,
+  onRevert,
+  onReopen,
+  onSetStatus,
+  rfqs,
+  l1RfqSel,
+  onL1RfqSel,
+  onCreateL1,
+  l1Busy,
+  onPrintPo,
 }: {
   pos: RecordRow[];
   loading: boolean;
@@ -1818,16 +2290,57 @@ function PoTab({
   onCreateFromAwards: () => void;
   onCreateManual: () => void;
   onDelete: (r: RecordRow) => void;
-  onStatus: (r: RecordRow, s: string) => void;
+  /* Spec 6: issue / cancel / revert-to-draft / reopen-a-cancelled order. */
+  onIssue: (r: RecordRow) => void;
+  onCancel: (r: RecordRow) => void;
+  onRevert: (r: RecordRow) => void;
+  onReopen: (r: RecordRow) => void;
+  /** Plain lifecycle moves on an already-issued order (In production, …). */
+  onSetStatus: (r: RecordRow, s: string) => void;
+  /* 3.1/3.2: "Create PO to L1" — pick an RFQ, then open the pre-filled draft. */
+  rfqs: RecordRow[];
+  l1RfqSel: string;
+  onL1RfqSel: (id: string) => void;
+  onCreateL1: () => void;
+  l1Busy: boolean;
+  /* 4.1/4.3: print the PO with the company GSTIN and on-screen totals. */
+  onPrintPo: (r: RecordRow) => void;
 }) {
   // Execution lens: the PO value is money, so it stays out of the
   // execution view.
   const money = useMoney();
+  /* The armed second-click (6.2 "Needs a second click to confirm"): the first
+     press arms the button for 3.5 s; a press inside that window is the
+     confirm, which runs the action. Reset on any other row or a re-arm.
+     Cancel, Revert to draft and Delete are all armed this way. */
+  const [armed, setArmed] = useState<{ id: string; act: 'cancel' | 'revert' | 'delete'; at: number } | null>(null);
+  const arm = (id: string, act: 'cancel' | 'revert' | 'delete'): boolean => {
+    const now = Date.now();
+    if (armed && armed.id === id && armed.act === act && now - armed.at < 3500) {
+      setArmed(null);
+      return true;
+    }
+    setArmed({ id, act, at: now });
+    return false;
+  };
   return (
     <Panel title="Purchase orders" sub={`${pos.length} raised`} bodyless actions={
-      <div className="flex flex-wrap gap-2">
+      <div className="flex flex-wrap items-center gap-2">
         <Button variant="primary" onClick={onCreateFromAwards}>Create from awarded quotes</Button>
         <Button onClick={onCreateManual}>Create PO manually</Button>
+        {/* 3.1: build the single L1 PO draft from a chosen RFQ + its L1 quote. */}
+        <select
+          value={l1RfqSel}
+          onChange={(e) => onL1RfqSel(e.target.value)}
+          className="rounded px-2 py-1.5 text-[13px]"
+          style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)', maxWidth: 240 }}
+        >
+          <option value="">RFQ for L1 PO…</option>
+          {rfqs.map((r) => (
+            <option key={r.id} value={r.id}>{String(r.data.item ?? r.ref)}</option>
+          ))}
+        </select>
+        <Button variant="small" disabled={l1Busy} onClick={onCreateL1}>Create PO to L1</Button>
       </div>
     }>
       {error ? <Notice>{error}</Notice> : null}
@@ -1861,18 +2374,60 @@ function PoTab({
                   String(p.data.prRef ?? '') || '—',
                   String(p.data.rfqRef ?? '') || '—',
                   <span key="status"><Chip tone={PO_STATUS_TONE[s] ?? 'mute'}>{s || '—'}</Chip></span>,
-                  <span key="actions" className="flex items-center gap-2">
-                    <select
-                      value={s}
-                      onChange={(e) => onStatus(p, e.target.value)}
-                      className="rounded px-1.5 py-1 text-[12px]"
-                      style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }}
-                    >
-                      {Object.keys(PO_STATUS_TONE).map((w) => (
-                        <option key={w} value={w}>{w}</option>
-                      ))}
-                    </select>
-                    <Button variant="small" onClick={() => onDelete(p)}>Delete</Button>
+                  <span key="actions" className="flex flex-wrap items-center gap-2">
+                    {/* Spec 6 action column, one primary verb per state:
+                          Draft      -> Issue PO (6.1 gate + 6.2 award marking)
+                          Issued     -> Cancel PO / Revert to draft
+                          Cancelled  -> Reopen as draft (no other live PO on the RFQ)
+                          else       -> lifecycle moves (In production, Delivered, …) */}
+                    {s === 'Draft' ? (
+                      <Button variant="small" onClick={() => onIssue(p)}>Issue PO</Button>
+                    ) : s === 'Issued' ? (
+                      <>
+                        <Button
+                          variant="small"
+                          onClick={() => { if (arm(p.id, 'cancel')) onCancel(p); }}
+                          className={armed?.id === p.id && armed.act === 'cancel' ? 'font-semibold' : ''}
+                        >
+                          {armed?.id === p.id && armed.act === 'cancel' ? 'Click again to cancel' : 'Cancel PO'}
+                        </Button>
+                        <Button
+                          variant="small"
+                          onClick={() => { if (arm(p.id, 'revert')) onRevert(p); }}
+                          className={armed?.id === p.id && armed.act === 'revert' ? 'font-semibold' : ''}
+                        >
+                          {armed?.id === p.id && armed.act === 'revert' ? 'Click again to revert' : 'Revert to draft'}
+                        </Button>
+                      </>
+                    ) : s === 'Cancelled' ? (
+                      <Button variant="small" onClick={() => onReopen(p)}>Reopen as draft</Button>
+                    ) : null}
+                    {s !== 'Draft' && s !== 'Issued' && s !== 'Cancelled' ? (
+                      <select
+                        value={s}
+                        onChange={(e) => onSetStatus(p, e.target.value)}
+                        className="rounded px-1.5 py-1 text-[12px]"
+                        style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }}
+                      >
+                        {['In production', 'Part received', 'On track', 'Delayed', 'Delivered', 'Closed'].map((w) => (
+                          <option key={w} value={w}>{w}</option>
+                        ))}
+                      </select>
+                    ) : null}
+                    {/* 4.1/4.3: the PO print exists for L1-draft orders —
+                        the rows that carry the locked-rate item table. */}
+                    {Array.isArray(p.data.lines) ? (
+                      <Button variant="small" onClick={() => onPrintPo(p)}>Print</Button>
+                    ) : null}
+                    {s === 'Draft' ? (
+                      <Button
+                        variant="small"
+                        onClick={() => { if (arm(p.id, 'delete')) onDelete(p); }}
+                        className={armed?.id === p.id && armed.act === 'delete' ? 'font-semibold' : ''}
+                      >
+                        {armed?.id === p.id && armed.act === 'delete' ? 'Click again to delete' : 'Delete'}
+                      </Button>
+                    ) : null}
                   </span>,
                 ];
               })
@@ -2419,7 +2974,7 @@ function RfqTab({
                     <span key="v" className="num">{String(r.data.vendorsInvited ?? 0)}</span>,
                     <span key="o" className="num">{quotes.filter((q) => String(q.data.rfqRef ?? '') === r.ref).length}</span>,
                     <span key="due" className="whitespace-nowrap">{fmtDay(r.data.dueDate)}</span>,
-                    <span key="s"><Chip tone={s === 'Closed' || s === 'PO placed' ? 'ok' : s === 'Awaiting offers' ? 'warn' : 'mute'}>{s || '—'}</Chip></span>,
+                    <span key="s"><Chip tone={s === 'Closed' || s === 'PO placed' || s === 'Awarded' ? 'ok' : s === 'Awaiting offers' ? 'warn' : 'mute'}>{s || '—'}</Chip></span>,
                     <span key="a"><Button variant="small" onClick={() => openRfq(r)}>Open</Button></span>,
                   ];
                 })}

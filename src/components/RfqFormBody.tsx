@@ -286,7 +286,9 @@ export function RfqFormBody({
         <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
           Status
           <select className={inp} style={inpStyle} value={status} onChange={(e) => setStatus(e.target.value)}>
-            {['Not yet issued', 'RFQ issued', 'Awaiting offers', 'Offers received', 'Technical evaluation', 'Commercial evaluation', 'PO placed', 'Closed'].map((s) => (
+            {/* 6.2: Awarded — the L1 PO for this RFQ is issued; the items
+               are marked as awarded to that vendor. */}
+            {['Not yet issued', 'RFQ issued', 'Awaiting offers', 'Offers received', 'Technical evaluation', 'Commercial evaluation', 'PO placed', 'Awarded', 'Closed'].map((s) => (
               <option key={s} value={s}>{s}</option>
             ))}
           </select>

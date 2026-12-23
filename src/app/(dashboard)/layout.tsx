@@ -2,12 +2,13 @@
 
 import Link from 'next/link';
 import { usePathname, useRouter, useSearchParams } from 'next/navigation';
-import { Suspense, useEffect, useMemo, useState } from 'react';
+import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import Image from 'next/image';
 import { useSession } from '../session';
 import { SUITE_LABELS } from '@/lib/types';
-import type { SuiteCatalogue } from '@/lib/types';
-import { projects as projectService, notifications as notificationsService } from '@/lib/services';
+import type { GlobalSearchHit, SuiteCatalogue } from '@/lib/types';
+import { projects as projectService, notifications as notificationsService, records } from '@/lib/services';
+import { SUB_SECTIONS } from '@/lib/module-keywords';
 import type { ProjectOption, NotificationItem } from '@/lib/services';
 import { setScopeName } from '@/lib/active-scope';
 
@@ -237,7 +238,7 @@ export default function DashboardLayout({
         className="no-print flex flex-col lg:sticky lg:top-0 lg:h-screen lg:overflow-y-auto"
         style={{ background: 'var(--rail)', color: 'var(--rail-text)' }}
       >
-        <div className="px-[18px] pt-[12px] pb-[2px]" style={{ borderBottom: '1px solid var(--rail-line)' }}>
+        <div className="px-[18px] pt-[4px] pb-[2px]" style={{ borderBottom: '1px solid var(--rail-line)' }}>
           <div className="flex items-center gap-[10px]">
             <Image
               src="/images/logo/logo.png"
@@ -259,11 +260,11 @@ export default function DashboardLayout({
         </div>
 
         {/* project scope switcher */}
-        <div className="px-3.5 py-[13px]" style={{ borderBottom: '1px solid var(--rail-line)' }}>
+        <div className="px-3.5 py-[9px]" style={{ borderBottom: '1px solid var(--rail-line)' }}>
           <button
             type="button"
             onClick={() => setScopeOpen((v) => !v)}
-            className="flex w-full items-center justify-between gap-2 rounded-md px-[11px] py-[9px] text-left"
+            className="flex w-full items-center justify-between gap-2 rounded-md px-[11px] py-[6px] text-left"
             style={{ background: 'var(--rail-2)', border: '1px solid var(--rail-line)', color: 'var(--rail-text)' }}
           >
             <span>
@@ -282,7 +283,7 @@ export default function DashboardLayout({
                   pickScope('All projects');
                   setScopeOpen(false);
                 }}
-                className="block w-full px-[11px] py-2 text-left text-[13px]"
+                className="block w-full px-[11px] py-[6px] text-left text-[13px]"
                 style={{
                   color: scope === 'All projects' ? '#fff' : 'var(--rail-text)',
                   background: scope === 'All projects' ? 'var(--rail-2)' : 'transparent',
@@ -307,7 +308,7 @@ export default function DashboardLayout({
                     pickScope(p.name, p.id);
                     setScopeOpen(false);
                   }}
-                  className="block w-full px-[11px] py-2 text-left text-[13px]"
+                  className="block w-full px-[11px] py-[6px] text-left text-[13px]"
                   style={{
                     color: scope === p.name ? '#fff' : 'var(--rail-text)',
                     background: scope === p.name ? 'var(--rail-2)' : 'transparent',
@@ -338,7 +339,7 @@ export default function DashboardLayout({
                 disabled={disabled}
                 aria-current={isActive ? 'page' : undefined}
                 title={disabled ? 'Coming soon' : undefined}
-                className="rounded-md px-2 py-2 text-center text-[11.5px] font-semibold leading-tight"
+                className="rounded-md px-2 py-[6px] text-center text-[11.5px] font-semibold leading-tight"
                 style={
                   isActive
                     ? { background: 'var(--accent)', color: '#fff' }
@@ -355,6 +356,14 @@ export default function DashboardLayout({
             );
           })}
         </div>
+
+        <ModuleSearch
+          catalogue={ordered}
+          onPick={(suite, path) => {
+            setActiveSuite(suite);
+            router.push(path);
+          }}
+        />
 
         <Suspense fallback={null}>
           <ModuleNav active={active} />
@@ -417,11 +426,7 @@ export default function DashboardLayout({
           </div>
 
           <div className="flex items-center gap-2.5">
-            <input
-              className="hidden w-[260px] rounded-md px-3 py-[7px] text-[13px] md:block"
-              style={{ border: '1px solid var(--line)', background: 'var(--panel-2)', color: 'var(--text)' }}
-              placeholder="Search PO, BOQ item, vendor, bill…"
-            />
+            <GlobalSearch catalogue={ordered} onNavigate={(p) => router.push(p)} />
             <button
               type="button"
               onClick={() => window.print()}
@@ -571,10 +576,10 @@ function ModuleNav({ active }: { active: SuiteCatalogue | undefined }) {
   const searchParams = useSearchParams();
   if (!active) return null;
   return (
-    <nav className="flex-1 px-2.5 pt-3 pb-6" aria-label="Modules">
+    <nav className="flex-1 px-2.5 pt-1 pb-6" aria-label="Modules">
       {active.groups.map((group) => (
         <div key={group.group}>
-          <div className="px-2.5 pt-3.5 pb-1.5 text-[10px] font-semibold uppercase tracking-wider" style={{ color: 'var(--rail-faint)' }}>
+          <div className="px-2.5 pt-[12px] pb-1.5 text-[10px] font-semibold uppercase tracking-wider" style={{ color: 'var(--rail-faint)' }}>
             {group.group.toUpperCase()}
           </div>
           {group.items.map((item) => {
@@ -600,7 +605,7 @@ function ModuleNav({ active }: { active: SuiteCatalogue | undefined }) {
               <Link
                 key={item.path}
                 href={item.path}
-                className="mb-px flex items-center justify-between gap-2 rounded-md px-[9px] py-[7px] text-[13.2px] no-underline"
+                className="mb-px flex items-center justify-between gap-2 rounded-md px-[9px] py-[5px] text-[13.2px] no-underline"
                 style={
                   isActive
                     ? { background: 'var(--accent)', color: '#fff', fontWeight: 500 }
@@ -614,5 +619,380 @@ function ModuleNav({ active }: { active: SuiteCatalogue | undefined }) {
         </div>
       ))}
     </nav>
+  );
+}
+
+/**
+ * Tier a candidate match for display. A full-phrase containment ("assigner
+ * dashboard" inside a title/keyword hay) is a 100% match and must beat the
+ * word-scored long tail (every module that merely shares the word
+ * "dashboard"). Tiers:
+ *   4 — the whole multi-word needle is contained in the hay;
+ *   3 — the whole single-word needle is contained;
+ *   2 — word-scored only (a moduleHayMatches hit);
+ *   0 — no match.
+ */
+function candidateTier(hay: string, needle: string): number {
+  if (hay.includes(needle)) return needle.includes(' ') ? 4 : 3;
+  return moduleHayMatches(hay, needle) > 0 ? 2 : 0;
+}
+
+/**
+ * Word-aware module match. Whole-string includes misses the user's own words:
+ * "boq" must find "BOQ Indent Desk", "Assigner dashboard" must find "Task
+ * assign". Any needle word that is a prefix of a label word ("boq" → "boq")
+ * or a superstring of one ("assigner" contains the stem "assign") is a hit.
+ * Label words shorter than 4 letters never act as stems ("om" matching "om"
+ * as a prefix is the only short-word match kept).
+ */
+function moduleHayMatches(hay: string, needle: string): number {
+  const words = hay.split(/[^a-z0-9]+/).filter((w) => w !== '');
+  const ns = needle.split(/[^a-z0-9]+/).filter((w) => w !== '');
+  let score = 0;
+  for (const n of ns) {
+    for (const w of words) {
+      if (w.startsWith(n)) {
+        score += 2;
+        break;
+      }
+      if (w.length >= 4 && n.includes(w)) {
+        score += 1;
+        break;
+      }
+    }
+  }
+  return score;
+}
+
+/**
+ * Sidebar module search. The nav only shows the active suite's groups, so a
+ * search that would hide modules behind the tab switcher is useless — it
+ * matches every suite's catalogue and shows the owning suite on each hit.
+ * Picking a result opens its suite and navigates to the row. Disabled suites
+ * are skipped: their rows exist in the catalogue but the pill is greyed.
+ */
+function ModuleSearch({
+  catalogue,
+  onPick,
+}: {
+  catalogue: SuiteCatalogue[];
+  onPick: (suite: string, path: string) => void;
+}) {
+  const [q, setQ] = useState('');
+  const needle = q.trim().toLowerCase();
+
+  const hits = useMemo(() => {
+    if (needle === '') return [];
+    const out: Array<{ suite: string; path: string; label: string; group: string; score: number }> = [];
+    // Search every suite in the catalogue — including ones whose pill is
+    // greyed for the current scope. A search exists to surface modules the
+    // user can't see in the active tab, so disabling a suite must not hide
+    // its modules here. Picking one still navigates (router.push on the path).
+    for (const s of catalogue) {
+      for (const g of s.groups) {
+        for (const i of g.items) {
+          const hay = `${i.label} ${g.group} ${SUITE_LABELS[s.suite] ?? s.suite}`.toLowerCase();
+          const score = moduleHayMatches(hay, needle);
+          if (score > 0) out.push({ suite: s.suite, path: i.path, label: i.label, group: g.group, score });
+        }
+      }
+    }
+    out.sort((a, b) => b.score - a.score || a.label.localeCompare(b.label));
+    return out.slice(0, 12);
+  }, [needle, catalogue]);
+
+  return (
+    <div className="px-3.5 pb-[11px] pt-3" style={{ borderBottom: '1px solid var(--rail-line)' }}>
+      <input
+        value={q}
+        onChange={(e) => setQ(e.target.value)}
+        placeholder="Search modules…"
+        className="w-full rounded-md px-3 py-[5px] text-[13px] outline-none"
+        style={{ border: '1px solid var(--rail-line)', background: 'var(--rail-2)', color: 'var(--rail-text)' }}
+      />
+      {needle !== '' ? (
+        <div className="mt-1.5 overflow-hidden rounded-md" style={{ background: 'var(--rail)', border: '1px solid var(--rail-line)' }}>
+          {hits.length === 0 ? (
+            <div className="px-3 py-2 text-[12px]" style={{ color: 'var(--rail-muted)' }}>
+              No module matches “{q.trim()}”
+            </div>
+          ) : (
+            hits.map((h) => (
+              <button
+                key={`${h.path}`}
+                type="button"
+                onClick={() => {
+                  onPick(h.suite, h.path);
+                  setQ('');
+                }}
+                className="block w-full px-3 py-[6px] text-left text-[13px] no-underline"
+                style={{ color: 'var(--rail-text)', borderBottom: '1px solid var(--rail-line)' }}
+              >
+                {h.label}
+                <span className="block text-[11px]" style={{ color: 'var(--rail-muted)' }}>
+                  {SUITE_LABELS[h.suite] ?? h.suite} · {h.group}
+                </span>
+              </button>
+            ))
+          )}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+/**
+ * Top-bar global search. One box, two targets:
+ *
+ *   - Modules: every suite of the nav catalogue (same rule as the sidebar
+ *     search — a disabled suite still surfaces, its route still works).
+ *   - Records: a debounced GET /records/search across every register the
+ *     caller may view. A hit deep-links into that register with ?q=, so the
+ *     register opens already filtered to the same term.
+ *
+ * The suite pill follows the navigation: the pathname effect in the layout
+ * re-points activeSuite to the suite that owns the new path.
+ */
+function GlobalSearch({ catalogue, onNavigate }: { catalogue: SuiteCatalogue[]; onNavigate: (path: string) => void }) {
+  const [q, setQ] = useState('');
+  const [open, setOpen] = useState(false);
+  const [recHits, setRecHits] = useState<GlobalSearchHit[]>([]);
+  const [searching, setSearching] = useState(false);
+  const reqSeq = useRef(0);
+  const boxRef = useRef<HTMLDivElement>(null);
+
+  const needle = q.trim().toLowerCase();
+
+  const moduleHits = useMemo(() => {
+    if (needle === '') return [];
+    const out: Array<{ path: string; label: string; suite: string; group: string; score: number; tier: number }> = [];
+    for (const s of catalogue) {
+      for (const g of s.groups) {
+        for (const i of g.items) {
+          const hay = `${i.label} ${g.group} ${SUITE_LABELS[s.suite] ?? s.suite}`.toLowerCase();
+          const tier = candidateTier(hay, needle);
+          if (tier === 0) continue;
+          out.push({ path: i.path, label: i.label, suite: s.suite, group: g.group, score: tier, tier });
+        }
+      }
+    }
+    out.sort((a, b) => b.tier - a.tier || a.label.localeCompare(b.label));
+    return out.slice(0, 8);
+  }, [needle, catalogue]);
+
+  // Sub-sections: the in-screen titles and their keyword aliases ("Assigner
+  // dashboard" lives on the Task assign page, not in the nav catalogue).
+  const sectionHits = useMemo(() => {
+    if (needle === '') return [];
+    const out: Array<{ path: string; title: string; module: string; tier: number }> = [];
+    for (const ss of SUB_SECTIONS) {
+      const hay = `${ss.title} ${ss.module} ${(ss.keywords ?? []).join(' ')}`.toLowerCase();
+      const tier = candidateTier(hay, needle);
+      if (tier === 0) continue;
+      out.push({ path: ss.path, title: ss.title, module: ss.module, tier });
+    }
+    out.sort((a, b) => b.tier - a.tier || a.title.localeCompare(b.title));
+    // A 100% phrase match ("assigner dashboard" ⊂ "Assigner dashboard")
+    // hides the word-scored tail, so the list reads like a single-word
+    // query: the exact title first, not every module that shares a word.
+    if (out.length > 1 && out[0].tier === 4) return out.filter((h) => h.tier === 4).slice(0, 8);
+    return out.slice(0, 8);
+  }, [needle]);
+
+  useEffect(() => {
+    if (needle === '') {
+      setRecHits([]);
+      setSearching(false);
+      return;
+    }
+    const seq = ++reqSeq.current;
+    setSearching(true);
+    const t = setTimeout(() => {
+      records
+        .searchAll(needle, 3)
+        .then((items) => {
+          if (reqSeq.current === seq) setRecHits(items);
+        })
+        .catch(() => {
+          if (reqSeq.current === seq) setRecHits([]);
+        })
+        .finally(() => {
+          if (reqSeq.current === seq) setSearching(false);
+        });
+    }, 300);
+    return () => clearTimeout(t);
+  }, [needle]);
+
+  useEffect(() => {
+    function onDown(e: MouseEvent): void {
+      if (boxRef.current && !boxRef.current.contains(e.target as Node)) setOpen(false);
+    }
+    document.addEventListener('mousedown', onDown);
+    return () => document.removeEventListener('mousedown', onDown);
+  }, []);
+
+  const showBox = open && needle !== '';
+  // A 100% phrase match (whole multi-word needle inside one title) should read
+  // like a single result, not a word-scored tail of every module that shares
+  // "dashboard". When such a match exists, drop the tier-2 (word-scored) rows.
+  const hasFullPhrase = moduleHits.some((m) => m.tier === 4) || sectionHits.some((s) => s.tier === 4);
+  const shownModules = hasFullPhrase ? moduleHits.filter((m) => m.tier >= 3) : moduleHits;
+  const shownSections = hasFullPhrase ? sectionHits.filter((s) => s.tier >= 3) : sectionHits;
+
+  // A 100% exact match (the query equals a section title or a module label,
+  // e.g. "assigner dashboard" === the "Assigner dashboard" section) should read
+  // as a single answer, not a word-scored list of every module that shares the
+  // word "dashboard". When the query is exactly such a title, show only that
+  // and suppress the modules/sections/records tails.
+  const exactHits = useMemo(() => {
+    if (needle === '') return [];
+    const out: Array<{ path: string; title: string; sub: string }> = [];
+    for (const s of catalogue) {
+      for (const g of s.groups) {
+        for (const i of g.items) {
+          if (i.label.toLowerCase() === needle) {
+            out.push({ path: i.path, title: i.label, sub: `${SUITE_LABELS[s.suite] ?? s.suite} · ${g.group}` });
+          }
+        }
+      }
+    }
+    for (const ss of SUB_SECTIONS) {
+      if (ss.title.toLowerCase() === needle) out.push({ path: ss.path, title: ss.title, sub: ss.module });
+    }
+    return out;
+  }, [needle, catalogue]);
+  const hasExact = exactHits.length > 0;
+
+  const noResults =
+    showBox && !hasExact && shownModules.length === 0 && shownSections.length === 0 && recHits.length === 0 && !searching;
+
+  function pick(path: string): void {
+    onNavigate(path);
+    setQ('');
+    setOpen(false);
+  }
+
+  return (
+    <div ref={boxRef} className="relative hidden md:block">
+      <input
+        value={q}
+        onChange={(e) => {
+          setQ(e.target.value);
+          setOpen(true);
+        }}
+        onFocus={() => setOpen(true)}
+        placeholder="Search modules, PO, BOQ, vendor…"
+        className="w-[260px] rounded-md px-3 py-[7px] text-[13px]"
+        style={{ border: '1px solid var(--line)', background: 'var(--panel-2)', color: 'var(--text)' }}
+      />
+      {showBox ? (
+        <div
+          className="absolute right-0 z-50 mt-2 w-[260px] overflow-hidden rounded-lg"
+          style={{
+            background: 'var(--panel)',
+            border: '1px solid var(--line)',
+            boxShadow: '0 10px 30px rgba(15,23,41,.12)',
+            maxHeight: 'calc(100vh - 120px)',
+            overflowY: 'auto',
+          }}
+        >
+          {hasExact ? (
+            exactHits.map((h) => (
+              <button
+                key={h.path + h.title}
+                type="button"
+                onClick={() => pick(h.path)}
+                className="block w-full px-3.5 py-2 text-left text-[13px]"
+                style={{ color: 'var(--text)' }}
+              >
+                <b>{h.title}</b>
+                <span className="block text-[11px]" style={{ color: 'var(--muted)' }}>
+                  {h.sub}
+                </span>
+              </button>
+            ))
+          ) : (
+            <>
+              {shownModules.length > 0 ? (
+                <div>
+                  <div className="px-3.5 py-2 text-[11px] font-semibold uppercase tracking-wide" style={{ color: 'var(--muted)', borderBottom: '1px solid var(--line-2)' }}>
+                    Modules
+                  </div>
+                  {shownModules.map((h) => (
+                    <button
+                      key={h.path}
+                      type="button"
+                      onClick={() => pick(h.path)}
+                      className="block w-full px-3.5 py-2 text-left text-[13px]"
+                      style={{ color: 'var(--text)', borderBottom: '1px solid var(--line-2)' }}
+                    >
+                      {h.label}
+                      <span className="block text-[11px]" style={{ color: 'var(--muted)' }}>
+                        {SUITE_LABELS[h.suite] ?? h.suite} · {h.group}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              ) : null}
+
+              {shownSections.length > 0 ? (
+                <div>
+                  <div className="px-3.5 py-2 text-[11px] font-semibold uppercase tracking-wide" style={{ color: 'var(--muted)', borderBottom: '1px solid var(--line-2)' }}>
+                    Sections
+                  </div>
+                  {shownSections.map((h) => (
+                    <button
+                      key={h.path + h.title}
+                      type="button"
+                      onClick={() => pick(h.path)}
+                      className="block w-full px-3.5 py-2 text-left text-[13px]"
+                      style={{ color: 'var(--text)', borderBottom: '1px solid var(--line-2)' }}
+                    >
+                      {h.title}
+                      <span className="block text-[11px]" style={{ color: 'var(--muted)' }}>
+                        {h.module}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              ) : null}
+
+              {recHits.length > 0 || searching ? (
+                <div>
+                  <div className="px-3.5 py-2 text-[11px] font-semibold uppercase tracking-wide" style={{ color: 'var(--muted)', borderBottom: '1px solid var(--line-2)' }}>
+                    Records
+                  </div>
+                  {searching && recHits.length === 0 ? (
+                    <div className="px-3.5 py-2.5 text-[12px]" style={{ color: 'var(--muted)' }}>
+                      Searching…
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
+              {recHits.map((h, i) => (
+                <button
+                  key={`${h.typeKey}-${h.ref}-${i}`}
+                  type="button"
+                  onClick={() => pick(`/registers/${h.typeKey}?q=${encodeURIComponent(needle)}`)}
+                  className="block w-full px-3.5 py-2 text-left text-[13px]"
+                  style={{ color: 'var(--text)', borderBottom: '1px solid var(--line-2)' }}
+                >
+                  <b>{h.ref}</b>
+                  {h.title ? <span style={{ color: 'var(--muted)' }}> — {h.title}</span> : null}
+                  <span className="block text-[11px]" style={{ color: 'var(--muted)' }}>
+                    {h.typeLabel}
+                  </span>
+                </button>
+              ))}
+              {noResults ? (
+                <div className="px-3.5 py-2.5 text-[12px]" style={{ color: 'var(--muted)' }}>
+                  No results for “{q.trim()}”
+                </div>
+              ) : null}
+            </>
+          )}
+        </div>
+      ) : null}
+    </div>
   );
 }

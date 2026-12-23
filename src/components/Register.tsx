@@ -99,6 +99,18 @@ export function Register({ typeKey, title, description, readOnly, excludeFields 
   const mayUpdate = !readOnly && can(`${module}:update`);
   const mayDelete = !readOnly && can(`${module}:delete`);
 
+  // Deep link (?new=1, e.g. Clients → "Onboard new client"): open the create
+  // form as soon as the type loads — the exact work of the "Add record"
+  // button, without the user having to click it. One-shot: the flag is
+  // stripped from the URL so a reload or re-mount does not re-open it.
+  useEffect(() => {
+    if (!type || typeof window === 'undefined') return;
+    const qs = new URLSearchParams(window.location.search);
+    if (!qs.has('new') || !mayCreate) return;
+    setCreating(true);
+    window.history.replaceState(null, '', window.location.pathname);
+  }, [type, mayCreate]);
+
   const columns = useMemo(() => {
     const cols = listFields.map((f) => ({
       key: f.key,

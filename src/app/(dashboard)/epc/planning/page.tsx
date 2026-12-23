@@ -635,21 +635,38 @@ export default function ProjectPlannerPage(): React.JSX.Element {
     }
   };
 
+  /** Confirmation modal state — replaces the native window.confirm, which
+   *  rendered as a grey "localhost:3000 says" dialog the user called
+   *  unprofessional. `onOk` runs after the user clicks the action button. */
+  const [confirmBox, setConfirmBox] = useState<{ title: string; body: string; label: string; tone?: 'danger'; onOk: () => void } | null>(null);
+
   /** Approve the baseline: freeze every plan column, keep actuals live. */
   const approveBaseline = (): void => {
     const stamp = `${user?.name ?? user?.email ?? 'approved'} · ${new Date().toLocaleString('en-GB')}`;
-    if (!window.confirm(`Approve this baseline? Plan fields (task no., duration, dependencies, float, plan start/finish) will freeze for everyone. Actual start/finish, % complete and delay stay editable.`)) return;
-    setApprovedBy(stamp);
-    setMsg(null);
-    void doSave(true);
+    setConfirmBox({
+      title: 'Approve this baseline?',
+      body: 'Plan fields (task no., duration, dependencies, float, plan start/finish) will freeze for everyone. Actual start/finish, % complete and delay stay editable.',
+      label: 'Approve',
+      onOk: () => {
+        setApprovedBy(stamp);
+        setMsg(null);
+        void doSave(true);
+      },
+    });
   };
 
   /** Reopen after approval: unlocks plan fields for a further revision. */
   const reopenBaseline = (): void => {
-    if (!window.confirm('Reopen the plan for editing? This un-freezes the plan fields.')) return;
-    setApprovedBy(null);
-    setMsg(null);
-    void doSave(true);
+    setConfirmBox({
+      title: 'Reopen the plan for editing?',
+      body: 'This un-freezes the plan fields.',
+      label: 'Reopen',
+      onOk: () => {
+        setApprovedBy(null);
+        setMsg(null);
+        void doSave(true);
+      },
+    });
   };
 
   /**
@@ -859,16 +876,13 @@ export default function ProjectPlannerPage(): React.JSX.Element {
       .filter(Boolean)
       .join(', ');
 
-  /** Accepts "1.01 - FS, 2 - FS", plain WBS numbers, or a mix. */
+  /** Accepts "10.11 - FS, 9.06 - FS", plain task numbers, or a mix. The
+   *  number is the task's own (sheet numbers keep their zeros: 10.11 is a
+   *  real L2 row, not 10.1's child) — only the suffix is stripped. */
   const upDepL1 = (t: PTask, v: string): void => {
     const cleaned = v
       .split(/[,;]+/)
-      .map((s) => {
-        let n = s.trim().replace(/\s*[-–]?\s*(FS|SS|FF)\s*$/i, '');
-        // strip leading zeros per segment: 1.01 → 1.1 (engine WBS keys)
-        n = n.split('.').map((seg) => (seg === '0' ? '0' : seg.replace(/^0+(?=\d)/, ''))).join('.');
-        return n;
-      })
+      .map((s) => s.trim().replace(/\s*[-–]?\s*(FS|SS|FF)\s*$/i, '').trim())
       .filter(Boolean)
       .join(', ');
     upPred(t, cleaned);
@@ -888,7 +902,7 @@ export default function ProjectPlannerPage(): React.JSX.Element {
       return;
     }
     const idx = t.kids.length + 1;
-    const child = newTask(`Task ${wbsOf(t)}.${idx}`, 5, 0);
+    const child = newTask(`Task ${displayNum(t)}.${idx}`, 5, 0);
     t.kids.push(child);
     t.open = true;
     setFocusId(child.id);
@@ -924,7 +938,19 @@ export default function ProjectPlannerPage(): React.JSX.Element {
     const leafCount = (function count(list: PTask[]): number {
       return list.reduce((a, x) => a + 1 + count(x.kids), 0);
     })([t]);
-    if (!window.confirm(`Delete “${t.name}” with its ${leafCount - 1} subtask(s)? Dependencies pointing at it are removed too.`)) return;
+    setConfirmBox({
+      title: `Delete “${t.name}”?`,
+      body: leafCount - 1 > 0
+        ? `This removes the task with its ${leafCount - 1} subtask(s). Dependencies pointing at it are removed too.`
+        : 'Dependencies pointing at it are removed too.',
+      label: 'Delete',
+      tone: 'danger',
+      onOk: () => delRun(t),
+    });
+  };
+
+  /** The actual delete, run after the confirm modal's OK. */
+  const delRun = (t: PTask): void => {
     const ids = new Set<number>();
     const collect = (list: PTask[]): void => {
       for (const x of list) {
@@ -1074,25 +1100,10 @@ export default function ProjectPlannerPage(): React.JSX.Element {
     return { start, finish };
   };
 
-  /** WBS of a task, computed straight from the tree (before the next engine pass). */
-  const wbsOf = useCallback((t: PTask): string => {
-    const parts: string[] = [];
-    let x: PTask | null = t;
-    while (x) {
-      const self: PTask = x;
-      const list = self.parent ? self.parent.kids : roots;
-      parts.unshift(String(list.findIndex((y) => y.id === self.id) + 1));
-      x = self.parent;
-    }
-    return parts.join('.');
-  }, [roots]);
-
-  /** Client L1 numbering: phases keep their WBS (1, 2…), leaves show N.01, N.02 under their parent. */
-  const displayNum = (t: PTask): string => {
-    if (t.kids.length || !t.parent?.wbs) return t.wbs ?? '';
-    const idx = t.parent.kids.findIndex((x) => x.id === t.id) + 1;
-    return `${t.parent.wbs}.${String(idx).padStart(2, '0')}`;
-  };
+  /** The task's own number: the sheet's task no. when imported from Excel
+   *  (10, 10.1, 10.11 — main task -> L1 -> L2, zeros kept as in the sheet),
+   *  else the engine's positional WBS for manually added tasks. */
+  const displayNum = (t: PTask): string => t.wbs ?? '';
 
   /** Remarks editor (the client schedule's Remarks column). An approved
    *  baseline freezes the plan fields — remarks included; only actual
@@ -2013,6 +2024,22 @@ export default function ProjectPlannerPage(): React.JSX.Element {
         Phase dates, days and % are calculated from their subtasks. “Depends on” takes WBS numbers (e.g. <b>1.2, 2.1</b>); depending on a phase means
         “after the whole phase finishes”. Links to your own subtree or a cycle are refused. Click a WBS number or bar to highlight its links.
       </div>
+
+      {confirmBox ? (
+        <div className="planner-confirm-overlay" role="presentation" onClick={() => setConfirmBox(null)}>
+          <div className="planner-confirm" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
+            <div className="planner-confirm-icon">{confirmBox.tone === 'danger' ? '⚠' : 'ℹ'}</div>
+            <h4>{confirmBox.title}</h4>
+            <p>{confirmBox.body}</p>
+            <div className="planner-confirm-actions">
+              <button type="button" className="btn" onClick={() => setConfirmBox(null)}>Cancel</button>
+              <button type="button" className={confirmBox.tone === 'danger' ? 'btn btn-danger' : 'btn btn-primary'} onClick={() => { const ok = confirmBox.onOk; setConfirmBox(null); ok(); }}>
+                {confirmBox.label}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -2049,6 +2076,21 @@ const PLANNER_CSS = `
 .planner-root .planner-toolbar label{flex:none}
 .planner-root .planner-toolbar button{flex:none;white-space:nowrap}
 .planner-root .planner-save{font-size:11.5px;color:#cfe8dc;background:rgba(255,255,255,.12);padding:3px 8px;border-radius:10px;margin-left:2px}
+/* In-app confirmation modal: replaces the native window.confirm, which the
+   browser styled as a grey "localhost:3000 says" box. Fixed overlay, white
+   card, danger accent for destructive actions. */
+.planner-root .planner-confirm-overlay{position:fixed;inset:0;z-index:60;background:rgba(15,23,41,.45);display:grid;place-items:center;padding:16px;animation:plannerFade .12s ease-out}
+.planner-root .planner-confirm{background:#fff;border-radius:10px;box-shadow:0 20px 48px rgba(15,23,41,.28);width:min(420px,92vw);padding:18px 20px 16px;animation:plannerPop .14s ease-out}
+.planner-root .planner-confirm-icon{width:34px;height:34px;border-radius:50%;display:grid;place-items:center;font-size:16px;margin-bottom:10px;background:#eef2ff;color:#1e40af}
+.planner-root .planner-confirm h4{margin:0 0 4px;font-size:14.5px;font-weight:600;color:#1e293b;line-height:1.35}
+.planner-root .planner-confirm p{margin:0 0 16px;font-size:12.5px;line-height:1.5;color:#475569}
+.planner-root .planner-confirm-actions{display:flex;gap:8px;justify-content:flex-end}
+.planner-root .planner-confirm .btn{padding:6px 14px;border-radius:6px;font-size:12.5px;font-weight:500;cursor:pointer;background:#fff;color:#475569;border:1px solid #cbd5e1}
+.planner-root .planner-confirm .btn-primary{background:#1e40af;border-color:#1e40af;color:#fff}
+.planner-root .planner-confirm .btn-danger{background:#dc2626;border-color:#dc2626;color:#fff}
+.planner-root .planner-confirm .btn:hover{filter:brightness(.97)}
+@keyframes plannerFade{from{opacity:0}}
+@keyframes plannerPop{from{opacity:0;transform:translateY(6px) scale(.98)}}
 .planner-root .planner-notice{margin:8px 0;padding:8px 12px;border-radius:6px;font-size:12.5px;background:#eff6ff;color:#1d4ed8;border:1px solid #bfdbfe}
 .planner-root .planner-notice-ok{background:#ecfdf5;color:#047857;border-color:#a7f3d0}
 .planner-root .planner-notice-warn{background:#fffbeb;color:#b45309;border-color:#fde68a}

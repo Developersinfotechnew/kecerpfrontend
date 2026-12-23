@@ -222,7 +222,7 @@ export default function EpcDsrPage() {
             className={cls}
             disabled={!prType}
             onClick={() => {
-              setPrPrefill({ item: String(r.data.activity ?? '').trim(), dsrRef: r.ref, project: r.projectId });
+              setPrPrefill({ item: String(r.data.item ?? '').trim(), dsrRef: r.ref, project: r.projectId });
               setPrOpen(true);
             }}
           >

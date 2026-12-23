@@ -1,6 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useState } from 'react';
+import { useRouter } from 'next/navigation';
 
 import { admin } from '@/lib/services';
 import type { ClientContact, ClientEntity, ServiceLine } from '@/lib/services';
@@ -28,10 +29,10 @@ const SVC_ORDER: ServiceLine[] = ['pmc', 'epc', 'eptp', 'om', 'client'];
  */
 export default function ClientsPage() {
   const { can } = useSession();
+  const router = useRouter();
   const [clients, setClients] = useState<ClientEntity[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [creating, setCreating] = useState(false);
   const [editing, setEditing] = useState<ClientEntity | null>(null);
   const [deleting, setDeleting] = useState<string | null>(null);
   const [creatingUserFor, setCreatingUserFor] = useState<ClientEntity | null>(null);
@@ -77,8 +78,11 @@ export default function ClientsPage() {
         title="Clients"
         description="Every client KEC has onboarded, and which of the four service lines — PMC, EPC, EPTP, O&M — each one currently avails. A client can hold any combination, and the modules that appear for them follow directly from this selection."
         actions={
-          can('project:create') ? (
-            <Button variant="primary" onClick={() => setCreating(true)}>
+          can('clientkyc:create') ? (
+            // Same work as "Add record" on the Onboarding register: the
+            // register opens its create form on ?new=1, so one code path,
+            // not a parallel one.
+            <Button variant="primary" onClick={() => router.push('/backoffice/onboarding?new=1')}>
               Onboard new client
             </Button>
           ) : null
@@ -86,17 +90,6 @@ export default function ClientsPage() {
       />
 
       {error ? <Notice>{error}</Notice> : null}
-
-      {creating ? (
-        <ClientForm
-          onCancel={() => setCreating(false)}
-          onSubmit={async (body) => {
-            await admin.createClient(body);
-            setCreating(false);
-            await load();
-          }}
-        />
-      ) : null}
 
       {editing ? (
         <ClientForm

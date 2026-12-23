@@ -154,6 +154,8 @@ export interface RecordField {
     parentCell?: string;
     min?: number;
     max?: number;
+    /** Render the cell as a fixed value (e.g. the L1 rate locked on a PO). */
+    readonly?: boolean;
   }>;
 }
 
@@ -180,6 +182,14 @@ export interface RecordRow {
   updatedBy: { id: string; email: string; name: string };
   createdAt: string;
   updatedAt: string;
+}
+
+/** One hit from the global cross-register search (GET /records/search). */
+export interface GlobalSearchHit {
+  typeKey: string;
+  typeLabel: string;
+  ref: string;
+  title: string;
 }
 
 export interface RecordListPage {

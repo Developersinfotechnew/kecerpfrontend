@@ -10,6 +10,8 @@ import {
   type ReactNode,
 } from 'react';
 
+import { RecordForm } from '@/components/RecordForm';
+import { TermsEditor } from '@/components/TermsEditor';
 import { RFQ_DEFAULT_TERMS, RfqFormBody, type RfqSupplierRow, type RfqTermRow } from '@/components/RfqFormBody';
 import { BOQ_KEY, IND_KEY, counts, fmtDay, inr, isoDay, linesOf, qtyf } from '@/components/IndentDialog';
 import {
@@ -23,11 +25,12 @@ import {
   type ClearCheck, type CstCriterion, type RfqView, type SupplierStats,
 } from '@/lib/comparative';
 import { lineRate } from '@/lib/boq-price';
+import { buildL1PoDraft, poDraftData, type L1PoDraft } from '@/lib/po-draft';
 import { openPrintReport } from '@/lib/print-report';
-import { records } from '@/lib/services';
+import { projects, records } from '@/lib/services';
 import { parseXlsxGrid } from '@/lib/xlsx-parse';
 import { useSession } from '@/app/session';
-import type { RecordRow } from '@/lib/types';
+import type { RecordRow, RecordType } from '@/lib/types';
 
 /**
  * Comparative statement — the client's "BOQ Indent Desk" two-stage comparison
@@ -51,7 +54,7 @@ const PO_KEY = 'purchase_orders';
 
 const RFQ_STATUSES = [
   'Not yet issued', 'RFQ issued', 'Awaiting offers', 'Offers received',
-  'Technical evaluation', 'Commercial evaluation', 'PO placed', 'Closed',
+  'Technical evaluation', 'Commercial evaluation', 'PO placed', 'Awarded', 'Closed',
 ];
 
 const RFQ_STATUS_TONE: Record<string, ChipTone> = {
@@ -62,6 +65,8 @@ const RFQ_STATUS_TONE: Record<string, ChipTone> = {
   'Technical evaluation': 'warn',
   'Commercial evaluation': 'warn',
   'PO placed': 'ok',
+  // 6.2: the RFQ shows Awarded once the L1 PO is issued.
+  Awarded: 'ok',
   Closed: 'ok',
 };
 
@@ -224,6 +229,21 @@ export default function EpcComparativePage() {
   const [indents, setIndents] = useState<RecordRow[]>([]);
   const [csts, setCsts] = useState<RecordRow[]>([]);
   const [awards, setAwards] = useState<RecordRow[]>([]);
+  /* 3.1: the Purchase order tab — existing POs feed the PO-number series;
+     the project names are the delivery-site fallback when the RFQ carries
+     no site of its own. */
+  const [pos, setPos] = useState<RecordRow[]>([]);
+  const [poType, setPoType] = useState<RecordType | null>(null);
+  const [projectSites, setProjectSites] = useState<string[]>([]);
+  /* 4.1: the vendor master — the draft lifts the vendor's GSTIN and
+     registered address onto the PO. */
+  const [vendors, setVendors] = useState<RecordRow[]>([]);
+  /* The L1 draft modal: the record form opens pre-filled from the RFQ. */
+  const [poDraft, setPoDraft] = useState<L1PoDraft | null>(null);
+  /* 5.2/5.3(e): the saved default terms (company_profile.defaultTerms) —
+     a new PO draft starts from them; the nine standard terms otherwise. */
+  const [defaultTerms, setDefaultTerms] = useState('');
+  const [defaultTermsBusy, setDefaultTermsBusy] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -322,6 +342,43 @@ export default function EpcComparativePage() {
       setAwards((await records.list(AWD_KEY, { limit: 500 })).items);
     } catch {
       setAwards([]);
+    }
+    /* 3.1: the PO-number series counts from the existing purchase orders, and
+       the delivery-site fallback pulls from the project list. A failure here
+       must not blank the statement: the PO tab degrades to an editable number. */
+    try {
+      const [poTypeRes, poPage] = await Promise.all([
+        records.type(PO_KEY),
+        records.list(PO_KEY, { limit: 500 }),
+      ]);
+      setPoType(poTypeRes);
+      setPos(poPage.items);
+    } catch {
+      setPos([]);
+    }
+    try {
+      const stages = await projects.list({ kind: 'stage' });
+      const names = new Set<string>();
+      for (const p of stages) if (String(p.name ?? '').trim()) names.add(String(p.name).trim());
+      setProjectSites([...names]);
+    } catch {
+      setProjectSites([]);
+    }
+    /* 4.1: the vendor master feeds the draft's GSTIN and registered
+       address. The company GSTIN (printed on every PO) lives on the
+       boq-indent desk's Print and export tab. */
+    try {
+      setVendors((await records.list('vendor_master', { limit: 500 })).items);
+    } catch {
+      setVendors([]);
+    }
+    /* 5.2/5.3(e): the default terms — read off the one company_profile
+       row; written only from a PO draft's clause editor. */
+    try {
+      const cp = (await records.list('company_profile', { limit: 1 })).items;
+      setDefaultTerms(String(cp[0]?.data.defaultTerms ?? '').trim());
+    } catch {
+      setDefaultTerms('');
     }
     if (failed.length > 0) setError(failed.join(' · '));
     setLoading(false);
@@ -625,6 +682,55 @@ export default function EpcComparativePage() {
     }
     await load();
     toast(`Created ${n} PO(s) from ${missing.length} awarded item(s).`, 'ok', 10000);
+  }
+
+  /* ------------------------------------------------------------------ */
+  /*  3.1 — Create PO to L1: the draft pulled from the RFQ and its       */
+  /*        L1 quotation (3.2 field table), opened as a pre-filled       */
+  /*        draft on the Purchase order tab's form.                      */
+  /* ------------------------------------------------------------------ */
+
+  function openPoDraft(): void {
+    if (!view) return;
+    const draft = buildL1PoDraft({ rfq: view.rfq, view, stats, boqByRef, projectSites, pos, vendors, defaultTerms });
+    if (!draft) {
+      toast('No L1 supplier — no vendor has quoted every item on this RFQ.', 'warn', 8000);
+      return;
+    }
+    setPoDraft(draft);
+    setPoDraftErr('');
+  }
+
+
+  /** RecordForm hands back { data }; the series number rides on `data.poNo`. */
+  async function savePoDraft(body: Record<string, unknown>): Promise<void> {
+    const data = (body.data ?? {}) as Record<string, unknown>;
+    try {
+      await records.create(PO_KEY, { data });
+      setPoDraft(null);
+      await load();
+      toast(`PO ${String(data.poNo ?? 'draft')} drafted from ${poDraft?.sourceRfq ?? 'the RFQ'} — vendor and rates inherited from the L1 quote.`, 'ok', 10000);
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Could not create the PO draft', 'warn', 10000);
+    }
+  }
+
+  /* 5.3(e): "Save these as default terms" — the clause list typed in the
+     draft becomes the starting list for every new PO. A $set patch on the
+     company_profile row: defaultTerms only; the GSTIN is kept. */
+  async function saveDefaultTerms(terms: string): Promise<void> {
+    setDefaultTermsBusy(true);
+    try {
+      const existing = (await records.list('company_profile', { limit: 1 })).items;
+      if (existing.length) await records.update('company_profile', existing[0].id, { data: { defaultTerms: terms } });
+      else await records.create('company_profile', { data: { company: 'KEC Agritech', defaultTerms: terms } });
+      setDefaultTerms(terms);
+      toast('Default terms saved — every new PO starts from this list.', 'ok', 6000);
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Could not save the default terms.', 'warn', 8000);
+    } finally {
+      setDefaultTermsBusy(false);
+    }
   }
 
   /** GST/freight etc. live on the RFQ (supTerms); the grid edits in place. */
@@ -1289,6 +1395,7 @@ export default function EpcComparativePage() {
     onAwardAll: (m: 'lowest') => void awardAll(m),
     onAwardL1: () => void awardAll('l1'),
     onCreatePos: () => void createPos(),
+    onCreateL1Po: () => void openPoDraft(),
     onUpdateBoq: () => void updateBoqRates(),
     onTerm: (s: string, k: 'pay' | 'days' | 'valid' | 'gst' | 'freight', v: string) => void setTerm(s, k, v),
     onOpenRfq: () => setTab('rfq'),
@@ -1391,6 +1498,50 @@ export default function EpcComparativePage() {
           ) : null}
         </>
       )}
+
+      {/* 3.1/4: the L1 PO draft, opened from the top of the commercial
+          comparison. The 4.3 on-screen totals ride on the strip under the
+          title. */}
+      {poType && poDraft ? (
+        <RecordForm
+          type={poType}
+          record={null}
+          initialValues={{
+            ...poDraftData(poDraft),
+            item: poDraft.lines.map((l) => `${l.boqRef} ${l.desc}`.trim()).join('; ') || poDraft.poNo,
+            qty: String(poDraft.lines.reduce((s, l) => s + (Number(l.qty) || 0), 0)),
+            status: 'Draft',
+            serviceLine: 'EPC',
+            discipline: 'Process',
+            prRef: poDraft.sourceRfq,
+            rfqRef: poDraft.sourceRfq,
+          }}
+          headerNote={
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px 18px' }}>
+              <span>Source RFQ: <b>{poDraft.sourceRfq}</b> · Vendor (L1): <b>{poDraft.vendor}</b></span>
+              <span>Basic ₹{poDraft.basic.toLocaleString('en-IN', { maximumFractionDigits: 2 })}</span>
+              <span>GST {Number(poDraft.gstPct) || 0}% ₹{poDraft.gstAmt.toLocaleString('en-IN', { maximumFractionDigits: 2 })}</span>
+              <span>Freight ₹{poDraft.freight ? Number(poDraft.freight).toLocaleString('en-IN', { maximumFractionDigits: 2 }) : '0'}</span>
+              <span style={{ fontWeight: 600 }}>Total ₹{poDraft.total.toLocaleString('en-IN', { maximumFractionDigits: 2 })}</span>
+              <span>{poDraft.totalWords}</span>
+            </div>
+          }
+          fieldOverrides={{
+            /* 5.3: the terms field renders the clause editor; the value
+               still lands on the row as the numbered clause list. */
+            terms: ({ value, onChange }) => (
+              <TermsEditor
+                value={String(value ?? '')}
+                onChange={(t) => onChange(t)}
+                onSaveDefault={saveDefaultTerms}
+                savingDefault={defaultTermsBusy}
+              />
+            ),
+          }}
+          onCancel={() => setPoDraft(null)}
+          onSubmit={savePoDraft}
+        />
+      ) : null}
     </>
   );
 }
@@ -1422,6 +1573,8 @@ interface CstTabProps {
   onAwardAll: (m: 'lowest') => void;
   onAwardL1: () => void;
   onCreatePos: () => void;
+  /* 3.1: the L1 draft, opened from the top of the commercial comparison. */
+  onCreateL1Po: () => void;
   onUpdateBoq: () => void;
   onTerm: (s: string, key: 'pay' | 'days' | 'valid' | 'gst' | 'freight', value: string) => void;
   onOpenRfq: () => void;
@@ -1853,6 +2006,8 @@ function CommView({ p }: { p: CstTabProps }) {
         <Button variant="small" onClick={() => p.onAwardAll('lowest')}>Award lowest per item</Button>
         <Button variant="small" onClick={p.onAwardL1}>Award all to L1{l1 ? ` (${l1})` : ''}</Button>
         <Button variant="small" onClick={p.onCreatePos}>Create POs from awards</Button>
+        {/* 3.1: build the single L1 PO draft from the RFQ + its L1 quote. */}
+        <Button variant="small" onClick={p.onCreateL1Po}>Create PO to L1</Button>
         <Button variant="small" onClick={p.onUpdateBoq}>Update BOQ rates from awards</Button>
         <span className="text-[12px]" style={{ color: 'var(--muted)' }}>
           Compared on {Q.length} qualified supplier{Q.length === 1 ? '' : 's'}.

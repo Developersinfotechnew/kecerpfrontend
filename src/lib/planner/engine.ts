@@ -57,6 +57,13 @@ export interface PTask {
   kids: PTask[];
   /** Back-pointer, maintained by the tree helpers. null for top-level. */
   parent: PTask | null;
+  /**
+   * The sheet's own task number, carried verbatim through Excel import
+   * (10, 10.1, 10.11 — main task -> L1 -> L2, zeros kept). When present,
+   * compute() uses it as the display WBS instead of the positional walk
+   * number; manually added tasks have none and stay positional.
+   */
+  no?: string;
   /** Assigned during compute()'s walk. */
   wbs?: string;
   depth?: number;
@@ -64,7 +71,11 @@ export interface PTask {
 
 /** Everything compute() derives for a single task. */
 export interface CTask {
+  /** Display WBS: the sheet's own task number when the task was imported
+   *  with one (10, 10.1, 10.11 — zeros kept), else the positional walk
+   *  number. `wbsFromSheet` says which it is. */
   wbs: string;
+  wbsFromSheet: boolean;
   depth: number;
   /** This task's leaf ids — [this] for a leaf, all descendant leaves for a phase. */
   lv: number[];
@@ -236,7 +247,16 @@ export function compute(roots: PTask[], startDate: string): ComputeResult {
       const t = list[i];
       t.depth = depth;
       t.parent = parent;
-      t.wbs = (parent?.wbs ? `${parent.wbs}.` : '') + String(i + 1);
+      // Imported nodes carry the sheet's own number (main -> L1 -> L2,
+      // zeros kept: 10, 10.1, 10.11); manually added ones fall back to the
+      // positional walk number, prefixed with the parent's own display wbs.
+      // The sheet stores the numbers as doubles the writer dumped with full
+      // precision ("2.0199999999999996" for 2.02) and older saves baked the
+      // noise in, so round to 6 places — kills the ~1e-15 noise, keeps every
+      // significant digit (3.0601, 10.012, and 5-decimal 10.02001). Only the
+      // numeric form is rounded; a non-numeric `no` falls back to positional.
+      const sheetNo = t.no ? String(Math.round(Number(t.no) * 1e6) / 1e6) : '';
+      t.wbs = sheetNo !== '' && Number.isFinite(Number(sheetNo)) && t.no !== undefined ? sheetNo : ((parent?.wbs ? `${parent.wbs}.` : '') + String(i + 1));
       all.push(t);
       byId.set(t.id, t);
       walk(t.kids, depth + 1, t);
@@ -390,7 +410,7 @@ export function compute(roots: PTask[], startDate: string): ComputeResult {
       // A phase's float/slack is its tightest leaf's.
       const pair = ids.map(leafFloat).reduce((a, b) => ({ float: Math.min(a.float, b.float), slack: Math.min(a.slack, b.slack) }), { float: Infinity, slack: Infinity });
       c.set(t.id, {
-        wbs: t.wbs!, depth: t.depth!, lv: ids,
+        wbs: t.wbs!, wbsFromSheet: Boolean(t.no), depth: t.depth!, lv: ids,
         es: esEff, lf: lfMax, float: pair.float, slack: pair.slack, crit: false, dur, pct,
         start: new Date(p0.getTime() + esEff * DAY),
         finish: finishEff,
@@ -407,7 +427,7 @@ export function compute(roots: PTask[], startDate: string): ComputeResult {
       }
       const ff = leafFloat(t.id);
       c.set(t.id, {
-        wbs: t.wbs!, depth: t.depth!, lv: [t.id],
+        wbs: t.wbs!, wbsFromSheet: Boolean(t.no), depth: t.depth!, lv: [t.id],
         es: e, lf: lf.get(t.id) ?? end, float: ff.float, slack: ff.slack, crit: crit.has(t.id),
         dur: finishDay - e + 1,
         pct: t.pct,

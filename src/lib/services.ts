@@ -2,6 +2,7 @@ import { api, apiMultipart, setAccessToken } from './api';
 import type {
   ClientUser,
   FileValue,
+  GlobalSearchHit,
   RecordListPage,
   RecordRow,
   RecordType,
@@ -1193,6 +1194,13 @@ export const records = {
     if (params.sort) qs.set('sort', params.sort);
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
     return api<RecordListPage>(`/records/${key}${suffix}`);
+  },
+
+  /** One query across every viewable register — the top-bar global search. */
+  async searchAll(q: string, limit = 3): Promise<GlobalSearchHit[]> {
+    const qs = new URLSearchParams({ q, limit: String(limit) });
+    const page = await api<{ items: GlobalSearchHit[] }>(`/records/search?${qs.toString()}`);
+    return page.items;
   },
 
   async create(key: string, body: Record<string, unknown>): Promise<{ id: string; ref: string }> {

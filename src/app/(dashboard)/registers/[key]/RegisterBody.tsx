@@ -55,7 +55,17 @@ export default function RegisterBody() {
   const [rows, setRows] = useState<RecordRow[]>([]);
   const [total, setTotal] = useState(0);
   const [projectsOptions, setProjectsOptions] = useState<ProjectOption[]>([]);
-  const [search, setSearch] = useState('');
+  // A ?q= deep link (from the top-bar global search) opens the register already
+  // filtered. The param is kept in the URL so the filtered view is shareable.
+  const [search, setSearch] = useState(() => searchParams.get('q') ?? '');
+
+  // RegisterBody persists across navigations (one component, useParams), so a
+  // new ?q= on the same or another key must re-seed the box. Null q leaves
+  // whatever the user has typed untouched.
+  const qParam = searchParams.get('q');
+  useEffect(() => {
+    if (qParam !== null) setSearch(qParam);
+  }, [qParam]);
   const [projectId, setProjectId] = useState('');
   // CR-08: the client approvals log carries dedicated filters the generic
   // register screen does not: client, item type, status and an overdue

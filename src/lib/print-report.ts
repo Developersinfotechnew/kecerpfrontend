@@ -5,9 +5,9 @@
  *
  * No PDF library in the repo, so the honest path is a print-formatted report
  * opened in its own window. The caller passes live data (critical path rows,
- * the L1 schedule), the report renders a KEC-lettered A4 layout, and prints
- * itself on open. "Save as PDF" in the print dialog is the PDF version the
- * client asked for — same bytes, no extra dependency.
+ * the L1 schedule, PO fields), the report renders a KEC-lettered A4 layout,
+ * and prints itself on open. "Save as PDF" in the print dialog is the PDF
+ * version the client asked for — same bytes, no extra dependency.
  */
 
 export interface ReportTable {
@@ -23,13 +23,18 @@ export interface ReportSpec {
   sub: string;
   meta: string[];
   tables: ReportTable[];
-  /** A one-paragraph note under the tables (e.g. PR remarks). */
+  /** A one-paragraph note under the tables (e.g. PR remarks, or the PO's
+   *  numbered terms clauses of 5.1 — line breaks kept, printed verbatim). */
   notes?: string;
   /** Signature blocks across the foot, e.g. ['Prepared by', 'Checked by', 'Approved by']. */
   signatures?: string[];
+  /** 4.1: the company GSTIN, entered once under Company and project in the
+   *  Print and export tab, printed on every PO's letterhead. */
+  companyGstin?: string;
 }
 
-/** Opens the report and triggers the print dialog once styles are ready. */
+/** Opens the report and triggers the print dialog once the document is
+ * painted. */
 export function openPrintReport(spec: ReportSpec): void {
   const w = window.open('', '_blank', 'width=980,height=700');
   if (!w) return;
@@ -59,8 +64,10 @@ export function openPrintReport(spec: ReportSpec): void {
     .join('');
 
   // A totals / notes paragraph and a signature strip, both optional.
+  // pre-line: the PO's notes carry the numbered terms clauses of 5.1;
+  // without it HTML collapses the line breaks into one wrapped line.
   const notesHtml = spec.notes
-    ? `<p style="font-size:11px;margin:14px 0 0">${esc(spec.notes)}</p>`
+    ? `<p style="font-size:11px;margin:14px 0 0;white-space:pre-line">${esc(spec.notes)}</p>`
     : '';
   const sigHtml = spec.signatures && spec.signatures.length
     ? `<div style="display:flex;gap:24px;margin-top:44px;font-size:11px">
@@ -103,7 +110,9 @@ export function openPrintReport(spec: ReportSpec): void {
 <body>
   <div class="noprint"><button onclick="window.print()">Print / Save as PDF</button></div>
   <div class="head">
-    <div class="brand">KEC Agritech Pvt. Ltd.<small>Engineering · Procurement · Construction</small></div>
+    <div class="brand">KEC Agritech Pvt. Ltd.<small>Engineering · Procurement · Construction</small>${
+      spec.companyGstin ? `<small>GSTIN: ${esc(spec.companyGstin)}</small>` : ''
+    }</div>
     <div style="text-align:right">
       <div class="title">${esc(spec.title)}</div>
       <div class="sub">${esc(spec.sub)}</div>

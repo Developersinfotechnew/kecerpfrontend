@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState, type ReactElement } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactElement, type ReactNode } from 'react';
 
 import { projects as projectService, records, uploads as uploadService } from '@/lib/services';
 import { latestPlanJson, plannerChildrenFor } from '@/lib/planner/plan';
@@ -126,11 +126,22 @@ interface RecordFormProps {
   initialProjectId?: string;
   excludeFields?: string[];
   deriveFrom?: (changed: string, values: Record<string, unknown>) => Record<string, unknown> | null;
+  /** A strip rendered under the modal's title row (e.g. the PO draft's
+   *  on-screen totals: basic, GST, freight, total and total in words). */
+  headerNote?: ReactNode;
+  /**
+   * Per-field render override: the field still lives in the form's value
+   * store under its key — the override receives the current value and writes
+   * back through onChange — but its UI is the element this function returns.
+   * The PO draft's terms field renders the 5.3 clause editor instead of the
+   * plain input.
+   */
+  fieldOverrides?: Record<string, (args: { value: string; onChange: (v: string) => void }) => ReactElement>;
   onCancel: () => void;
   onSubmit: (body: Record<string, unknown>) => Promise<void>;
 }
 
-export function RecordForm({ type, record, initialValues, initialProjectId, onCancel, onSubmit, excludeFields, deriveFrom }: RecordFormProps) {
+export function RecordForm({ type, record, initialValues, initialProjectId, onCancel, onSubmit, excludeFields, deriveFrom, headerNote, fieldOverrides }: RecordFormProps) {
   const [values, setValues] = useState<Record<string, unknown>>({});
   const [projectId, setProjectId] = useState<string>('');
   const [projects, setProjects] = useState<{ id: string; name: string }[]>([]);
@@ -147,8 +158,6 @@ export function RecordForm({ type, record, initialValues, initialProjectId, onCa
   const [liveOptions, setLiveOptions] = useState<Record<string, string[]>>({});
   const [liveRows, setLiveRows] = useState<Record<string, Array<{ title: string; data: Record<string, unknown> }>>>({});
   const [scopedReload, setScopedReload] = useState(0);
-  const [syncingTasks, setSyncingTasks] = useState(false);
-  const [syncTasksMsg, setSyncTasksMsg] = useState<string | null>(null);
 
   const hidden = new Set(excludeFields ?? []);
   const fields = [...type.fields]
@@ -388,6 +397,12 @@ export function RecordForm({ type, record, initialValues, initialProjectId, onCa
           <button type="button" onClick={onCancel} className="text-[18px] leading-none" style={{ color: 'var(--muted)' }} aria-label="Close">x</button>
         </header>
 
+        {headerNote ? (
+          <div className="px-4 py-2.5 text-[12px]" style={{ borderBottom: '1px solid var(--line-2)', background: 'var(--panel-2)', color: 'var(--text)' }}>
+            {headerNote}
+          </div>
+        ) : null}
+
         <div className="grid gap-3 p-4">
           {error ? <p className="m-0 text-[12.5px]" style={{ color: 'var(--red)' }} role="alert">{error}</p> : null}
 
@@ -398,15 +413,6 @@ export function RecordForm({ type, record, initialValues, initialProjectId, onCa
                 {projects.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
               </select>
             </Field>
-          ) : null}
-
-          {(scopedKeys.length > 0 || plannerTables.length > 0) && projectId ? (
-            <div className="flex items-center gap-2">
-              <button type="button" onClick={async () => { setSyncingTasks(true); setSyncTasksMsg(null); setScopedReload((n) => n + 1); setTimeout(() => { setSyncTasksMsg('Task list refreshed'); setSyncingTasks(false); setTimeout(() => setSyncTasksMsg(null), 3000); }, 800); }} disabled={syncingTasks} className="rounded px-2.5 py-1.5 text-[12.5px]" style={{ border: '1px solid var(--line)', background: '#fff' }} title="Re-pull this project's task list from the planner and WBS register">
-                {syncingTasks ? 'Syncing...' : 'Sync task list'}
-              </button>
-              {syncTasksMsg ? <span className="text-[12px]" style={{ color: 'var(--green, #1a7f37)' }}>{syncTasksMsg}</span> : null}
-            </div>
           ) : null}
 
           {fields.map((f) => {
@@ -431,8 +437,20 @@ export function RecordForm({ type, record, initialValues, initialProjectId, onCa
             const mergedOptions = f.optionsFrom
               ? filteredOptions !== null ? [...new Set([...filteredOptions, ...f.options])] : [...new Set([...liveOptsForField, ...f.options])]
               : shown.options;
+            const override = fieldOverrides?.[f.key];
             return (
             <Field key={f.key} label={f.label} required={f.required}>
+              {override ? override({
+                value: String(values[f.key] ?? ''),
+                onChange: (v) => {
+                  set(f.key, v);
+                  if (deriveFrom) {
+                    const next = { ...values, [f.key]: v };
+                    const derived = deriveFrom(f.key, next);
+                    if (derived) setValues((s) => ({ ...s, ...derived }));
+                  }
+                },
+              }) : (
               <Input
                 field={{ ...shown, options: mergedOptions }}
                 value={values[f.key]}
@@ -495,6 +513,7 @@ export function RecordForm({ type, record, initialValues, initialProjectId, onCa
                 uploading={uploadingKey === f.key}
                 permissionModule={type.permissionModule}
               />
+              )}
             </Field>
             );
           })}
@@ -1125,6 +1144,16 @@ function TableRow({ index, row, columns, onCell, onRemove, specs, planner, onInj
       <span className="num text-[11.5px]" style={{ color: 'var(--faint)', paddingTop: '4px' }}>{index}</span>
       {columns.map((c) => {
         const fieldSpec = specByKey.get(c);
+        // Fixed cells (spec 3.2: the L1 quote's rates lock on the PO):
+        // the value shows, it never edits.
+        if (fieldSpec?.readonly) {
+          const v = row[c] === undefined || row[c] === null ? '' : String(row[c]);
+          return (
+            <span key={c} className="rounded px-1.5 py-1 num text-[12px]" style={{ border: '1px solid var(--line-2, var(--line))', background: 'var(--panel-2, var(--panel))', color: 'var(--text)', opacity: 0.85 }}>
+              {v || '—'}
+            </span>
+          );
+        }
         if (fieldSpec?.type === 'files') {
           const current = row[c] as Array<{ url?: string; name?: string }> | undefined;
           const savedFiles = Array.isArray(current) ? current : current ? [current] : [];

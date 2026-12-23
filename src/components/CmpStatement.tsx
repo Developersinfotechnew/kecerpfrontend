@@ -25,13 +25,15 @@ import {
   viewOf,
   type ClearCheck,
   eligible,
+  suppliersOf,
   type CstCriterion,
   type RfqView,
   type SupplierStats,
 } from '@/lib/comparative';
 import { lineRate } from '@/lib/boq-price';
+import { buildL1PoDraft, poDraftData } from '@/lib/po-draft';
 import { openPrintReport } from '@/lib/print-report';
-import { records } from '@/lib/services';
+import { projects, records } from '@/lib/services';
 import { useSession } from '@/app/session';
 import type { RecordRow } from '@/lib/types';
 
@@ -145,20 +147,53 @@ export function CmpTab({
   const [selId, setSelId] = useState('');
   const [cstView, setCstView] = useState<'tech' | 'comm'>('tech');
   const [busy, setBusy] = useState(false);
+  /** True once the one-shot load (csts/awards/pos/vendors) has finished. */
+  const [loaded, setLoaded] = useState(false);
+  /* 3.1/4: "Create PO to L1" — the PO-number series counts from the
+     existing purchase orders, and the vendor master supplies the GSTIN
+     and registered address. */
+  const [pos, setPos] = useState<RecordRow[]>([]);
+  const [vendors, setVendors] = useState<RecordRow[]>([]);
+  const [l1Busy, setL1Busy] = useState(false);
+  /* 5.2: the saved default terms — the one-shot draft starts from them,
+     else the nine standard terms. */
+  const [defaultTerms, setDefaultTerms] = useState('');
 
   const boqByRef = useMemo(() => new Map(boq.map((b) => [b.ref, b])), [boq]);
 
-  const load = useCallback(() => {
+  const load = useCallback((): Promise<unknown[]> => {
     setLoadErr(null);
-    void Promise.all([
+    return Promise.all([
       records.list(CST_KEY, { limit: 500 }).then((p) => setCsts(p.items)).catch((e) => setLoadErr(`Statements — ${e instanceof Error ? e.message : 'could not load'}`)),
       records.list(AWD_KEY, { limit: 500 }).then((p) => setAwards(p.items)).catch(() => setAwards([])),
+      records.list(PO_KEY, { limit: 500 }).then((p) => setPos(p.items)).catch(() => setPos([])),
+      records.list('vendor_master', { limit: 500 }).then((p) => setVendors(p.items)).catch(() => setVendors([])),
+      records.list('company_profile', { limit: 1 }).then((p) => setDefaultTerms(String(p.items[0]?.data.defaultTerms ?? '').trim())).catch(() => setDefaultTerms('')),
     ]);
   }, []);
 
   useEffect(() => {
-    load();
+    void load().then(() => setLoaded(true));
   }, [load]);
+
+  /* One-shot auto-open: never show the tab as a bare dropdown. Once the
+     registers and RFQ lists are in, pick the RFQ with a saved statement
+     first, else one with invited suppliers or quotes, else the first — and
+     open the commercial view when it is already cleared. The ref guard
+     keeps later reloads (post-save) from overwriting a manual choice. */
+  const autoPicked = useRef(false);
+  useEffect(() => {
+    if (autoPicked.current || !loaded || rfqs.length === 0) return;
+    autoPicked.current = true;
+    const cstsFor = (r: RecordRow) => csts.find((c) => String(c.data.rfqRef ?? '') === r.ref);
+    const pick =
+      rfqs.find((r) => cstsFor(r)) ??
+      rfqs.find((r) => suppliersOf(r, quotes).length > 0 || quotes.some((q) => String(q.data.rfqRef ?? '') === r.ref)) ??
+      rfqs[0];
+    if (!pick) return;
+    setSelId(pick.id);
+    setCstView(isCleared(cstsFor(pick)) ? 'comm' : 'tech');
+  }, [loaded, rfqs, csts, quotes]);
 
   const rfq = useMemo(() => rfqs.find((r) => r.id === selId) ?? null, [rfqs, selId]);
   const cstRow = useMemo(
@@ -342,6 +377,9 @@ export function CmpTab({
       item: String(boqByRef.get(boqRef)?.data.description ?? boqRef),
       qty: line.qty,
       vendor: supplier,
+      // 6.2: the award is live while the order stands; issue/cancel of the
+      // PO flips this between Awarded and Cancelled.
+      status: 'Awarded',
     };
     if (supplier && rate > 0) {
       payload.awardedRate = rate;
@@ -520,6 +558,59 @@ export function CmpTab({
     }
     load();
     toast(`Created ${n} PO(s) from RFQ ${rfqNo} for L1 vendor ${l1}.`, 'ok', 10000);
+  }
+
+  /* 3.1/3.2/4 — "Create PO to L1": the single prefilled PO draft pulled
+     from the RFQ and its L1 quotation, written straight to a Draft row.
+     4.2 leaves out qty-0 items; 4.3 keeps the on-screen totals on the row
+     (value in ₹L, gstPct and freight carried); 4.4/4.1 leave the issuedBy
+     and pre-issue fields to the Purchase order tab's flow. */
+  async function createPoL1(): Promise<void> {
+    if (!view || !rfq) return;
+    if (!mayCreate) {
+      toast('You do not have PO create rights.', 'warn');
+      return;
+    }
+    if (!cleared) {
+      toast('The order can be pulled only after the technical evaluation is cleared.', 'warn', 8000);
+      return;
+    }
+    setL1Busy(true);
+    try {
+      // The delivery-site fallback: the project stage names.
+      let projectSites: string[] = [];
+      try {
+        const stages = await projects.list({ kind: 'stage' });
+        const names = new Set<string>();
+        for (const p of stages) if (String(p.name ?? '').trim()) names.add(String(p.name).trim());
+        projectSites = [...names];
+      } catch {
+        projectSites = [];
+      }
+      const draft = buildL1PoDraft({ rfq, view, stats, boqByRef, projectSites, pos, vendors, defaultTerms });
+      if (!draft) {
+        toast('No L1 supplier — no vendor has quoted every item on this RFQ.', 'warn', 8000);
+        return;
+      }
+      await records.create(PO_KEY, {
+        data: {
+          ...poDraftData(draft),
+          item: draft.lines.map((l) => `${l.boqRef} ${l.desc}`.trim()).join('; ') || draft.poNo,
+          qty: String(draft.lines.reduce((s, l) => s + (Number(l.qty) || 0), 0)),
+          status: 'Draft',
+          serviceLine: 'EPC',
+          discipline: 'Process',
+          prRef: draft.sourceRfq,
+          rfqRef: draft.sourceRfq,
+        },
+      });
+      load();
+      toast(`PO ${draft.poNo} drafted from ${draft.sourceRfq} for L1 vendor ${draft.vendor}.`, 'ok', 10000);
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Could not create the PO draft', 'warn', 10000);
+    } finally {
+      setL1Busy(false);
+    }
   }
 
   function qrateForSupplier(view: RfqView | null, supplier: string, boqRef: string, key: 'gst' | 'freight' | 'pay' | 'days' | 'valid'): number | string {
@@ -775,6 +866,7 @@ export function CmpTab({
       rows.push(['', 'Landed total', '', '', '', '', ...supplierCells((s) => Math.round((stats.get(s)?.landed ?? 0) * 100) / 100), '', '', '']);
       rows.push(['', 'Rank', '', '', '', '', ...supplierCells((s) => (stats.get(s)?.rank ? `L${stats.get(s)?.rank}` : 'Partial')), '', '', '']);
       rows.push(['', 'Total of awarded items', '', '', '', '', '', '', '', Math.round(awardedTotal(view, viewAwards) * 100) / 100]);
+      rows.push(['', 'Amount in words', '', '', '', '', '', '', '', inWords(Math.round(awardedTotal(view, viewAwards) * 100) / 100)]);
     }
     downloadCsv(`Commercial-${String(rfq.data.item ?? rfq.ref)}.csv`, rows);
   }
@@ -817,6 +909,8 @@ export function CmpTab({
     onAwardAll: (m: 'lowest') => void awardAll(m),
     onAwardL1: () => void awardAll('l1'),
     onCreatePos: () => void createPos(),
+    onCreateL1Po: () => void createPoL1(),
+    l1Busy,
     onUpdateBoq: () => void updateBoqRates(),
     onTerm: (s: string, k: 'pay' | 'days' | 'valid' | 'gst' | 'freight', v: string) => void setTerm(s, k, v),
     onOpenRfq,
@@ -946,6 +1040,9 @@ interface Ctx {
   onAwardAll: (m: 'lowest') => void;
   onAwardL1: () => void;
   onCreatePos: () => void;
+  /* 3.1: the L1 draft, opened from the top of the commercial comparison. */
+  onCreateL1Po: () => void;
+  l1Busy: boolean;
   onUpdateBoq: () => void;
   onTerm: (s: string, key: 'pay' | 'days' | 'valid' | 'gst' | 'freight', value: string) => void;
   onOpenRfq?: () => void;
@@ -1360,6 +1457,7 @@ function CommView({ ctx }: { ctx: Ctx }) {
             <Button variant="small" onClick={() => ctx.onAwardAll('lowest')}>Award lowest per item</Button>
             <Button variant="small" onClick={ctx.onAwardL1}>Award all to L1{l1 ? ` (${l1})` : ''}</Button>
             <Button variant="small" onClick={ctx.onCreatePos}>Create POs from awards</Button>
+            <Button variant="small" disabled={ctx.l1Busy} onClick={ctx.onCreateL1Po}>Create PO to L1</Button>
             <Button variant="small" onClick={ctx.onUpdateBoq}>Update BOQ rates from awards</Button>
           </>
         ) : null}

@@ -20,22 +20,27 @@ export interface ImportResult {
 }
 
 /**
- * Normalise a WBS task number for lookup.
- *
- * The client's sheets store WBS as NUMBER cells, so the string the xlsx
- * reader hands us carries the stored double's precision noise — 10.0601
- * arrives as "10.060099999999998", 10.011 as "10.010999999999999".
- * Trailing digits are SIGNIFICANT — "10", "20", "10.01" must never
- * collapse onto "1", "2", "1.1", or the sub-rows of phase 10 get grafted
- * onto phase 1's node on import.
+ * The client's sheets store WBS task numbers as NUMBER cells, and the file's
+ * writer dumps the stored doubles at full precision — Excel's 2.02 is
+ * physically 2.0199999999999996, 10.012 is 10.011999999999999. Rounding
+ * Rounding to 6 decimal places kills the double-noise while keeping every
+ * significant digit: the client's deepest task number in the schedule is 5
+ * decimals (10.02001 … 10.02205), so 4 places would collapse 10.02001 and
+ * 10.02002 onto 10.02 and graft children onto the wrong parent. Rounding
+ * both task numbers and their dependency targets to 6 places fixes the
+ * display AND keeps 2.02 / 3.0601 / 10.012 distinct.
+ */
+const wbsClean = (s: string): string => String(Math.round(Number(s) * 1e6) / 1e6);
+
+/**
+ * Normalise a WBS number (task column or a dependency's reference) for
+ * lookup and display. Numeric cells round via `wbsClean`; non-numeric text
+ * keeps its segments, stripping leading-zero padding per segment only.
  */
 const cleanNum = (s: string): string => {
   const t = s.trim();
   if (/^-?\d+(\.\d+)?$/.test(t)) {
-    // Shortest decimal that round-trips the stored double — the Excel
-    // number cell "10.011" arrives as "10.010999999999999" and comes back
-    // to "10.011" here. Integer values lose their ".0" ("10.0" -> "10").
-    return String(Number(t));
+    return wbsClean(t);
   }
   // Non-numeric WBS text: strip leading-zero padding per segment only.
   return t
@@ -240,6 +245,9 @@ export function importScheduleGrid(grid: string[][]): ImportResult {
 
   const addNode = (num: string, name: string, dur: number, depRaw: string, status: string, rem: string, off: number, peRaw: string, startIso: string | null, rawExcelNum: string): void => {
     const node = newTask(name, dur, statusToPct(status));
+    // The sheet's own task number, verbatim (10, 10.1, 10.11): the display
+    // WBS keeps it instead of the engine's positional walk number.
+    node.no = num;
     node.rem = rem;
     if (off > 0 && !startIso) node.off = off;
     const peDate = tryParseDate(peRaw);
