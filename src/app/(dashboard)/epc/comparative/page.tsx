@@ -698,7 +698,6 @@ export default function EpcComparativePage() {
       return;
     }
     setPoDraft(draft);
-    setPoDraftErr('');
   }
 
 
