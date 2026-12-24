@@ -22,21 +22,26 @@ export interface ImportResult {
 /**
  * The client's sheets store WBS task numbers as NUMBER cells, and the file's
  * writer dumps the stored doubles — Excel's 2.02 is physically
- * 2.0199999999999996, and 3.1710 arrives as the double 3.171 (a double
- * cannot hold trailing zeros). Structural keys keep the VERBATIM float form
- * (3.171, 3.1, 10.011): the > 6-place double-noise rounds to 6 places, clean
- * decimals stay as-is. The even-width display padding (3.171 -> "3.1710")
- * happens ONLY in the engine's stdWbs (engine.ts), never here — the parent
- * prefix walk below needs the float-rounded forms to find summaries
- * (3.1711 -> 3.171), and padding the keys would flatten those chains.
+ * 2.0199999999999996, and 3.1710 arrives as 3.171 (a double cannot hold
+ * trailing zeros). The universal standard: the fraction is read in 2-DIGIT
+ * level groups (3.17 | 10, 3.17 | 11) and a float drops exactly one
+ * trailing zero — so odd decimal widths are padded from the right:
+ * 3.171 -> 3.1710, 3.1 -> 3.10. Double noise (> 6 places) rounds to 6
+ * places first. Tree keys, dependency references and the engine's display
+ * all share this one form — so "3.1711" can never prefix-match "3.171"
+ * (the key is "3.1710", a sibling), and any uploaded file builds the same
+ * structure.
  */
 const wbsClean = (s: string): string => {
   const m = /^-?\d+(\.\d+)?$/.exec(s.trim());
   if (!m) return s.trim();
-  // Clean decimals (<= 6 places) stay verbatim — 3.171, 3.1, 10.011, 10.02001.
-  if ((m[1] ?? '').length <= 6) return m[0];
-  // Full-precision float noise (2.0199999999999996) rounds to 6 places.
-  return String(Math.round(Number(m[0]) * 1e6) / 1e6);
+  // Full-precision float noise (2.0199999999999996) rounds to 6 places;
+  // clean decimals (<= 6 places) stay verbatim.
+  const n = (m[1] ?? '').length > 6 ? String(Math.round(Number(m[0]) * 1e6) / 1e6) : m[0];
+  // The standard even width: 3.171 -> "3.1710", 3.1 -> "3.10"; 3.06 /
+  // 3.1601 (already even) are unchanged.
+  const frac = n.split('.')[1] ?? '';
+  return frac.length % 2 === 1 ? `${n}0` : n;
 };
 
 /**
@@ -281,26 +286,17 @@ export function importScheduleGrid(grid: string[][]): ImportResult {
     const mapKey = byNum.has(num) ? `${num}_${byNum.size + 1}` : num;
     byNum.set(mapKey, node);
     // Parent = the longest EXISTING string prefix of this key:
-    // 3.1711 -> 3.171 -> 3.17 -> 3; 3.0601 -> 3.06 -> 3. Keys are the
-    // float-verbatim forms (wbsClean), so the deepest summary row — which
-    // the sheet itself writes as the 3.1710 double — is found as "3.171".
-    //
-    // Guard: a 2-decimal task ("3.11" = task 11 under phase 3) must NOT
-    // attach under a 1-decimal prefix ("3.1"): the sheet's "3.1" is the
-    // double form of task 10 (Hazop Study, a leaf) — task 11's parent is
-    // the phase in both cases. Display padding to "3.10" happens later,
-    // in the engine's stdWbs, and never changes the tree keys.
+    // 3.1711 -> 3.17 (3.171 is not a key — the TQ-2 summary's key is the
+    // even-width "3.1710", a sibling) -> 3; 3.0601 -> 3.06 -> 3. Keys are
+    // the standard even-width form (wbsClean), so odd-width prefixes can
+    // never be keys and the plain walk lands on the deepest summary for
+    // any file — task 11 ("3.11") under the phase, never under a Hazop
+    // row ("3.10").
     let parentNum: string | null = null;
     if (num.includes('.')) {
-      const numIs2dec = /^-?\d+\.\d\d$/.test(num);
       for (let len = num.length - 1; len >= 1; len -= 1) {
         const pre = num.slice(0, len);
-        if (!byNum.has(pre)) continue;
-        const mP = /^(\d+)\.(\d)$/.exec(pre);
-        const mN = numIs2dec ? /^(\d+)\.(\d\d)$/.exec(num) : null;
-        if (mN && mP && mN[1] === mP[1] && mN[2][0] === mP[2]) continue;
-        parentNum = pre;
-        break;
+        if (byNum.has(pre)) { parentNum = pre; break; }
       }
     }
     if (parentNum) {
