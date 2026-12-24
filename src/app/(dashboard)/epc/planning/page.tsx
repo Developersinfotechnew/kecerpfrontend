@@ -4,7 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { Button, Notice, PageHead } from '@/components/ui';
 import { ApiRequestError } from '@/lib/api';
-import { compute, newTask, PTask } from '@/lib/planner/engine';
+import { compute, newTask, PTask, stdWbs } from '@/lib/planner/engine';
 import { milestonesFrom } from '@/lib/planner/milestones';
 import { hydrate, serialize } from '@/lib/planner/plan';
 import { importScheduleGrid } from '@/lib/planner/import';
@@ -852,7 +852,12 @@ export default function ProjectPlannerPage(): React.JSX.Element {
     }
     const byWbs = new Map<string, PTask>();
     for (const x of res.all) if (x.wbs) byWbs.set(x.wbs, x);
-    const want = [...new Set(wbsText.split(/[ ,;]+/).map((s) => s.trim()).filter(Boolean))];
+    // Standard the typed reference through the same even-width rule the
+    // display uses: "3.171" (sheet double form) and "3.1710" both resolve.
+    const want = [...new Set(wbsText.split(/[ ,;]+/).map((s) => s.trim()).filter(Boolean).map((s) => {
+      const m = /^-?\d+(\.\d+)?$/.test(s) ? stdWbs(s) : s;
+      return m;
+    }))];
     const next: number[] = [];
     for (const w of want) {
       const q = byWbs.get(w);

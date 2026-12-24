@@ -238,6 +238,26 @@ export function loadSample(): SamplePlan {
  * walk (the UI treats those as part of node state); all scheduling values
  * land in the fresh `c` map. Pass the ISO project-start day.
  */
+/**
+ * Standard display WBS — the client's Excel writes the schedule's flat
+ * decimals as NUMBER cells, and a double cannot hold trailing zeros:
+ * "3.1710" arrives as 3.171, "3.10" arrives as 3.1. The levels are two
+ * digits wide (3.03, 3.0601, 3.1710), so the standard restores the
+ * missing zero: pad the decimal to the next even width. Float double-noise
+ * (> 6 decimal places, "2.0199999999999996") is rounded to 6 places first,
+ * then padded. Applies to stored sheet numbers and to older saved plans
+ * whose `no` is still a collapsed form.
+ */
+export function stdWbs(no: string | undefined): string {
+  if (no === undefined || no === '') return '';
+  const m = /^-?\d+(\.\d+)?$/.exec(no.trim());
+  if (!m) return no; // non-numeric WBS text: verbatim
+  let n = m[0];
+  if ((m[1] ?? '').length > 6) n = String(Math.round(Number(m[0]) * 1e6) / 1e6);
+  const frac = n.split('.')[1] ?? '';
+  return frac.length % 2 === 1 ? `${n}0` : n;
+}
+
 export function compute(roots: PTask[], startDate: string): ComputeResult {
   // 1. Walk: depth, parent, wbs; index every task.
   const all: PTask[] = [];
@@ -247,15 +267,12 @@ export function compute(roots: PTask[], startDate: string): ComputeResult {
       const t = list[i];
       t.depth = depth;
       t.parent = parent;
-      // Imported nodes carry the sheet's own number (main -> L1 -> L2,
-      // zeros kept: 10, 10.1, 10.11); manually added ones fall back to the
-      // positional walk number, prefixed with the parent's own display wbs.
-      // The sheet stores the numbers as doubles the writer dumped with full
-      // precision ("2.0199999999999996" for 2.02) and older saves baked the
-      // noise in, so round to 6 places — kills the ~1e-15 noise, keeps every
-      // significant digit (3.0601, 10.012, and 5-decimal 10.02001). Only the
-      // numeric form is rounded; a non-numeric `no` falls back to positional.
-      const sheetNo = t.no ? String(Math.round(Number(t.no) * 1e6) / 1e6) : '';
+      // Imported nodes carry the sheet's own number (main -> L1 -> L2:
+      // 10, 10.01, 10.011); manually added ones fall back to the positional
+      // walk number, prefixed with the parent's own display wbs. The sheet
+      // number is standardised (stdWbs) — float noise killed, the even
+      // level width restored; a non-numeric `no` falls back to positional.
+      const sheetNo = t.no !== undefined ? stdWbs(t.no) : '';
       t.wbs = sheetNo !== '' && Number.isFinite(Number(sheetNo)) && t.no !== undefined ? sheetNo : ((parent?.wbs ? `${parent.wbs}.` : '') + String(i + 1));
       all.push(t);
       byId.set(t.id, t);

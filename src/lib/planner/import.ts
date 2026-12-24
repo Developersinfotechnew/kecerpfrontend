@@ -20,33 +20,31 @@ export interface ImportResult {
 }
 
 /**
- * The client's sheets store WBS task numbers as NUMBER cells, and the file's
- * writer dumps the stored doubles at full precision — Excel's 2.02 is
- * physically 2.0199999999999996, 10.012 is 10.011999999999999. Rounding
- * Rounding to 6 decimal places kills the double-noise while keeping every
- * significant digit: the client's deepest task number in the schedule is 5
- * decimals (10.02001 … 10.02205), so 4 places would collapse 10.02001 and
- * 10.02002 onto 10.02 and graft children onto the wrong parent. Rounding
- * both task numbers and their dependency targets to 6 places fixes the
- * display AND keeps 2.02 / 3.0601 / 10.012 distinct.
+ * The client's sheets store WBS task numbers as NUMBER cells, and a double
+ * cannot hold trailing zeros: Excel's 3.1710 arrives as 3.171, 3.10 as
+ * 3.1, and the writer may dump full float noise (2.02 as
+ * 2.0199999999999996). The standard is the client's own 2-DIGIT-LEVEL WBS
+ * (3.03, 3.1601, 3.1710): kill the > 6-place noise, then pad odd decimal
+ * widths to even. Every tree key, dependency reference and display number
+ * goes through this one rule — so "3.1711" can never prefix-match a
+ * "3.171" key (none exists; it is "3.1710"), its walk lands on "3.17",
+ * and any uploaded file builds the same universal structure.
  */
 const wbsClean = (s: string): string => {
   const m = /^-?\d+(\.\d+)?$/.exec(s.trim());
   if (!m) return s.trim();
-  // Clean short decimals stay verbatim — "3.10" must survive as "3.10",
-  // not collapse to "3.1": a collapsed "3.1" is a string prefix of "3.11"
-  // and the parent walk would hang 3.11 under the Hazop row instead of
-  // under phase 3.
-  const frac = m[1] ? m[1].length : 0;
-  if (frac <= 6) return m[0];
-  // Full-precision float noise (2.0199999999999996, 10.011999999999999)
-  // rounds to 6 places.
-  return String(Math.round(Number(m[0]) * 1e6) / 1e6);
+  // Full-precision float noise (2.0199999999999996) rounds to 6 places;
+  // clean decimals (<= 6 places) stay verbatim.
+  const n = (m[1] ?? '').length > 6 ? String(Math.round(Number(m[0]) * 1e6) / 1e6) : m[0];
+  // The standard even width: 3.1 -> 3.10, 3.171 -> 3.1710; 3.06 / 3.1601
+  // (already even) are unchanged.
+  const frac = n.split('.')[1] ?? '';
+  return frac.length % 2 === 1 ? `${n}0` : n;
 };
 
 /**
  * Normalise a WBS number (task column or a dependency's reference) for
- * lookup and display. Numeric cells round via `wbsClean`; non-numeric text
+ * lookup and tree keys. Numeric cells round via `wbsClean`; non-numeric text
  * keeps its segments, stripping leading-zero padding per segment only.
  */
 const cleanNum = (s: string): string => {
@@ -54,7 +52,6 @@ const cleanNum = (s: string): string => {
   if (/^-?\d+(\.\d+)?$/.test(t)) {
     return wbsClean(t);
   }
-  // Non-numeric WBS text: strip leading-zero padding per segment only.
   return t
     .split('.')
     .map((seg) => {
@@ -286,29 +283,17 @@ export function importScheduleGrid(grid: string[][]): ImportResult {
     // suffixed key so earlier rows are not lost.
     const mapKey = byNum.has(num) ? `${num}_${byNum.size + 1}` : num;
     byNum.set(mapKey, node);
-    // Parent = the longest EXISTING string prefix of this number. The
-    // client's WBS is a flat decimal — 10 -> 10.01 (group) -> 10.011
-    // (activity under the group) — so "strip the last dot-segment" is wrong:
-    // the parent of 10.011 is 10.01, not 10. Walking from the longest prefix
-    // down (10.01 -> 10) lands on the deepest summary already imported.
+    // Parent = the longest EXISTING string prefix of this key:
+    // 3.1711 -> 3.171 (never a key — keys are even-width, so it IS
+    // "3.1710", a sibling) -> 3.17 -> 3; 3.11 -> 3.1 (never a key, it is
+    // "3.10") -> 3; 3.0601 -> 3.06 -> 3. Keys are standard even-width
+    // (wbsClean), so the plain walk lands on the deepest summary already
+    // imported for any file, with no per-width special cases.
     let parentNum: string | null = null;
     if (num.includes('.')) {
-      // A 2-decimal task ("3.11" = task 11 under phase 3) must not attach
-      // under a 1-decimal prefix ("3.1"): with the client's flat positional
-      // decimals, "3.1" is either a collapsed "3.10" (task 10, e.g. Hazop
-      // Study) or task 1 — task 11's parent is the phase in both cases.
-      // Deeper children still attach under their own summary: "3.1601"
-      // under "3.16", "3.0753" under "3.075" (3+ decimal prefixes are
-      // unaffected by this guard).
-      const numIs2dec = /^-?\d+\.\d\d$/.test(num);
       for (let len = num.length - 1; len >= 1; len -= 1) {
         const pre = num.slice(0, len);
-        if (!byNum.has(pre)) continue;
-        const mP = /^(\d+)\.(\d)$/.exec(pre);
-        const mN = numIs2dec ? /^(\d+)\.(\d\d)$/.exec(num) : null;
-        if (mN && mP && mN[1] === mP[1] && mN[2][0] === mP[2]) continue;
-        parentNum = pre;
-        break;
+        if (byNum.has(pre)) { parentNum = pre; break; }
       }
     }
     if (parentNum) {
