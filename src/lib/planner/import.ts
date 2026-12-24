@@ -30,7 +30,19 @@ export interface ImportResult {
  * both task numbers and their dependency targets to 6 places fixes the
  * display AND keeps 2.02 / 3.0601 / 10.012 distinct.
  */
-const wbsClean = (s: string): string => String(Math.round(Number(s) * 1e6) / 1e6);
+const wbsClean = (s: string): string => {
+  const m = /^-?\d+(\.\d+)?$/.exec(s.trim());
+  if (!m) return s.trim();
+  // Clean short decimals stay verbatim — "3.10" must survive as "3.10",
+  // not collapse to "3.1": a collapsed "3.1" is a string prefix of "3.11"
+  // and the parent walk would hang 3.11 under the Hazop row instead of
+  // under phase 3.
+  const frac = m[1] ? m[1].length : 0;
+  if (frac <= 6) return m[0];
+  // Full-precision float noise (2.0199999999999996, 10.011999999999999)
+  // rounds to 6 places.
+  return String(Math.round(Number(m[0]) * 1e6) / 1e6);
+};
 
 /**
  * Normalise a WBS number (task column or a dependency's reference) for
@@ -281,9 +293,22 @@ export function importScheduleGrid(grid: string[][]): ImportResult {
     // down (10.01 -> 10) lands on the deepest summary already imported.
     let parentNum: string | null = null;
     if (num.includes('.')) {
+      // A 2-decimal task ("3.11" = task 11 under phase 3) must not attach
+      // under a 1-decimal prefix ("3.1"): with the client's flat positional
+      // decimals, "3.1" is either a collapsed "3.10" (task 10, e.g. Hazop
+      // Study) or task 1 — task 11's parent is the phase in both cases.
+      // Deeper children still attach under their own summary: "3.1601"
+      // under "3.16", "3.0753" under "3.075" (3+ decimal prefixes are
+      // unaffected by this guard).
+      const numIs2dec = /^-?\d+\.\d\d$/.test(num);
       for (let len = num.length - 1; len >= 1; len -= 1) {
         const pre = num.slice(0, len);
-        if (byNum.has(pre)) { parentNum = pre; break; }
+        if (!byNum.has(pre)) continue;
+        const mP = /^(\d+)\.(\d)$/.exec(pre);
+        const mN = numIs2dec ? /^(\d+)\.(\d\d)$/.exec(num) : null;
+        if (mN && mP && mN[1] === mP[1] && mN[2][0] === mP[2]) continue;
+        parentNum = pre;
+        break;
       }
     }
     if (parentNum) {
