@@ -289,6 +289,13 @@ function rowError(fields: RecordField[], data: Record<string, unknown>): string 
     if ((f.type === 'select' || f.type === 'status') && f.options.length > 0 && !f.options.includes(String(v))) {
       return `${f.label} must be one of: ${f.options.join(', ')}`;
     }
+    // A multiSelect cell may hold several comma-joined words; each must be a
+    // known option (the backend coerce splits and validates the same way).
+    if (f.type === 'multiSelect' && f.options.length > 0) {
+      const words = String(v).split(',').map((s) => s.trim()).filter(Boolean);
+      const bad = words.find((w) => !f.options.includes(w));
+      if (bad !== undefined) return `${f.label} must be one of: ${f.options.join(', ')}`;
+    }
     if ((f.type === 'number' || f.type === 'currency' || f.type === 'percent') && Number.isNaN(Number(v))) {
       return `${f.label} must be a number`;
     }

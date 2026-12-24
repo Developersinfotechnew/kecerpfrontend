@@ -50,12 +50,9 @@ export default function BackofficeOnboardingPage() {
     () =>
       rows.map((r) => {
         const code = String(r.data.fileCode ?? '');
-        // year is a calendar date now: the file number carries its year part.
-        // Legacy fiscal-year strings ("2025-26") that do not parse as a
-        // date fall through to the raw value.
-        const yearRaw = String(r.data.year ?? '');
-        const yearParsed = new Date(yearRaw);
-        const year = Number.isNaN(yearParsed.getTime()) ? yearRaw : String(yearParsed.getFullYear());
+        // year is a bare 4-digit year now ("2025"); the file number carries it.
+        // Legacy fiscal strings ("2025-26") read back as just their leading year.
+        const year = String(r.data.year ?? '').slice(0, 4);
         const persons = Array.isArray(r.data.persons) ? (r.data.persons as unknown[]) : [];
         return {
           ref: r.ref,
@@ -63,7 +60,17 @@ export default function BackofficeOnboardingPage() {
           org: String(r.data.orgName ?? '—'),
           fileNumber: code ? `KEC/${code}/${year}` : '—',
           entity: String(r.data.entityCategory ?? '—'),
-          introducedBy: String(r.data.introducedBy ?? '—'),
+          // introducedBy is a multiSelect: an array of KEC employee names.
+          // Legacy single strings read back as one-item arrays, so the same
+          // normalisation covers both.
+          introducedBy: (Array.isArray(r.data.introducedBy)
+            ? r.data.introducedBy
+            : r.data.introducedBy
+              ? [String(r.data.introducedBy)]
+              : [])
+            .map((m) => String(m))
+            .filter(Boolean)
+            .join(', ') || '—',
           onboardingDate: String(r.data.onboardingDate ?? '—'),
           personCount: persons.length,
           hasPersons: persons.length > 0,
@@ -93,7 +100,7 @@ export default function BackofficeOnboardingPage() {
     <>
       <PageHead
         title="Client KYC — Onboarding"
-        description="KYC file header: unique file code, year of acquisition, the auto KEC/FileCode/Year file number, entity category, onboarding and introduction details, and the proprietor / partner / director list with personal contacts, PAN and address proofs."
+        description="KYC file header: unique file code, year of onboarding the client, the auto KEC/FileCode/Year file number, entity category, onboarding and introduction details, and the proprietor / partner / director list with personal contacts, PAN and address proofs."
       />
 
       {error ? <Notice>{error}</Notice> : null}

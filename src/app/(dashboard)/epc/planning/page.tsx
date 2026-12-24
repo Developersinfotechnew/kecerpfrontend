@@ -7,8 +7,8 @@ import { ApiRequestError } from '@/lib/api';
 import { compute, newTask, PTask, stdWbs } from '@/lib/planner/engine';
 import { milestonesFrom } from '@/lib/planner/milestones';
 import { hydrate, serialize } from '@/lib/planner/plan';
-import { importScheduleGrid } from '@/lib/planner/import';
-import { parseXlsxSheets, XlsxParseError, XlsxCsvGrid } from '@/lib/xlsx-parse';
+import { importScheduleGrid, ImportMeta } from '@/lib/planner/import';
+import { parseXlsxSheets, XlsxParseError, XlsxCsvGrid, XlsxSheet } from '@/lib/xlsx-parse';
 import { openPrintReport } from '@/lib/print-report';
 import { projects, records } from '@/lib/services';
 import type { ProjectOption } from '@/lib/services';
@@ -674,7 +674,7 @@ export default function ProjectPlannerPage(): React.JSX.Element {
    * "Project Schedule, L2"). importExcel parses every tab; when more than one
    * exists it opens a picker (sheetPick) and finishImport does the work.
    */
-  const [sheetPick, setSheetPick] = useState<{ file: File; sheets: { name: string; grid: XlsxCsvGrid }[] } | null>(null);
+  const [sheetPick, setSheetPick] = useState<{ file: File; sheets: XlsxSheet[] } | null>(null);
 
   /** Read the client's .xlsx/.csv schedule into the live tree (with tab pick). */
   const importExcel = async (file: File): Promise<void> => {
@@ -698,7 +698,7 @@ export default function ProjectPlannerPage(): React.JSX.Element {
         if (usable.length === 0) {
           say(`Import found no usable tab in ${file.name} — all ${sheets.length} tab(s) are empty.`, 'err');
         } else if (usable.length === 1) {
-          await finishImport(file, usable[0].grid, usable[0].name);
+          await finishImport(file, usable[0].grid, usable[0].name, usable[0]);
         } else {
           setSheetPick({ file, sheets: usable });
         }
@@ -708,11 +708,19 @@ export default function ProjectPlannerPage(): React.JSX.Element {
     }
   };
 
-  const finishImport = async (file: File, grid: string[][], sheetLabel?: string): Promise<void> => {
+  const finishImport = async (file: File, grid: string[][], sheetLabel?: string, sheet?: XlsxSheet): Promise<void> => {
     setMsg(null);
     setSheetPick(null);
     try {
-      const res2 = importScheduleGrid(grid);
+      // The importer's structure signal: the sheet's OWN row indentation
+      // (Excel outline level / cell text indent) and the number column's
+      // display format. Numbers become labels shown exactly as the sheet
+      // shows them; the tree comes from the indentation, not from
+      // guessing widths off the code strings.
+      const meta: ImportMeta | undefined = sheet
+        ? { outline: sheet.outline, styles: sheet.styles, indentFor: sheet.indentFor, decimalsFor: sheet.decimalsFor }
+        : undefined;
+      const res2 = importScheduleGrid(grid, meta);
       if (res2.roots.length === 0) {
         say(`Import found no tasks. ${res2.skipped.slice(0, 3).join(' ') || 'Header needs a Task-number column and a Descriptions column.'}`, 'err');
         return;
@@ -1555,7 +1563,7 @@ export default function ProjectPlannerPage(): React.JSX.Element {
                 className="p"
                 onClick={() => {
                   const f = sheetPick.file;
-                  void finishImport(f, s.grid, s.name);
+                  void finishImport(f, s.grid, s.name, s);
                 }}
               >
                 {s.name}

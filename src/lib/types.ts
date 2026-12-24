@@ -53,6 +53,8 @@ export type FieldType =
   | 'percent'
   | 'date'
   | 'select'
+  /** Several chosen words in one field (value: string[]). */
+  | 'multiSelect'
   | 'status'
   | 'ref'
   | 'boolean'

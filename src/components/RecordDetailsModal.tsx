@@ -119,6 +119,13 @@ function renderFieldValue(field: RecordField, value: unknown): ReactNode {
       if (isEmptyValue(value)) return <Muted>—</Muted>;
       return <Chip tone={statusTone(String(value))}>{String(value)}</Chip>;
     }
+    // Several chosen words (multiSelect): an array of strings — join. A
+    // legacy single string reads back as a one-item list, so the same
+    // normalisation covers both.
+    case 'multiSelect': {
+      const list = (Array.isArray(value) ? value : value == null ? [] : [value]).map((m) => String(m).trim()).filter(Boolean);
+      return list.length === 0 ? <Muted>—</Muted> : <span>{list.join(', ')}</span>;
+    }
     case 'currency':
       return isEmptyValue(value) ? <Muted>—</Muted> : <span className="num">₹{Number(value).toLocaleString('en-IN')}</span>;
     case 'number':

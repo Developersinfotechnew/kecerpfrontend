@@ -241,21 +241,22 @@ export function loadSample(): SamplePlan {
 /**
  * Standard display WBS — the client's Excel writes the schedule's flat
  * decimals as NUMBER cells, and a double cannot hold trailing zeros:
- * "3.1710" arrives as 3.171, "3.10" arrives as 3.1. The levels are two
- * digits wide (3.03, 3.0601, 3.1710), so the standard restores the
- * missing zero: pad the decimal to the next even width. Float double-noise
- * (> 6 decimal places, "2.0199999999999996") is rounded to 6 places first,
- * then padded. Applies to stored sheet numbers and to older saved plans
- * whose `no` is still a collapsed form.
+ * "3.1710" arrives as 3.171. The importer stores each node's number in the
+ * form the sheet's own column format displays it (a 4-decimal WBS column
+ * keeps "3.1710"; General format shows "3.171"), so this only kills
+ * full-precision float noise (> 6 decimal places, "2.0199999999999996")
+ * and keeps everything else verbatim — no width padding, so the planner
+ * shows the number the way the sheet shows it.
  */
 export function stdWbs(no: string | undefined): string {
   if (no === undefined || no === '') return '';
   const m = /^-?\d+(\.\d+)?$/.exec(no.trim());
   if (!m) return no; // non-numeric WBS text: verbatim
-  let n = m[0];
-  if ((m[1] ?? '').length > 6) n = String(Math.round(Number(m[0]) * 1e6) / 1e6);
-  const frac = n.split('.')[1] ?? '';
-  return frac.length % 2 === 1 ? `${n}0` : n;
+  // The imported node.no already carries the sheet's OWN display form (its
+  // column number format, read by the importer) — so only kill full-precision
+  // float noise (> 6 places) and otherwise show the number exactly as the
+  // sheet shows it. No even-width padding: "10.178" stays "10.178".
+  return (m[1] ?? '').length > 6 ? String(Math.round(Number(m[0]) * 1e6) / 1e6) : m[0];
 }
 
 export function compute(roots: PTask[], startDate: string): ComputeResult {

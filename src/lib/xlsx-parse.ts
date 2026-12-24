@@ -121,6 +121,122 @@ function parseSharedStrings(xml: string | null): string[] {
 export interface XlsxSheet {
   name: string;
   grid: XlsxCsvGrid;
+  /**
+   * Row outline level (Excel's row indent / MS Project's level) per grid row,
+   * aligned with `grid` after empty-row filtering. null when the sheet's row
+   * carries no outlineLevel attribute. Clients indent their schedule rows
+   * with exactly this attribute — it is the sheet's own ground-truth
+   * hierarchy, not something to guess from the task numbers.
+   */
+  outline: (number | null)[];
+  /**
+   * Per-cell style index (the `s` attribute) aligned with `grid`; null where
+   * the cell carried no style. Feeds `decimalsFor` so an importer can show
+   * a number the way the sheet shows it (a 3.1710 stored double 3.171 in a
+   * 4-decimal WBS column displays "3.1710").
+   */
+  styles: (number | null)[][];
+  /**
+   * Workbook number-format → fixed decimals (from styles.xml); null when
+   * styles.xml is absent. `decimalsFor(si)` says how many decimal places a
+   * cell of style `si` displays — General/undetermined formats return null
+   * and the raw value stays verbatim.
+   */
+  decimalsFor: ((si: number) => number | null) | null;
+  /**
+   * Cell alignment indent (0 = flush left) per style index (from styles.xml),
+   * inheriting from cellStyleXfs where the xf itself sets none. null when
+   * styles.xml is absent. This is how the client's WBS sheets indent rows —
+   * the sheet's own ground-truth hierarchy.
+   */
+  indentFor: ((si: number) => number | null) | null;
+}
+
+/** Built-in numFmtId → fixed decimals (only the numeric families; dates → null). */
+const BUILTIN_FMT_DECIMALS: Record<number, number | null> = {
+  0: null, 1: 1, 2: 1, 3: 1, 4: 1,
+  5: 2, 6: 2, 7: 2, 8: 2,
+  11: 2, 12: 4, 13: 2, 14: 2,
+};
+
+/**
+ * Fixed decimals of a format string: count literal `0`s after the decimal
+ * point in the first section ("0.0000" → 4, "#,##0.00" → 2, "0.000000" → 6).
+ * Date/percent/time formats carry no WBS meaning → null.
+ */
+function fmtDecimals(fmt: string): number | null {
+  const section = fmt.split(';')[0] ?? '';
+  if (/y|m|d|h|s/.test(section.replace(/\[.*?\]|#.*?\[/g, ''))) return null; // date-ish
+  const m = /(\.\d*0+)/.exec(section);
+  return m ? m[1].length - 1 : null;
+}
+
+/**
+ * Read xl/styles.xml → (style index) → fixed decimals. numFmts holds the
+ * custom formats (id ≥ 164); cellXfs maps each cell style index to a
+ * numFmtId (custom or the built-ins above). No/undecodable styles → null.
+ */
+function parseStylesDecimals(xml: string | null): ((si: number) => number | null) | null {
+  if (!xml) return null;
+  try {
+    const doc = new DOMParser().parseFromString(xml, 'application/xml');
+    if (doc.querySelector('parsererror')) return null;
+    const custom = new Map<number, number | null>();
+    doc.querySelectorAll('numFmt').forEach((nf) => {
+      const id = Number(nf.getAttribute('numFmtId'));
+      if (Number.isNaN(id)) return;
+      const code = Array.from(nf.querySelectorAll('formatCode'))
+        .map((c) => c.textContent ?? '')
+        .join('') || (nf.getAttribute('formatCode') ?? '');
+      // Quoted literals in format codes never count as digits.
+      custom.set(id, fmtDecimals(code.replace(/"([^"]*)"/g, '')));
+    });
+    const xfNumFmt: number[] = [];
+    doc.querySelectorAll('cellXfs xf').forEach((xf) => {
+      xfNumFmt.push(Number(xf.getAttribute('numFmtId') ?? '0'));
+    });
+    if (xfNumFmt.length === 0) return null;
+    return (si: number): number | null => {
+      const id = xfNumFmt[si];
+      if (id === undefined) return null;
+      if (id >= 164) return custom.get(id) ?? null;
+      return BUILTIN_FMT_DECIMALS[id] ?? null;
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Read xl/styles.xml → (style index) → text-alignment indent — the per-cell
+ * row indentation a schedule sheet uses to draw its hierarchy. cellXfs
+ * carries the effective indent; an xf without its own alignment inherits
+ * from cellStyleXfs via its `xfId`. Missing/unreadable styles → null.
+ */
+function parseStylesIndent(xml: string | null): ((si: number) => number | null) | null {
+  if (!xml) return null;
+  try {
+    const doc = new DOMParser().parseFromString(xml, 'application/xml');
+    if (doc.querySelector('parsererror')) return null;
+    const base: (number | null)[] = [];
+    doc.querySelectorAll('cellStyleXfs xf').forEach((xf) => {
+      const a = xf.querySelector('alignment');
+      base.push(a ? Number(a.getAttribute('indent') ?? '0') : null);
+    });
+    const out: (number | null)[] = [];
+    doc.querySelectorAll('cellXfs xf').forEach((xf) => {
+      const a = xf.querySelector('alignment');
+      if (a) out.push(Number(a.getAttribute('indent') ?? '0'));
+      else {
+        const xfId = xf.getAttribute('xfId');
+        out.push(xfId !== null ? base[Number(xfId)] ?? null : null);
+      }
+    });
+    if (out.length === 0) return null;
+    return (si: number): number | null => out[si] ?? null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -145,18 +261,28 @@ function sheetNamesFor(entries: ZipEntry[], workbookXml: string | null): string[
   return files.map((f, i) => names[i] || f.name.replace(/^xl\/worksheets\/|\.xml$/g, ''));
 }
 
-function parseSheetXml(xml: string, shared: string[]): XlsxCsvGrid {
+function parseSheetXml(xml: string, shared: string[]): { grid: string[][]; outline: (number | null)[]; styles: (number | null)[][] } {
   const doc = new DOMParser().parseFromString(xml, 'application/xml');
-  const grid: string[][] = [];
+  const raw: (string[] | null)[] = [];
+  const stylesRaw: ((number | null)[] | null)[] = [];
+  // Outline level (Excel's row indent) per raw row index, null when the row
+  // element carries no outlineLevel attribute.
+  const outlineByIndex: (number | null)[] = [];
 
   doc.querySelectorAll('row').forEach((rowEl) => {
     const rowIdx = Number(rowEl.getAttribute('r') ?? '0') - 1;
-    while (grid.length < rowIdx) grid.push([]);
-    const cells = grid[rowIdx] ?? (grid[rowIdx] = []);
+    while (raw.length < rowIdx) { raw.push(null); stylesRaw.push(null); outlineByIndex.push(null); }
+    const cells: string[] = [];
+    const styles: (number | null)[] = [];
+    raw[rowIdx] = cells;
+    stylesRaw[rowIdx] = styles;
+    const lvlAttr = rowEl.getAttribute('outlineLevel');
+    outlineByIndex[rowIdx] = lvlAttr !== null ? Number(lvlAttr) : null;
 
     rowEl.querySelectorAll('c').forEach((c) => {
       const type = c.getAttribute('t');
       const col = a1ToCol(c.getAttribute('r'));
+      const si = c.getAttribute('s') !== null ? Number(c.getAttribute('s')) : null;
       let value = '';
       if (type === 'inlineStr') {
         value = Array.from(c.querySelector('is')?.querySelectorAll('t') ?? []).map((t) => t.textContent ?? '').join('');
@@ -169,11 +295,26 @@ function parseSheetXml(xml: string, shared: string[]): XlsxCsvGrid {
         value = type === 's' ? (shared[Number(rawVal)] ?? rawVal) : rawVal;
       }
       while (cells.length < col) cells.push('');
+      while (styles.length < col) styles.push(null);
       cells[col] = value;
+      styles[col] = si;
     });
   });
 
-  return grid.filter((r) => r.some((c) => c !== ''));
+  // Empty rows are dropped; the outline levels and cell styles travel with
+  // the rows that survive, so the planner can build its tree the way the
+  // sheet indents it and show numbers the way the sheet formats them.
+  const grid: string[][] = [];
+  const outline: (number | null)[] = [];
+  const styles: (number | null)[][] = [];
+  raw.forEach((r, i) => {
+    if (r && r.some((c) => c !== '')) {
+      grid.push(r);
+      outline.push(outlineByIndex[i] ?? null);
+      styles.push(stylesRaw[i] ?? []);
+    }
+  });
+  return { grid, outline, styles };
 }
 
 /** Every worksheet of the workbook (name + grid), in display order. */
@@ -200,11 +341,25 @@ export async function parseXlsxSheets(buf: ArrayBuffer | Uint8Array): Promise<Xl
       return na - nb;
     });
 
+  // Styles once for the whole workbook: each sheet's cells carry style
+  // indices that only styles.xml can decode (number format, alignment indent).
+  const stylesXml = await entryText(bytes, entries, 'xl/styles.xml');
+  const decimalsFor = parseStylesDecimals(stylesXml);
+  const indentFor = parseStylesIndent(stylesXml);
+
   const out: XlsxSheet[] = [];
   for (let i = 0; i < files.length; i += 1) {
     const xml = await entryText(bytes, entries, files[i].name);
     if (xml === null) continue;
-    out.push({ name: names[i] ?? `Sheet ${i + 1}`, grid: parseSheetXml(xml, shared) });
+    const parsed = parseSheetXml(xml, shared);
+    out.push({
+      name: names[i] ?? `Sheet ${i + 1}`,
+      grid: parsed.grid,
+      outline: parsed.outline,
+      styles: parsed.styles,
+      decimalsFor,
+      indentFor,
+    });
   }
   return out;
 }

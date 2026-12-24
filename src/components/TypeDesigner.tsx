@@ -37,6 +37,7 @@ const FIELD_TYPE_LABELS: Record<FieldType, string> = {
   percent: 'Percent',
   date: 'Date',
   select: 'Choice',
+  multiSelect: 'Multiple choice',
   status: 'Status',
   ref: 'Reference',
   boolean: 'Yes / No',
@@ -146,7 +147,7 @@ export function TypeDesigner({ canCreate }: TypeDesignerProps) {
         setError(`Field "${f.key}" needs a label.`);
         return;
       }
-      if ((f.type === 'select' || f.type === 'status') && f.options.length === 0) {
+      if ((f.type === 'select' || f.type === 'multiSelect' || f.type === 'status') && f.options.length === 0) {
         setError(`Field "${f.key}" needs at least one option.`);
         return;
       }
@@ -333,7 +334,7 @@ export function TypeDesigner({ canCreate }: TypeDesignerProps) {
                   value={f.options.join(', ')}
                   onChange={(v) => patchField(i, { options: v.split(',').map((s) => s.trim()).filter(Boolean) })}
                   placeholder="Valid, Expired, Renewal pending"
-                  disabled={!canCreate || (f.type !== 'select' && f.type !== 'status')}
+                  disabled={!canCreate || (f.type !== 'select' && f.type !== 'multiSelect' && f.type !== 'status')}
                   className="w-48"
                   small
                 />,

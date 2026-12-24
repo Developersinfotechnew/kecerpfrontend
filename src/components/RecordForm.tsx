@@ -576,6 +576,35 @@ function Input({ field, value, onChange, planner, pending, uploading, onPick, on
           {field.options.map((o) => <option key={o} value={o}>{o}</option>)}
         </select>
       );
+    case 'multiSelect': {
+      // Value is a string[]; a legacy record may still hold a single string
+      // (or a comma-joined cell from an Excel import) — normalise it so the
+      // checkbox states are correct on load.
+      const list = (Array.isArray(value)
+        ? value.map((m) => String(m))
+        : value === null || value === undefined || value === ''
+          ? []
+          : String(value).split(',')
+      ).map((s) => s.trim()).filter(Boolean);
+      const toggle = (word: string) => {
+        onChange(list.includes(word) ? list.filter((w) => w !== word) : [...list, word]);
+      };
+      return (
+        <div className="flex flex-wrap gap-x-4 gap-y-1.5 px-2.5 py-1.5" style={INPUT_STYLE}>
+          {field.options.map((o) => (
+            <label key={o} style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 13, color: 'var(--text)' }}>
+              <input
+                type="checkbox"
+                checked={list.includes(o)}
+                onChange={() => toggle(o)}
+                style={{ accentColor: 'var(--accent)' }}
+              />
+              {o}
+            </label>
+          ))}
+        </div>
+      );
+    }
     case 'date': return <input type="date" value={toDateInput(str)} onChange={(e) => onChange(e.target.value)} className={INPUT_CLASS} style={INPUT_STYLE} />;
     case 'number':
     case 'currency':

@@ -313,6 +313,11 @@ function renderCell(field: RecordField, value: unknown) {
     case 'select':
       return <span>{String(value)}</span>;
 
+    // Several chosen words (multiSelect): an array of strings — join for the
+    // cell. A legacy single string falls through the same join unchanged.
+    case 'multiSelect':
+      return <span>{(Array.isArray(value) ? value : [value]).map((m) => String(m)).join(', ')}</span>;
+
     case 'currency':
       return <span className="num">₹{Number(value).toLocaleString('en-IN')}</span>;
 
