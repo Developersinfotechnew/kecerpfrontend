@@ -230,72 +230,6 @@ function l1Of(stats: Map<string, SupplierStats>): string | null {
   return hit ? hit[0] : null;
 }
 
-/**
- * A server-backed input the operator can actually type into.
- *
- * The grid cells used to be `value` + `onBlur` with no `onChange`, which React
- * treats as read-only. This keeps the typed text locally while the field is
- * being edited and commits it on blur or Enter (Escape reverts). Once the save
- * round-trips the server value takes over again — the optimistic statement
- * save updates the row immediately, so the field never snaps back.
- */
-function DraftInput({
-  value,
-  onCommit,
-  disabled,
-  style,
-  className,
-  placeholder,
-  inputMode,
-  ariaLabel,
-  asNumber = false,
-}: {
-  value: string;
-  onCommit: (raw: string) => void;
-  disabled?: boolean;
-  style?: CSSProperties;
-  className?: string;
-  placeholder?: string;
-  inputMode?: 'decimal' | 'numeric' | 'text';
-  ariaLabel?: string;
-  /** Numeric cells: while typing allow only digits and a decimal point. */
-  asNumber?: boolean;
-}) {
-  const [text, setText] = useState(value);
-  const editing = useRef(false);
-  useEffect(() => {
-    if (!editing.current) setText(value);
-  }, [value]);
-  return (
-    <input
-      className={className}
-      style={style}
-      value={text}
-      disabled={disabled}
-      placeholder={placeholder}
-      inputMode={inputMode}
-      aria-label={ariaLabel}
-      onChange={(e) => {
-        editing.current = true;
-        const next = e.target.value;
-        if (asNumber && !/^\d*\.?\d*$/.test(next)) return;
-        setText(next);
-      }}
-      onBlur={() => {
-        editing.current = false;
-        if (text !== value) onCommit(text);
-      }}
-      onKeyDown={(e) => {
-        if (e.key === 'Enter') e.currentTarget.blur();
-        else if (e.key === 'Escape') {
-          editing.current = false;
-          setText(value);
-        }
-      }}
-    />
-  );
-}
-
 export default function EpcComparativePage() {
   const { can } = useSession();
   const mayCreate = can('procurement:create');
@@ -327,6 +261,7 @@ export default function EpcComparativePage() {
   const [defaultTermsBusy, setDefaultTermsBusy] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
 
   /* the selected RFQ and its statement */
   const [selId, setSelId] = useState('');
@@ -388,10 +323,8 @@ export default function EpcComparativePage() {
   /*  Load                                                               */
   /* ------------------------------------------------------------------ */
 
-  /* `silent` refreshes the registers without flipping the page to
-     "Loading…" — used after saves so the operator's place is kept. */
-  const load = useCallback(async (opts?: { silent?: boolean }) => {
-    if (!opts?.silent) setLoading(true);
+  const load = useCallback(async () => {
+    setLoading(true);
     setError(null);
     const failed: string[] = [];
     try {
@@ -416,9 +349,7 @@ export default function EpcComparativePage() {
       setIndents([]);
     }
     try {
-      const cstPage = (await records.list(CST_KEY, { limit: 500 })).items;
-      rememberCsts(cstPage);
-      setCsts(cstPage);
+      setCsts((await records.list(CST_KEY, { limit: 500 })).items);
     } catch (err) {
       failed.push(`Statements — ${err instanceof Error ? err.message : 'could not load'} — if the register is missing, restart the backend so the catalogue sync seeds it`);
     }
@@ -465,7 +396,7 @@ export default function EpcComparativePage() {
       setDefaultTerms('');
     }
     if (failed.length > 0) setError(failed.join(' · '));
-    if (!opts?.silent) setLoading(false);
+    setLoading(false);
   }, []);
 
   useEffect(() => {
@@ -490,22 +421,7 @@ export default function EpcComparativePage() {
     () => (view ? commStats(view, boqByRef) : new Map<string, SupplierStats>()),
     [view, boqByRef],
   );
-  /* Statement is derived from `csts` state — after a save the row is written
-     into that list directly, so the grids never flash back to "Loading…". */
   const cleared = view ? isCleared(view.cst) : false;
-
-  /* Statement saves are serialized and built from a ref holding the freshest
-     row for each RFQ: blurring one mark after another queues the writes in
-     order, and the second draft starts from the first draft's result instead
-     of a stale render's copy of the row. `fresh` marks rows written locally
-     this session; the register list replaces them when a reload lands. */
-  const cstRowsRef = useRef<Map<string, { row: RecordRow; fresh: boolean }>>(new Map());
-  const cstChainRef = useRef<Promise<unknown>>(Promise.resolve());
-
-  function rememberCsts(rows: RecordRow[]): void {
-    const m = cstRowsRef.current;
-    for (const c of rows) m.set(String(c.data.rfqRef ?? ''), { row: c, fresh: false });
-  }
 
   function selectRfq(id: string, forceComm?: boolean) {
     setSelId(id);
@@ -518,25 +434,13 @@ export default function EpcComparativePage() {
   /*  Statement persistence                                              */
   /* ------------------------------------------------------------------ */
 
-  /**
-   * Save the technical-evaluation statement for the selected RFQ.
-   *
-   * Optimistic and serialized: the draft is built synchronously from the
-   * freshest known row (the ref, kept current by `rememberCsts` and by each
-   * save) and written into state at once, so the grid shows the edit the
-   * moment the field is committed. The network write for each edit is queued
-   * behind the previous one so a burst of blur events lands in order and each
-   * draft starts from the last one's result. On a failed write the register is
-   * re-read so the grid shows what the server actually holds.
-   */
   async function saveCst(mut: (d: Record<string, unknown>) => void): Promise<boolean> {
-    if (!rfq || !view) return false;
-    const rfqRef = rfq.ref;
-    const curRow = cstRowsRef.current.get(rfqRef)?.row;
-    const base: Record<string, unknown> = curRow
-      ? { ...curRow.data }
+    if (!rfq || !view || busy) return false;
+    setBusy(true);
+    const base: Record<string, unknown> = cstRow
+      ? { ...cstRow.data }
       : {
-          rfqRef,
+          rfqRef: rfq.ref,
           rfqNo: String(rfq.data.item ?? rfq.ref),
           // The RFQ's own subject when it has one; remarks on old rows.
           subject: String(rfq.data.subject ?? rfq.data.remarks ?? ''),
@@ -546,61 +450,17 @@ export default function EpcComparativePage() {
         };
     const draft = structuredClone(base);
     mut(draft);
-
-    const nowIso = new Date().toISOString();
-    const optimistic: RecordRow = curRow
-      ? { ...curRow, data: draft }
-      : {
-          id: '',
-          ref: '',
-          projectId: rfq.projectId ?? null,
-          data: draft,
-          createdBy: { id: '', email: '', name: '' },
-          updatedBy: { id: '', email: '', name: '' },
-          createdAt: nowIso,
-          updatedAt: nowIso,
-        };
-    cstRowsRef.current.set(rfqRef, { row: optimistic, fresh: true });
-    setCsts((list) => (curRow ? list.map((c) => (c.id === curRow.id ? optimistic : c)) : [...list, optimistic]));
-
-    const run = async (): Promise<boolean> => {
-      /* The row id is only known once the first create lands: a second edit
-         queued behind it sees the id the first one's `create` wrote back. */
-      const held = cstRowsRef.current.get(rfqRef)?.row;
-      const id = held?.id ?? '';
-      try {
-        if (id) {
-          await records.update(CST_KEY, id, { data: draft });
-        } else {
-          const created = await records.create(CST_KEY, { data: draft });
-          const fresh = cstRowsRef.current.get(rfqRef)?.row ?? optimistic;
-          const withId: RecordRow = { ...fresh, id: created.id, ref: created.ref };
-          cstRowsRef.current.set(rfqRef, { row: withId, fresh: true });
-          /* Only an optimistic row carries an empty id; replace it in place.
-             If a failed earlier write re-synced the list, append instead. */
-          setCsts((list) => (
-            list.some((c) => c.id === '')
-              ? list.map((c) => (c.id === '' ? withId : c))
-              : [...list, withId]
-          ));
-        }
-        return true;
-      } catch (err) {
-        toast(saveError(err, 'Could not save the statement'), 'warn', 8000);
-        /* Re-sync from the register so the grid shows what the server holds. */
-        try {
-          const rows = (await records.list(CST_KEY, { limit: 500 })).items;
-          rememberCsts(rows);
-          setCsts(rows);
-        } catch {
-          /* Keep the optimistic row; the next successful save re-syncs. */
-        }
-        return false;
-      }
-    };
-    const p = cstChainRef.current.then(run, run);
-    cstChainRef.current = p.catch(() => undefined);
-    return p;
+    try {
+      if (cstRow) await records.update(CST_KEY, cstRow.id, { data: draft });
+      else await records.create(CST_KEY, { data: draft });
+      await load();
+      return true;
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Could not save the statement', 'warn', 8000);
+      return false;
+    } finally {
+      setBusy(false);
+    }
   }
 
   /** The desk's rule: after clearance the technical inputs are locked; the
@@ -701,7 +561,7 @@ export default function EpcComparativePage() {
     await records.update(RFQ_KEY, rfq.id, { data: { status: 'Offers received' } }).catch(() => undefined);
     setCstView('tech');
     toast('Technical evaluation reopened. Awards were removed.', 'ok');
-    await load({ silent: true });
+    await load();
   }
 
   /* ------------------------------------------------------------------ */
@@ -724,10 +584,6 @@ export default function EpcComparativePage() {
       item: String(boqByRef.get(boqRef)?.data.description ?? boqRef),
       qty: line.qty,
       vendor: supplier,
-      // 6.2: the award is live while the order stands; issue/cancel of the PO
-      // flips this between Awarded and Cancelled. Re-awarding a cancelled line
-      // must put it back to Awarded.
-      status: 'Awarded',
     };
     if (supplier && rate > 0) {
       payload.awardedRate = rate;
@@ -741,11 +597,9 @@ export default function EpcComparativePage() {
       } else {
         await records.create(AWD_KEY, { data: payload });
       }
-      /* Refresh the awards list in place: a full reload would flip the page
-         to "Loading…" on every dropdown pick. */
-      setAwards((await records.list(AWD_KEY, { limit: 500 })).items);
+      await load();
     } catch (err) {
-      toast(saveError(err, 'Could not save the award'), 'warn', 8000);
+      toast(err instanceof Error ? err.message : 'Could not save the award', 'warn');
     }
   }
 
@@ -801,7 +655,7 @@ export default function EpcComparativePage() {
         // One failed line is reported in the total; the rest stand.
       }
     }
-    await load({ silent: true });
+    await load();
     toast(n > 0 ? `Updated ${n} BOQ rate(s) from the awarded quotes.` : 'Award some items first.', n > 0 ? 'ok' : 'warn', 8000);
   }
 
@@ -830,26 +684,18 @@ export default function EpcComparativePage() {
           data: {
             vendor,
             item: String(a.data.item ?? '').trim() || String(a.data.boqRef ?? ''),
-            // qty is required on purchase_orders: leaving it out made the
-            // engine answer "Record failed validation" (details.qty).
-            qty,
-            rate,
-            serviceLine: 'EPC',
-            discipline: 'Process',
             value: Math.round((rate * qty) / 100000 * 100) / 100, // ₹L
             prRef: String(rfq.data.prRef ?? rfq.ref),
-            rfqRef: rfq.ref,
-            status: 'Draft',
           },
         });
         await records.update(AWD_KEY, a.id, { data: { poRef: created.ref } });
         n++;
       } catch (err) {
-        toast(saveError(err, 'Could not create the PO'), 'warn', 10000);
+        toast(err instanceof Error ? err.message : 'Could not create the PO', 'warn', 10000);
         return;
       }
     }
-    await load({ silent: true });
+    await load();
     toast(`Created ${n} PO(s) from ${missing.length} awarded item(s).`, 'ok', 10000);
   }
 
@@ -876,7 +722,7 @@ export default function EpcComparativePage() {
     try {
       await records.create(PO_KEY, { data });
       setPoDraft(null);
-      await load({ silent: true });
+      await load();
       toast(`PO ${String(data.poNo ?? 'draft')} drafted from ${poDraft?.sourceRfq ?? 'the RFQ'} — vendor and rates inherited from the L1 quote.`, 'ok', 10000);
     } catch (err) {
       toast(err instanceof Error ? err.message : 'Could not create the PO draft', 'warn', 10000);
@@ -907,7 +753,7 @@ export default function EpcComparativePage() {
     try {
       const next = mergeTerm(asRows(rfq.data.supTerms), s, key, value);
       await records.update(RFQ_KEY, rfq.id, { data: { supTerms: next } });
-      setRfqs((list) => (list.map((r) => (r.id === rfq.id ? { ...r, data: { ...r.data, supTerms: next } } : r))));
+      await load();
     } catch (err) {
       toast(err instanceof Error ? err.message : 'Could not save the terms', 'warn');
     }
@@ -1023,7 +869,7 @@ export default function EpcComparativePage() {
         await records.update(RFQ_KEY, rfqForm.id, { data: { ...data, status: fStatus } });
       }
       setRfqForm(null);
-      await load({ silent: true });
+      await load();
     } catch (e) {
       setFormErr(e instanceof Error ? e.message : 'Could not save the RFQ');
       return;
@@ -1037,9 +883,7 @@ export default function EpcComparativePage() {
     if (!rfq) return;
     try {
       await records.update(RFQ_KEY, rfq.id, { data: { status } });
-      /* Patch the local list instead of reloading every register: a reload
-         flips `loading` and the whole page flashes to "Loading…". */
-      setRfqs((list) => list.map((r) => (r.id === rfq.id ? { ...r, data: { ...r.data, status } } : r)));
+      await load();
     } catch (err) {
       toast(err instanceof Error ? err.message : 'Status update failed', 'warn');
     }
@@ -1079,7 +923,7 @@ export default function EpcComparativePage() {
     try {
       await records.createBulk(QUOTE_KEY, { rows });
       setRateDraft({});
-      await load({ silent: true });
+      await load();
       toast(`Saved ${rows.length} quote rate(s).`, 'ok');
     } catch (err) {
       toast(saveError(err, 'Could not save the rates'), 'warn', 8000);
@@ -1122,7 +966,7 @@ export default function EpcComparativePage() {
     try {
       await records.createBulk(QUOTE_KEY, { rows });
       setPasteText('');
-      await load({ silent: true });
+      await load();
       toast(`Applied ${rows.length} rates for ${sup}.`, 'ok');
     } catch (err) {
       toast(saveError(err, 'Could not apply the pasted rates'), 'warn', 8000);
@@ -1250,7 +1094,7 @@ export default function EpcComparativePage() {
           }
           await records.update(RFQ_KEY, rfq.id, { data: { supTerms: next } });
         }
-        await load({ silent: true });
+        await load();
         toast(`Imported ${ok} rate cell(s) from ${supCols.length} supplier column(s).`, 'ok', 8000);
       } catch (err) {
         toast(saveError(err, 'Could not import the rate sheet'), 'warn', 8000);
@@ -1860,9 +1704,8 @@ function TechView({ p, checks, checksOpen }: { p: CstTabProps; checks: ClearChec
     const v = marks.get(s)?.get(c.id);
     const bad = v !== undefined && c.must && v < c.min;
     return (
-      <DraftInput
+      <input
         inputMode="decimal"
-        asNumber
         className="num px-1.5 py-1 text-right text-[12.5px]"
         style={{
           width: 64,
@@ -1872,10 +1715,9 @@ function TechView({ p, checks, checksOpen }: { p: CstTabProps; checks: ClearChec
         }}
         value={v === undefined ? '' : String(v)}
         disabled={locked}
-        ariaLabel={`${s} — ${c.name}`}
-        onCommit={(raw) => {
-          const t = raw.trim();
-          void p.onMark(s, c.id, t === '' ? null : Math.max(0, Math.min(Number(t) || 0, c.max)));
+        onBlur={(e) => {
+          const raw = e.target.value.trim();
+          void p.onMark(s, c.id, raw === '' ? null : Math.max(0, Math.min(Number(raw) || 0, c.max)));
         }}
       />
     );
@@ -1904,24 +1746,21 @@ function TechView({ p, checks, checksOpen }: { p: CstTabProps; checks: ClearChec
               {crits.map((c) => (
                 <tr key={c.id}>
                   <td className="px-2 py-1" style={CELL_BORDER}>
-                    <DraftInput
+                    <input
                       className="w-full bg-transparent outline-none"
                       style={{ minWidth: 220 }}
                       value={c.name}
                       disabled={locked}
-                      ariaLabel="Criterion name"
-                      onCommit={(v) => p.onCstField('criterionName:' + c.id, v)}
+                      onBlur={(e) => void p.onCstField('criterionName:' + c.id, e.target.value)}
                     />
                   </td>
                   <td className="num px-2 py-1 text-right" style={CELL_BORDER}>
-                    <DraftInput
-                      asNumber
+                    <input
                       inputMode="decimal"
                       className="num w-[70px] bg-transparent text-right outline-none"
                       value={String(c.max)}
                       disabled={locked}
-                      ariaLabel="Max marks"
-                      onCommit={(v) => p.onCstField('criterionMax:' + c.id, v)}
+                      onBlur={(e) => void p.onCstField('criterionMax:' + c.id, e.target.value)}
                     />
                   </td>
                   <td className="px-2 py-1" style={CELL_BORDER}>
@@ -1933,14 +1772,12 @@ function TechView({ p, checks, checksOpen }: { p: CstTabProps; checks: ClearChec
                     />
                   </td>
                   <td className="num px-2 py-1 text-right" style={CELL_BORDER}>
-                    <DraftInput
-                      asNumber
+                    <input
                       inputMode="decimal"
                       className="num w-[70px] bg-transparent text-right outline-none"
                       value={String(c.min)}
                       disabled={locked}
-                      ariaLabel="Minimum marks"
-                      onCommit={(v) => p.onCstField('criterionMin:' + c.id, v)}
+                      onBlur={(e) => void p.onCstField('criterionMin:' + c.id, e.target.value)}
                     />
                   </td>
                   <td className="px-2 py-1 text-right" style={CELL_BORDER}>
@@ -1962,15 +1799,13 @@ function TechView({ p, checks, checksOpen }: { p: CstTabProps; checks: ClearChec
           <div className="mt-2 flex flex-wrap items-center gap-3">
             <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
               Qualifying score (%)
-              <DraftInput
-                asNumber
+              <input
                 inputMode="decimal"
                 className={INP}
                 style={{ ...INP_STYLE, width: 120, marginTop: 2 }}
                 value={String(view.cst?.data.cutoff ?? 60)}
                 disabled={locked}
-                ariaLabel="Qualifying score (%)"
-                onCommit={(v) => p.onCstField('cutoff', v)}
+                onBlur={(e) => void p.onCstField('cutoff', e.target.value)}
               />
             </label>
             {!locked ? <Button variant="small" onClick={p.onAddCriterion}>Add criterion</Button> : null}
@@ -2044,14 +1879,13 @@ function TechView({ p, checks, checksOpen }: { p: CstTabProps; checks: ClearChec
                 </select>
               )} />
               <FootRow label="Remarks" view={view} action={(s) => (
-                <DraftInput
+                <input
                   className="w-[160px] rounded px-1.5 py-1 text-[12.5px] outline-none"
                   style={INP_STYLE}
                   value={rmks.get(s) ?? ''}
                   disabled={locked}
                   placeholder="required when you override"
-                  ariaLabel={`${s} — remarks`}
-                  onCommit={(v) => p.onDecision(s, decs.get(s) ?? '', v)}
+                  onBlur={(e) => p.onDecision(s, decs.get(s) ?? '', e.target.value)}
                 />
               )} />
             </tfoot>
@@ -2098,23 +1932,21 @@ function TechView({ p, checks, checksOpen }: { p: CstTabProps; checks: ClearChec
           <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
             <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
               Cleared by (name and designation)
-              <DraftInput
+              <input
                 className={INP}
                 style={INP_STYLE}
                 value={String(view.cst?.data.clearedBy ?? '')}
                 placeholder="e.g. R. Patil, Project Manager"
-                ariaLabel="Cleared by"
-                onCommit={(v) => p.onCstField('clearedBy', v)}
+                onBlur={(e) => void p.onCstField('clearedBy', e.target.value)}
               />
             </label>
             <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
               Clearance remarks
-              <DraftInput
+              <input
                 className={INP}
                 style={INP_STYLE}
                 value={String(view.cst?.data.clearanceRemark ?? '')}
-                ariaLabel="Clearance remarks"
-                onCommit={(v) => p.onCstField('clearanceRemark', v)}
+                onBlur={(e) => void p.onCstField('clearanceRemark', e.target.value)}
               />
             </label>
           </div>
@@ -2283,15 +2115,13 @@ function CommView({ p }: { p: CstTabProps }) {
                 <td colSpan={5} className="num px-2 py-1 text-right" style={CELL_BORDER}>{tr.label}</td>
                 {Q.map((s) => (
                   <td key={s} className="px-2 py-1 text-right" style={CELL_BORDER}>
-                    <DraftInput
-                      asNumber
+                    <input
                       inputMode="decimal"
                       className="num w-[88px] rounded px-1 text-right text-[12px] outline-none"
                       style={TERM_INPUT}
                       value={terms.get(s)?.[tr.key] ?? ''}
                       placeholder={tr.key === 'gst' ? '0' : ''}
-                      ariaLabel={`${s} — ${tr.label}`}
-                      onCommit={(v) => p.onTerm(s, tr.key, v)}
+                      onBlur={(e) => p.onTerm(s, tr.key, e.target.value)}
                     />
                   </td>
                 ))}
