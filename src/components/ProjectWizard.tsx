@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from 'react';
 
-import { admin } from '@/lib/services';
+import { admin, projects as projectService } from '@/lib/services';
 import type { CreateProjectInput, UserOption, ManagerOption } from '@/lib/services';
 import { Button, Notice } from '@/components/ui';
 
@@ -142,11 +142,11 @@ export function ProjectWizard({
   useEffect(() => {
     admin.managers().then(setManagers).catch(() => setManagers([]));
     admin.users().then(setUsers).catch(() => setUsers([]));
-    admin
-      .clients()
-      .then((rows) =>
-        setClientOpts(rows.map((c) => ({ id: c.id, name: c.name, code: c.code }))),
-      )
+    // Only clients whose Client onboarding (KYC) chain is approved are
+    // offered — the admin client list is unfiltered.
+    projectService
+      .clientOptions()
+      .then(setClientOpts)
       .catch(() => setClientOpts([]));
   }, []);
 

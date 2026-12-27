@@ -24,7 +24,7 @@ import type { RecordApprovalState, RecordApprovalSummary } from '@/lib/services'
 export const CHAIN_REGISTER_KEYS = new Set([
   'purchase_requirements', 'purchase_orders', 'boq_register', 'ra_bills',
   'hse_permits', 'ncr_register', 'itp_plans', 'performance_tests',
-  'schedule_milestones', 'payment_milestones', 'onboarding', 'scope_change',
+  'schedule_milestones', 'payment_milestones', 'onboarding', 'client_onboarding', 'scope_change',
   'dci_documents', 'drawing_register', 'as_built', 'rfi_register',
   'po_amendments', 'vendor_payments', 'advance_payments', 'raise_po',
   'dsr_entries', 'commissioning_tests', 'goods_receipts', 'handover_acceptance',
@@ -151,5 +151,5 @@ export function useRowApprovals(typeKey: string, rows: Array<{ ref: string; data
     return IN_APPROVAL_STATUS_WORDS.has(word);
   };
 
-  return { isApproved, hasChain, inApproval, statesKnown, openDetail, detail, setDetail, detailBusy };
+  return { isApproved, hasChain, inApproval, statesKnown, states, openDetail, detail, setDetail, detailBusy };
 }

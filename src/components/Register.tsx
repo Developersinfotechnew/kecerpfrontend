@@ -63,8 +63,11 @@ export function Register({ typeKey, title, description, readOnly, excludeFields 
   // An approved record is a settled fact: the row shows Details only, no Edit.
   // While the chain is in flight the row shows Details only as well — the
   // submit already sent it into approval.
-  const { isApproved, hasChain, inApproval, openDetail, detail, setDetail, detailBusy } =
+  const { isApproved, hasChain, inApproval, openDetail, detail, setDetail, detailBusy, states } =
     useRowApprovals(typeKey, rows);
+  // Client KYC onboarding: the Ref column is hidden, and the Status cell
+  // reads the live approval chain instead of the stored word.
+  const hideRefColumn = typeKey === 'client_onboarding';
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -117,13 +120,13 @@ export function Register({ typeKey, title, description, readOnly, excludeFields 
       label: f.label,
       align: f.align,
     }));
-    cols.push({ key: 'ref', label: 'Ref', align: 'left' });
+    if (!hideRefColumn) cols.push({ key: 'ref', label: 'Ref', align: 'left' });
     // The actions column is always present: every row carries a Details
     // button that opens the record's full view (values + document links).
     // Edit / Delete join it only when the session may update / delete.
     cols.push({ key: '_actions', label: '', align: 'right' });
     return cols;
-  }, [listFields]);
+  }, [listFields, hideRefColumn]);
 
   async function remove(row: RecordRow): Promise<void> {
     if (!window.confirm(`Delete ${row.ref}? This cannot be undone.`)) return;
@@ -151,15 +154,27 @@ export function Register({ typeKey, title, description, readOnly, excludeFields 
   }
 
   const tableRows = rows.map((row) => {
-    const cells = listFields.map((f) => (
-      <span key={f.key}>{renderCell(f, row.data[f.key])}</span>
-    ));
+    const cells = listFields.map((f) => {
+      // Client onboarding: the status chip reflects the approval chain —
+      // Approved once onboarding_approval clears, Pending otherwise.
+      if (typeKey === 'client_onboarding' && f.type === 'status') {
+        const chainApproved = states[row.ref]?.status === 'approved';
+        return (
+          <span key={f.key}>
+            <Chip tone={chainApproved ? 'ok' : 'warn'}>{chainApproved ? 'Approved' : 'Pending'}</Chip>
+          </span>
+        );
+      }
+      return <span key={f.key}>{renderCell(f, row.data[f.key])}</span>;
+    });
 
-    cells.push(
-      <span key="ref" className="num text-[12px]" style={{ color: 'var(--muted)' }}>
-        {row.ref}
-      </span>,
-    );
+    if (!hideRefColumn) {
+      cells.push(
+        <span key="ref" className="num text-[12px]" style={{ color: 'var(--muted)' }}>
+          {row.ref}
+        </span>,
+      );
+    }
 
     // Client log: a task the PM has approved is locked. Edit and delete both
     // hide; the only move out is reopening it (status → Reopened), which the

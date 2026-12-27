@@ -154,6 +154,14 @@ export const projects = {
     return api<ProjectOption>(`/projects/${id}`, { method: 'PATCH', body });
   },
 
+  /**
+   * Client picker options for the create form: only clients whose Client
+   * onboarding (KYC) chain is approved. The admin client list is unfiltered.
+   */
+  async clientOptions(): Promise<Array<{ id: string; name: string; code: string }>> {
+    return api<Array<{ id: string; name: string; code: string }>>('/projects/clients');
+  },
+
   /** The projects the calling user is a team member of, with their role. */
   async myProjects(): Promise<Array<{ id: string; code: string; name: string; location: string; role: string }>> {
     return api<Array<{ id: string; code: string; name: string; location: string; role: string }>>('/projects/my-projects');
