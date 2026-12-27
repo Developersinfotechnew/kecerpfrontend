@@ -1,6 +1,6 @@
 'use client';
 
-import { useMemo, useState, type CSSProperties } from 'react';
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 
 import { inr, linesOf, qtyf, useMoney } from '@/components/IndentDialog';
 import { Button } from '@/components/ui';
@@ -40,10 +40,7 @@ export function RfqFormBody({
   indented,
   item, setItem,
   prRef, setPrRef,
-  dueDate, setDueDate,
-  vendorsInvited, setVendorsInvited,
   remarks, setRemarks,
-  status, setStatus,
   lines, setLines,
   filter, setFilter,
   nSel, total,
@@ -55,10 +52,7 @@ export function RfqFormBody({
   subject, setSubject,
   rfqTerms, setRfqTerms,
   sourceNote,
-  /** Vendor master rows: the Vendors invited picker draws its options from
-   *  this list, not from hand-typed names. */
   vendorMasters,
-  /** List of indent records for the PR / indent reference dropdown. */
   indents,
 }: {
   existing: RecordRow | 'new';
@@ -66,14 +60,10 @@ export function RfqFormBody({
   indented: Map<string, number>;
   item: string; setItem: (v: string) => void;
   prRef: string; setPrRef: (v: string) => void;
-  dueDate: string; setDueDate: (v: string) => void;
-  vendorsInvited: string; setVendorsInvited: (v: string) => void;
   remarks: string; setRemarks: (v: string) => void;
-  status: string; setStatus: (v: string) => void;
   lines: Record<string, string>;
   setLines: (v: Record<string, string>) => void;
   filter: string; setFilter: (v: string) => void;
-  /** Live counts over every line, so a filter can never hide a typed qty. */
   nSel: number;
   total: number;
   err: string;
@@ -94,7 +84,7 @@ export function RfqFormBody({
   rfqTerms?: string; setRfqTerms?: (v: string) => void;
   /** One-line note of what the RFQ was raised from (BOQ balances, an indent). */
   sourceNote?: string;
-  /** Vendor master rows; the invite picker's options come from here. */
+  /** Vendor master rows; the "Vendors invited" picker's options come from here. */
   vendorMasters?: RecordRow[];
   /** List of indent records for the PR / indent reference dropdown. */
   indents?: RecordRow[];
@@ -128,18 +118,61 @@ export function RfqFormBody({
   // chosen ref now stays displayed while its line is on the RFQ.
   const [pickedRef, setPickedRef] = useState('');
   const pickedShown = pickedRef !== '' && pickedRef in lines ? pickedRef : '';
-  // The invite picker's options: vendor-master names (the register's title
-  // field is 'vendor'), falling back to names already invited on other
-  // RFQs when the master is empty.
-  const vendorNameOf = (m: RecordRow): string => String(m.data?.vendor ?? m.data?.name ?? '').trim();
-  const vendorNames = useMemo(() => {
-    const s = new Set<string>();
-    for (const m of vendorMasters ?? []) {
-      const n = vendorNameOf(m);
-      if (n) s.add(n);
+
+  // "Vendors invited" is the supplier rows' names — one list, two editors.
+  // The dropdown writes the same supplier rows the table below edits, so a
+  // vendor picked here shows its contact/phone in the table and vice versa.
+  const invitedNames = (suppliers ?? []).map((s) => s.name.trim()).filter(Boolean);
+  const vendorByName = new Map<string, RecordRow>();
+  for (const v of vendorMasters ?? []) {
+    const n = String(v.data?.vendor ?? '').trim();
+    if (n) vendorByName.set(n, v);
+  }
+  const vendorOptions = [...vendorByName.keys()].sort((a, b) => a.localeCompare(b));
+  // The vendor picker is a click-to-open dropdown (checkbox rows) — a
+  // `multiple` <select> stays painted open at size>1, so the list hung below
+  // the label whether or not anything was clicked.
+  const [vendorOpen, setVendorOpen] = useState(false);
+  const vendorBoxRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (!vendorOpen) return;
+    function onDocDown(e: MouseEvent) {
+      if (vendorBoxRef.current && !vendorBoxRef.current.contains(e.target as Node)) setVendorOpen(false);
     }
-    return [...s].sort((a, b) => a.localeCompare(b));
-  }, [vendorMasters]);
+    function onKey(e: KeyboardEvent) {
+      if (e.key === 'Escape') setVendorOpen(false);
+    }
+    document.addEventListener('mousedown', onDocDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDocDown);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [vendorOpen]);
+  function toggleVendor(n: string): void {
+    const cur = invitedNames;
+    setInvited(cur.includes(n) ? cur.filter((x) => x !== n) : [...cur, n]);
+  }
+  function setInvited(names: string[]): void {
+    if (!setSuppliers) return;
+    const cur = suppliers ?? [];
+    const wanted = new Set(names);
+    // Keep the rows already there (their typed contact/phone/email), drop
+    // the unchecked ones, then append the newly picked vendors from master.
+    const next = cur.filter((s) => s.name.trim() !== '' && wanted.has(s.name.trim()));
+    for (const n of names) {
+      if (next.some((s) => s.name.trim() === n)) continue;
+      const vm = vendorByName.get(n);
+      next.push({
+        name: n,
+        contact: String(vm?.data?.contact ?? ''),
+        phone: String(vm?.data?.phone ?? ''),
+        email: String(vm?.data?.email ?? ''),
+      });
+    }
+    setSuppliers(next);
+  }
+
   const f = filter.trim().toLowerCase();
   const shown = !f ? boq : boq.filter((b) =>
     (String(b.ref) + ' ' + String(b.data.description ?? '')).toLowerCase().includes(f),
@@ -176,10 +209,6 @@ export function RfqFormBody({
             <input className={inp} style={inpStyle} value={rfqDate} onChange={(e) => setRfqDate(e.target.value)} placeholder="dd-mm-yyyy" />
           </label>
         ) : null}
-        <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
-          Last date for quotation
-          <input type="date" className={inp} style={inpStyle} value={dueDate} onChange={(e) => setDueDate(e.target.value)} />
-        </label>
         {deliverySite !== undefined && setDeliverySite ? (
           <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
             Delivery site
@@ -249,50 +278,87 @@ export function RfqFormBody({
             )}
           </select>
         </label>
-        <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
-          Vendors invited
-          {vendorNames.length > 0 && setSuppliers ? (
-            <select
-              className={inp}
-              style={inpStyle}
-              value=""
-              onChange={(e) => {
-                const name = e.target.value;
-                if (!name || !suppliers) return;
-                // The pick invites the vendor: one row in Suppliers invited,
-                // carrying its master contact and phone. Re-picking a
-                // vendor already on the list is a no-op.
-                const master = (vendorMasters ?? []).find((m) => vendorNameOf(m) === name);
-                if (suppliers.some((s) => s.name.trim() === name)) return;
-                setSuppliers([...suppliers, {
-                  name,
-                  contact: master ? String(master.data?.contact ?? '').trim() : '',
-                  phone: master ? String(master.data?.phone ?? '').trim() : '',
-                  email: master ? String(master.data?.email ?? '').trim() : '',
-                }]);
-              }}
-            >
-              <option value="">— pick a vendor to invite ({suppliers?.filter((s) => s.name.trim() !== '').length ?? 0} invited) —</option>
-              {vendorNames.map((n) => (
-                <option key={n} value={n} disabled={suppliers?.some((s) => s.name.trim() === n)}>
-                  {n}{suppliers?.some((s) => s.name.trim() === n) ? ' · invited' : ''}
-                </option>
-              ))}
-            </select>
-          ) : (
-            <input type="number" min={0} className={inp} style={inpStyle} value={vendorsInvited} onChange={(e) => setVendorsInvited(e.target.value)} />
-          )}
-        </label>
-        <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
-          Status
-          <select className={inp} style={inpStyle} value={status} onChange={(e) => setStatus(e.target.value)}>
-            {/* 6.2: Awarded — the L1 PO for this RFQ is issued; the items
-               are marked as awarded to that vendor. */}
-            {['Not yet issued', 'RFQ issued', 'Awaiting offers', 'Offers received', 'Technical evaluation', 'Commercial evaluation', 'PO placed', 'Awarded', 'Closed'].map((s) => (
-              <option key={s} value={s}>{s}</option>
-            ))}
-          </select>
-        </label>
+        {setSuppliers ? (
+          <div className="text-[12px] sm:col-span-2" style={{ color: 'var(--muted)' }}>
+            <span className="block">Vendors invited</span>
+            {vendorOptions.length > 0 ? (
+              <>
+                <div ref={vendorBoxRef} className="relative mt-1">
+                  <button
+                    type="button"
+                    className="flex w-full items-center justify-between gap-2 rounded px-2.5 py-[6px] text-left text-[13px] outline-none"
+                    style={{ ...inpStyle, cursor: 'pointer' }}
+                    aria-haspopup="listbox"
+                    aria-expanded={vendorOpen}
+                    onClick={() => setVendorOpen((o) => !o)}
+                  >
+                    <span
+                      className="truncate text-[13px]"
+                      style={{ color: invitedNames.length > 0 ? 'var(--text)' : 'var(--muted)' }}
+                    >
+                      {invitedNames.length > 0
+                        ? invitedNames.length <= 2
+                          ? invitedNames.join(', ')
+                          : `${invitedNames.length} vendors selected`
+                        : '— select vendors —'}
+                    </span>
+                    <svg width="12" height="12" viewBox="0 0 12 12" fill="none" className="flex-none" aria-hidden="true" style={{ transform: vendorOpen ? 'rotate(180deg)' : 'none', transition: 'transform .15s ease' }}>
+                      <path d="M2.5 4.25 6 7.75l3.5-3.5" stroke="var(--muted)" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
+                    </svg>
+                  </button>
+                  {vendorOpen ? (
+                    <div
+                      role="listbox"
+                      aria-multiselectable="true"
+                      className="absolute left-0 right-0 z-30 mt-1 max-h-64 overflow-y-auto rounded py-1 shadow-lg"
+                      style={{ border: '1px solid var(--line)', background: 'var(--panel)' }}
+                    >
+                      {vendorOptions.map((n) => {
+                        const on = invitedNames.includes(n);
+                        const cat = vendorByName.get(n)?.data?.category ? String(vendorByName.get(n)?.data?.category) : '';
+                        return (
+                          <button
+                            key={n}
+                            type="button"
+                            role="option"
+                            aria-selected={on}
+                            className="flex w-full items-center gap-2 px-2.5 py-[5px] text-left text-[13px]"
+                            style={{ background: on ? 'var(--panel-2)' : 'transparent', color: 'var(--text)', cursor: 'pointer' }}
+                            onMouseEnter={(e) => { if (!on) e.currentTarget.style.background = 'var(--panel-2)'; }}
+                            onMouseLeave={(e) => { if (!on) e.currentTarget.style.background = 'transparent'; }}
+                            onClick={() => toggleVendor(n)}
+                          >
+                            <span
+                              aria-hidden="true"
+                              className="flex h-3.5 w-3.5 flex-none items-center justify-center rounded-[3px] text-[10px] leading-none"
+                              style={{ border: '1px solid ' + (on ? 'var(--accent)' : 'var(--line)'), background: on ? 'var(--accent)' : 'transparent', color: '#fff' }}
+                            >
+                              {on ? '✓' : ''}
+                            </span>
+                            <span className="truncate">
+                              {n}
+                              {cat ? <span style={{ color: 'var(--muted)' }}> · {cat}</span> : null}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : null}
+                </div>
+                <span className="mt-0.5 block text-[11px]" style={{ color: 'var(--muted)' }}>
+                  From the Vendor master. Tick the vendors to invite — the chosen vendors fill the Suppliers invited table below.
+                </span>
+              </>
+            ) : (
+              <span
+                className="mt-1 block rounded px-2.5 py-[6px] text-[12.5px]"
+                style={{ border: '1px dashed var(--line)', color: 'var(--muted)' }}
+              >
+                No vendors in the Vendor master yet. Add them under Registers → Vendor master, or type them in the Suppliers invited table below.
+              </span>
+            )}
+          </div>
+        ) : null}
         <label className="text-[12px] sm:col-span-2" style={{ color: 'var(--muted)' }}>
           Remarks
           <textarea className={inp} style={inpStyle} rows={2} value={remarks} onChange={(e) => setRemarks(e.target.value)} />
@@ -314,7 +380,7 @@ export function RfqFormBody({
           </div>
           {suppliers.length === 0 ? (
             <p className="m-0 text-[12px]" style={{ color: 'var(--muted)' }}>
-              No suppliers yet. The comparative statement builds its comparison grid from these names.
+              No suppliers yet. Pick vendors above or add them here. The comparative statement builds its comparison grid from these names.
             </p>
           ) : (
             <div className="overflow-x-auto rounded" style={{ border: '1px solid var(--line)' }}>
@@ -496,10 +562,7 @@ export function RfqFormBody({
         <table className="w-full border-collapse text-[12.5px]">
           <thead style={{ background: 'var(--panel-2)' }}>
             <tr>
-              {(money
-                ? ['Item no', 'Description', 'Unit', 'BOQ qty', 'Balance', 'Rate', 'RFQ qty', 'Est. amount']
-                : ['Item no', 'Description', 'Unit', 'BOQ qty', 'Balance', 'RFQ qty']
-              ).map((h, i) => (
+              {['Item no', 'Description', 'Unit', 'BOQ qty', 'Balance', 'RFQ qty'].map((h, i) => (
                 <th
                   key={i}
                   className="px-2 py-1 text-[11px] font-semibold"
@@ -519,7 +582,7 @@ export function RfqFormBody({
           <tbody>
             {shown.length === 0 ? (
               <tr>
-                <td colSpan={money ? 8 : 6} className="px-3 py-6 text-center" style={{ color: 'var(--muted)' }}>
+                <td colSpan={6} className="px-3 py-6 text-center" style={{ color: 'var(--muted)' }}>
                   {boq.length === 0 ? 'Add BOQ items first.' : 'No items match the filter.'}
                 </td>
               </tr>
@@ -527,7 +590,6 @@ export function RfqFormBody({
               shown.map((b) => {
                 const units = lineUnits(b);
                 const bal = balanceOf(b);
-                const rate = lineRate(b);
                 const v = lines[b.ref] ?? '';
                 const over = units > 0 && Number(v) > bal + 1e-9;
                 return (
@@ -541,11 +603,6 @@ export function RfqFormBody({
                     <td className="num px-2 py-1.5 text-right" style={{ border: '1px solid var(--line)', color: units > 0 && bal < 0 ? 'var(--danger)' : undefined }}>
                       {units > 0 ? qtyf(bal) : '—'}
                     </td>
-                    {money ? (
-                    <td className="num px-2 py-1.5 text-right" style={{ border: '1px solid var(--line)', color: rate <= 0 ? 'var(--warn)' : undefined }}>
-                      {rate > 0 ? `₹${inr(rate)}` : 'no rate'}
-                    </td>
-                    ) : null}
                     <td className="px-2 py-1.5" style={{ border: '1px solid var(--line)' }}>
                       <input
                         inputMode="decimal"
@@ -559,11 +616,6 @@ export function RfqFormBody({
                         }}
                       />
                     </td>
-                    {money ? (
-                    <td className="num px-2 py-1.5 text-right" style={{ border: '1px solid var(--line)' }}>
-                      {Number(v) > 0 ? inr(Number(v) * rate) : '—'}
-                    </td>
-                    ) : null}
                   </tr>
                 );
               })

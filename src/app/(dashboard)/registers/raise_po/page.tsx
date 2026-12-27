@@ -8,8 +8,15 @@ import { records } from '@/lib/services';
 import type { RecordRow } from '@/lib/types';
 import { useSession } from '@/app/session';
 
+// Must match the status options of the purchase_orders seed — a select/status
+// value outside the list is rejected with "Record failed validation".
 const STATUS_TONE: Record<string, 'ok' | 'info' | 'warn' | 'bad' | 'mute'> = {
-  'Not started': 'mute',
+  Draft: 'mute',
+  'Pending approval': 'warn',
+  Approved: 'info',
+  Rejected: 'bad',
+  Issued: 'info',
+  Cancelled: 'mute',
   'In production': 'info',
   'Part received': 'info',
   'On track': 'ok',
@@ -65,6 +72,7 @@ export default function RaisePoPage() {
       }
 
       let created = 0;
+      let firstError = '';
       for (const award of missing) {
         const rate = Number(award.data.awardedRate ?? 0);
         const qty = Number(award.data.qty ?? 0);
@@ -77,25 +85,38 @@ export default function RaisePoPage() {
             data: {
               vendor,
               item,
+              // qty and a valid status word are required on purchase_orders;
+              // 'Not started' is not one of the register's status options.
+              qty,
+              rate,
               serviceLine: 'EPC',
               discipline: 'Process',
               value: Math.round((rate * qty) / 100_000 * 100) / 100,
               prRef: String(award.data.prRef ?? ''),
               rfqRef: String(award.data.rfqRef ?? ''),
-              awardRef: award.ref,
-              status: 'Not started',
+              status: 'Draft',
             },
           });
-          // Link the award back to the new PO
-          await records.update('comparative_awards', award.id, { data: { poRef: po.ref } });
+          // Link the award back to the new PO. The register key is award_lines
+          // — 'comparative_awards' does not exist, so the write-back 404'd.
+          await records.update('award_lines', award.id, { data: { poRef: po.ref } });
           created++;
-        } catch {
-          // skip individual failures
+        } catch (err) {
+          if (!firstError) {
+            const d = (err as { details?: unknown })?.details;
+            firstError = d && typeof d === 'object' && !Array.isArray(d)
+              ? Object.entries(d as Record<string, unknown>).map(([k, v]) => `${k}: ${String(v)}`).join(' · ')
+              : err instanceof Error ? err.message : 'Could not create PO';
+          }
         }
       }
 
       await load();
-      toast(`Created ${created} PO(s) from ${missing.length} awarded item(s).`, 'ok', 8000);
+      if (firstError) {
+        toast(`Created ${created} PO(s) from ${missing.length} awarded item(s). First error — ${firstError}`, 'warn', 10000);
+      } else {
+        toast(`Created ${created} PO(s) from ${missing.length} awarded item(s).`, 'ok', 8000);
+      }
     } catch (err) {
       toast(err instanceof Error ? err.message : 'Could not create POs', 'warn');
     } finally {
@@ -110,22 +131,29 @@ export default function RaisePoPage() {
     if (!item?.trim()) return;
     const valStr = prompt('PO value (₹L):');
     const value = valStr ? Number(valStr) : 0;
+    const qtyStr = prompt('Quantity:');
+    const qty = qtyStr ? Number(qtyStr) : 0;
 
     try {
       const po = await records.create('purchase_orders', {
         data: {
           vendor: vendor.trim(),
           item: item.trim(),
+          qty,
           serviceLine: 'EPC',
           discipline: 'Process',
           value,
-          status: 'Not started',
+          status: 'Draft',
         },
       });
       await load();
       toast(`PO ${po.ref} created.`, 'ok');
     } catch (err) {
-      toast(err instanceof Error ? err.message : 'Could not create PO', 'warn');
+      const d = (err as { details?: unknown })?.details;
+      const msg = d && typeof d === 'object' && !Array.isArray(d)
+        ? Object.entries(d as Record<string, unknown>).map(([k, v]) => `${k}: ${String(v)}`).join(' · ')
+        : err instanceof Error ? err.message : 'Could not create PO';
+      toast(msg, 'warn');
     }
   }, [load]);
 
@@ -152,7 +180,7 @@ export default function RaisePoPage() {
   const rows = useMemo(() => {
     if (pos.length === 0) return [[]];
     return pos.map((p) => {
-      const s = String(p.data.status ?? 'Not started');
+      const s = String(p.data.status ?? 'Draft');
       return [
         <span key="ref" className="text-[12px]" style={{ color: 'var(--muted)' }}>{p.ref}</span>,
         String(p.data.item ?? ''),

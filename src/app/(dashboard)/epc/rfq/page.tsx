@@ -2,12 +2,13 @@
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
 
-import { RFQ_DEFAULT_TERMS, RfqFormBody } from '@/components/RfqFormBody';
+import { RFQ_DEFAULT_TERMS, RfqFormBody, type RfqSupplierRow, type RfqTermRow } from '@/components/RfqFormBody';
 import {
   Button, Chip, DataTable, Grid, KpiGrid, Notice, PageHead, Panel,
 } from '@/components/ui';
 import { counts, isoDay, linesOf } from '@/components/IndentDialog';
 import { lineRate } from '@/lib/boq-price';
+import { supplierContact, suppliersOf, termsOf } from '@/lib/comparative';
 import { records } from '@/lib/services';
 import type { RecordRow, RecordType } from '@/lib/types';
 
@@ -24,22 +25,11 @@ const RFQ_STATUSES = [
   'Not yet issued', 'RFQ issued', 'Awaiting offers', 'Offers received',
   'Technical evaluation', 'Commercial evaluation', 'PO placed', 'Closed',
 ];
-const QUOTE_STATUSES = ['Received', 'Under evaluation', 'Accepted', 'Rejected'];
 const QUOTE_STATUS_TONE: Record<string, 'ok' | 'info' | 'warn' | 'bad' | 'mute'> = {
   Received: 'info',
   'Under evaluation': 'warn',
   Accepted: 'ok',
   Rejected: 'bad',
-};
-const RFQ_STATUS_TONE: Record<string, 'ok' | 'info' | 'warn' | 'bad' | 'mute'> = {
-  'Not yet issued': 'mute',
-  'RFQ issued': 'info',
-  'Awaiting offers': 'warn',
-  'Offers received': 'warn',
-  'Technical evaluation': 'warn',
-  'Commercial evaluation': 'warn',
-  'PO placed': 'ok',
-  Closed: 'ok',
 };
 
 /* ------------------------------------------------------------------ */
@@ -133,6 +123,11 @@ export default function EpcRfqPage() {
   /* Vendor master: the New RFQ form's invite picker draws its options from
      this register, so vendors are picked, not typed. */
   const [vendorMasters, setVendorMasters] = useState<RecordRow[]>([]);
+  /* Invited suppliers and quote terms for the current RFQ dialog. The
+     shared form writes the Vendors invited picker straight into these rows,
+     so the dropdown and the Suppliers invited table are one list. */
+  const [rfqSupList, setRfqSupList] = useState<RfqSupplierRow[]>([]);
+  const [rfqTermRows, setRfqTermRows] = useState<Record<string, RfqTermRow>>({});
 
   const indented = useMemo(() => {
     const byRef = new Map<string, number>();
@@ -142,6 +137,37 @@ export default function EpcRfqPage() {
     }
     return byRef;
   }, [indents]);
+
+  /* BOQ items and the indents behind them, per RFQ, for the register table:
+     the BOQ column lists the RFQ's own lines (head boqRef for old rows), the
+     Indents column the live indents that carry those BOQ items plus the
+     linked PR / indent reference. */
+  const rfqSources = useMemo(() => {
+    const indentByBoq = new Map<string, Set<string>>();
+    for (const p of indents) {
+      if (!counts(p)) continue;
+      const label = String(p.data.prNo ?? '').trim() || p.ref;
+      for (const l of linesOf(p)) {
+        const set = indentByBoq.get(l.boqRef) ?? new Set<string>();
+        set.add(label);
+        indentByBoq.set(l.boqRef, set);
+      }
+    }
+    const out = new Map<string, { boq: string[]; indents: string[] }>();
+    for (const r of rfqs) {
+      const boqSet = new Set<string>();
+      for (const l of linesOf(r)) boqSet.add(l.boqRef);
+      const head = String(r.data.boqRef ?? '').trim();
+      if (boqSet.size === 0 && head) boqSet.add(head);
+      const boq = Array.from(boqSet).sort((a, b) => a.localeCompare(b));
+      const indSet = new Set<string>();
+      for (const b of boq) for (const n of indentByBoq.get(b) ?? []) indSet.add(n);
+      const prRef = String(r.data.prRef ?? '').trim();
+      if (prRef) indSet.add(prRef);
+      out.set(r.id, { boq, indents: Array.from(indSet).sort((a, b) => a.localeCompare(b)) });
+    }
+    return out;
+  }, [rfqs, indents]);
 
   const [rfqSelCount, rfqSelValue] = useMemo(() => {
     let n = 0;
@@ -167,11 +193,17 @@ export default function EpcRfqPage() {
   const [qValidThrough, setQValidThrough] = useState('');
   const [qUnitRate, setQUnitRate] = useState('');
   const [qQtyOffered, setQQtyOffered] = useState('0');
-  const [qTotalAmount, setQTotalAmount] = useState('');
+  /* Total is derived, never typed: unit rate × qty offered. Blank until both
+     numbers are entered, so the field never shows a misleading zero. */
+  const qTotal = useMemo(() => {
+    const hasRate = String(qUnitRate).trim() !== '';
+    const hasQty = String(qQtyOffered).trim() !== '';
+    if (!hasRate || !hasQty) return '';
+    return String((Number(qUnitRate) || 0) * (Number(qQtyOffered) || 0));
+  }, [qUnitRate, qQtyOffered]);
   const [qDeliveryDays, setQDeliveryDays] = useState('');
   const [qPaymentTerms, setQPaymentTerms] = useState('');
   const [qRemarks, setQRemarks] = useState('');
-  const [qStatus, setQStatus] = useState('Received');
   const [qRank, setQRank] = useState('');
 
   /* ------------------------------------------------------------------ */
@@ -276,6 +308,12 @@ export default function EpcRfqPage() {
     // Stored lines with no cell in the table carry forward untouched.
     const stored = rfqForm !== 'new' && rfqForm ? linesOf(rfqForm) : [];
     const carried = stored.filter((c) => !(c.boqRef in rfqLines));
+    // Invited suppliers and their quote terms — the comparative statement
+    // builds its grids from these rows.
+    const supOut = rfqSupList.map((s) => ({ s: s.name.trim(), contact: s.contact, phone: s.phone, email: s.email })).filter((x) => x.s);
+    const termsOut = Object.entries(rfqTermRows)
+      .map(([s, t]) => ({ s, pay: t.pay, days: t.days, valid: t.valid, gst: t.gst, freight: t.freight }))
+      .filter((x) => x.s);
     setRfqBusy(true);
     setRfqErr('');
     const headRef = outLines[0].boqRef;
@@ -284,9 +322,11 @@ export default function EpcRfqPage() {
       prRef: rfqPrRef,
       boqRef: headRef,
       dueDate: rfqDueDate || undefined,
-      vendorsInvited: Number(rfqVendorsInvited) || 0,
+      vendorsInvited: supOut.length > 0 ? supOut.length : Number(rfqVendorsInvited) || 0,
       remarks: rfqRemarks,
       lines: [...outLines, ...carried],
+      suppliers: supOut,
+      supTerms: termsOut,
       rfqDate: rfqDate || undefined,
       deliverySite: rfqDeliverySite,
       subject: rfqSubject,
@@ -320,6 +360,8 @@ export default function EpcRfqPage() {
     setRfqLines({});
     setRfqFilter('');
     setRfqErr('');
+    setRfqSupList([]);
+    setRfqTermRows({});
     setRfqForm('new');
   }
 
@@ -340,6 +382,16 @@ export default function EpcRfqPage() {
     setRfqLines(init);
     setRfqFilter('');
     setRfqErr('');
+    // Invited suppliers and quote terms back into the editors.
+    const ss = suppliersOf(r);
+    setRfqSupList(ss.map((s) => {
+      const c = supplierContact(r, s);
+      return { name: s, contact: c.contact, phone: c.phone, email: c.email };
+    }));
+    const tt = termsOf(r);
+    const initTerms: Record<string, RfqTermRow> = {};
+    for (const [s, t] of tt) initTerms[s] = { pay: t.pay ?? '', days: t.days ?? '', valid: t.valid ?? '', gst: t.gst ?? '', freight: t.freight ?? '' };
+    setRfqTermRows(initTerms);
     setRfqForm(r);
   }
 
@@ -358,11 +410,9 @@ export default function EpcRfqPage() {
     setQValidThrough('');
     setQUnitRate('');
     setQQtyOffered('0');
-    setQTotalAmount('');
     setQDeliveryDays('');
     setQPaymentTerms('');
     setQRemarks('');
-    setQStatus('Received');
     setQRank('');
     setQuoteForm('new');
   }
@@ -391,7 +441,7 @@ export default function EpcRfqPage() {
             validThrough: qValidThrough || undefined,
             unitRate: Number(qUnitRate) || 0,
             quantity: Number(qQtyOffered) || 0,
-            totalAmount: Number(qTotalAmount) || 0,
+            totalAmount: Number(qTotal) || 0,
             deliveryDays: Number(qDeliveryDays) || 0,
             paymentTerms: qPaymentTerms,
             remarks: qRemarks,
@@ -412,11 +462,13 @@ export default function EpcRfqPage() {
             validThrough: qValidThrough || undefined,
             unitRate: Number(qUnitRate) || 0,
             quantity: Number(qQtyOffered) || 0,
-            totalAmount: Number(qTotalAmount) || 0,
+            totalAmount: Number(qTotal) || 0,
             deliveryDays: Number(qDeliveryDays) || 0,
             paymentTerms: qPaymentTerms,
             remarks: qRemarks,
-            status: qStatus,
+            // Status is not edited on this form: an edit keeps the stored
+            // status (award/accept flows own it).
+            status: String(quoteForm!.data.status ?? 'Received'),
             rank: Number(qRank) || 0,
           },
         });
@@ -452,43 +504,90 @@ export default function EpcRfqPage() {
   }
 
 
+  /* Load an existing quote into the editor fields whenever the dialog opens
+     on a stored row. Kept on the page (not inside a nested render component)
+     so the effect runs once per quote, not on every keystroke. */
+  useEffect(() => {
+    if (!quoteForm || quoteForm === 'new') return;
+    const d = quoteForm.data;
+    setQRfqRef(String(d.rfqRef ?? ''));
+    setQBoqRef(String(d.boqRef ?? ''));
+    setQBoqDesc(String(d.boqItemDesc ?? ''));
+    setQBoqUnit(String(d.boqUnit ?? ''));
+    setQBoqQty(String(d.boqQty ?? '0'));
+    setQVendor(String(d.vendor ?? ''));
+    setQQuoteDate(String(d.quoteDate ?? todayIso()));
+    setQValidThrough(String(d.validThrough ?? ''));
+    setQUnitRate(String(d.unitRate ?? ''));
+    setQQtyOffered(String(d.quantity ?? '0'));
+    setQDeliveryDays(String(d.deliveryDays ?? ''));
+    setQPaymentTerms(String(d.paymentTerms ?? ''));
+    setQRemarks(String(d.remarks ?? ''));
+    setQRank(String(d.rank ?? ''));
+  }, [quoteForm]);
+
   /* ------------------------------------------------------------------ */
   /*  Quote editor fields                                                */
   /* ------------------------------------------------------------------ */
 
-  const QuoteFields = () => {
+  /* A plain render function, NOT a nested component: the inputs then keep
+     their identity (and keyboard focus) across page re-renders, so multi-digit
+     values can be typed. */
+  function quoteFields() {
     if (!quoteType || !quoteForm) return null;
-    const isNew = quoteForm === 'new';
-
-    useEffect(() => {
-      if (isNew) return;
-      setQRfqRef(String(quoteForm.data.rfqRef ?? ''));
-      setQBoqRef(String(quoteForm.data.boqRef ?? ''));
-      setQBoqDesc(String(quoteForm.data.boqItemDesc ?? ''));
-      setQBoqUnit(String(quoteForm.data.boqUnit ?? ''));
-      setQBoqQty(String(quoteForm.data.boqQty ?? '0'));
-      setQVendor(String(quoteForm.data.vendor ?? ''));
-      setQQuoteDate(String(quoteForm.data.quoteDate ?? todayIso()));
-      setQValidThrough(String(quoteForm.data.validThrough ?? ''));
-      setQUnitRate(String(quoteForm.data.unitRate ?? ''));
-      setQQtyOffered(String(quoteForm.data.quantity ?? '0'));
-      setQTotalAmount(String(quoteForm.data.totalAmount ?? ''));
-      setQDeliveryDays(String(quoteForm.data.deliveryDays ?? ''));
-      setQPaymentTerms(String(quoteForm.data.paymentTerms ?? ''));
-      setQRemarks(String(quoteForm.data.remarks ?? ''));
-      setQStatus(String(quoteForm.data.status ?? ''));
-      setQRank(String(quoteForm.data.rank ?? ''));
-    }, [quoteForm, isNew]);
 
     return (
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
         <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
           RFQ reference
-          <input className="mt-1 w-full rounded px-2.5 py-[6px] text-[13px] outline-none" style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }} value={qRfqRef} onChange={(e) => setQRfqRef(e.target.value)} />
+          <select className="mt-1 w-full rounded px-2.5 py-[6px] text-[13px] outline-none" style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }} value={qRfqRef} onChange={(e) => setQRfqRef(e.target.value)}>
+            <option value="">— select RFQ —</option>
+            {(() => {
+              const list = rfqs.slice().sort((a, b) => String(a.ref).localeCompare(String(b.ref)));
+              const shown = list.some((r) => r.ref === qRfqRef) || !qRfqRef ? list : [{ id: `__${qRfqRef}`, ref: qRfqRef, data: {} } as RecordRow, ...list];
+              return shown.map((r) => (
+                <option key={r.id} value={r.ref}>
+                  {r.ref}{r.data.item ? ` — ${String(r.data.item)}` : ''}{r.data.status ? ` (${String(r.data.status)})` : ''}
+                </option>
+              ));
+            })()}
+          </select>
         </label>
         <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
           BOQ reference
-          <input className="mt-1 w-full rounded px-2.5 py-[6px] text-[13px] outline-none" style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }} value={qBoqRef} onChange={(e) => setQBoqRef(e.target.value)} />
+          <select className="mt-1 w-full rounded px-2.5 py-[6px] text-[13px] outline-none" style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }} value={qBoqRef} onChange={(e) => {
+            const v = e.target.value;
+            setQBoqRef(v);
+            const row = boq.find((b) => b.ref === v);
+            if (row) {
+              setQBoqDesc(String(row.data.description ?? ''));
+              setQBoqUnit(String(row.data.unit ?? ''));
+              setQBoqQty(String(row.data.quantity ?? '0'));
+              // A vendor normally offers the full BOQ quantity: prefill Qty
+              // offered when it has not been entered yet, so the derived
+              // Total amount appears straight away (rate × qty).
+              setQQtyOffered((prev) => (prev === '' || prev === '0' ? String(row.data.quantity ?? '0') : prev));
+            }
+          }}>
+            <option value="">— select BOQ line —</option>
+            {(() => {
+              // The lines on the chosen RFQ come first — that is what the
+              // vendor is quoting against — then every other BOQ item.
+              const onRfq = new Set<string>();
+              const rfqRow = rfqs.find((r) => r.ref === qRfqRef);
+              if (rfqRow) for (const l of linesOf(rfqRow)) onRfq.add(l.boqRef);
+              const sorted = boq.slice().sort((a, b) => String(a.ref).localeCompare(String(b.ref)));
+              const first = sorted.filter((b) => onRfq.has(b.ref));
+              const rest = sorted.filter((b) => !onRfq.has(b.ref));
+              const list = [...first, ...rest];
+              const shown = list.some((b) => b.ref === qBoqRef) || !qBoqRef ? list : [{ id: `__${qBoqRef}`, ref: qBoqRef, data: {} } as RecordRow, ...list];
+              return shown.map((b) => (
+                <option key={b.id} value={b.ref}>
+                  {b.ref}{b.data.description ? ` — ${String(b.data.description)}` : ''}{onRfq.has(b.ref) ? ' · on this RFQ' : ''}
+                </option>
+              ));
+            })()}
+          </select>
         </label>
         <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
           BOQ description
@@ -504,7 +603,55 @@ export default function EpcRfqPage() {
         </label>
         <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
           Vendor
-          <input className="mt-1 w-full rounded px-2.5 py-[6px] text-[13px] outline-none" style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }} value={qVendor} onChange={(e) => setQVendor(e.target.value)} />
+          {(() => {
+            // Vendors invited on the chosen RFQ first (that is who the vendor
+            // is quoting as), then the rest of the Vendor master, then any
+            // value already typed on the quote being edited.
+            const names = new Set<string>();
+            const invited: string[] = [];
+            const rfqRow = rfqs.find((r) => r.ref === qRfqRef);
+            if (rfqRow) {
+              for (const s of suppliersOf(rfqRow, quotes)) {
+                const n = s.trim();
+                if (n && !names.has(n)) { names.add(n); invited.push(n); }
+              }
+            }
+            const master: string[] = [];
+            for (const v of vendorMasters) {
+              const n = String(v.data?.vendor ?? v.data?.name ?? '').trim();
+              if (n && !names.has(n)) { names.add(n); master.push(n); }
+            }
+            master.sort((a, b) => a.localeCompare(b));
+            const cur = qVendor.trim();
+            if (cur && !names.has(cur)) names.add(cur);
+            const list = [...invited, ...master];
+            if (cur && !list.includes(cur)) list.push(cur);
+            if (list.length === 0) {
+              // No vendor data loaded yet — keep the free-text field so the
+              // dialog never dead-ends.
+              return (
+                <input className="mt-1 w-full rounded px-2.5 py-[6px] text-[13px] outline-none" style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }} value={qVendor} onChange={(e) => setQVendor(e.target.value)} />
+              );
+            }
+            return (
+              <select className="mt-1 w-full rounded px-2.5 py-[6px] text-[13px] outline-none" style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }} value={qVendor} onChange={(e) => setQVendor(e.target.value)}>
+                <option value="">— select vendor —</option>
+                {invited.length > 0 ? (
+                  <optgroup label="Invited on this RFQ">
+                    {invited.map((n) => <option key={`i-${n}`} value={n}>{n}</option>)}
+                  </optgroup>
+                ) : null}
+                {master.length > 0 ? (
+                  <optgroup label="Vendor master">
+                    {master.map((n) => <option key={`m-${n}`} value={n}>{n}</option>)}
+                  </optgroup>
+                ) : null}
+                {cur && !invited.includes(cur) && !master.includes(cur) ? (
+                  <option value={cur}>{cur}</option>
+                ) : null}
+              </select>
+            );
+          })()}
         </label>
         <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
           Quote date
@@ -516,27 +663,15 @@ export default function EpcRfqPage() {
         </label>
         <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
           Unit rate (₹)
-          <input type="number" min={0} step="0.01" className="mt-1 w-full rounded px-2.5 py-[6px] text-[13px] outline-none" style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }} value={qUnitRate} onChange={(e) => {
-            const v = e.target.value;
-            setQUnitRate(v);
-            const q = Number(qQtyOffered) || 0;
-            const r = Number(v) || 0;
-            if (q && r) setQTotalAmount(String(q * r));
-          }} />
+          <input type="number" min={0} step="0.01" className="mt-1 w-full rounded px-2.5 py-[6px] text-[13px] outline-none" style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }} value={qUnitRate} onChange={(e) => setQUnitRate(e.target.value)} />
         </label>
         <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
           Qty offered
-          <input type="number" min={0} className="mt-1 w-full rounded px-2.5 py-[6px] text-[13px] outline-none" style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }} value={qQtyOffered} onChange={(e) => {
-            const v = e.target.value;
-            setQQtyOffered(v);
-            const q = Number(v) || 0;
-            const r = Number(qUnitRate) || 0;
-            if (q && r) setQTotalAmount(String(q * r));
-          }} />
+          <input type="number" min={0} className="mt-1 w-full rounded px-2.5 py-[6px] text-[13px] outline-none" style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }} value={qQtyOffered} onChange={(e) => setQQtyOffered(e.target.value)} />
         </label>
         <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
           Total amount (₹)
-          <input type="number" min={0} step="0.01" className="mt-1 w-full rounded px-2.5 py-[6px] text-[13px] outline-none" style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }} value={qTotalAmount} onChange={(e) => setQTotalAmount(e.target.value)} />
+          <input type="number" readOnly className="mt-1 w-full cursor-default rounded px-2.5 py-[6px] text-[13px] outline-none" style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--muted)' }} value={qTotal} placeholder="Unit rate × Qty offered" title="Auto-calculated: unit rate × qty offered" />
         </label>
         <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
           Delivery (days)
@@ -554,22 +689,21 @@ export default function EpcRfqPage() {
           Remarks
           <textarea className="mt-1 w-full rounded px-2.5 py-[6px] text-[13px] outline-none" style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }} rows={2} value={qRemarks} onChange={(e) => setQRemarks(e.target.value)} />
         </label>
-        <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
-          Status
-          <select className="mt-1 w-full rounded px-2.5 py-[6px] text-[13px] outline-none" style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }} value={qStatus} onChange={(e) => setQStatus(e.target.value)}>
-            {QUOTE_STATUSES.map((s) => <option key={s} value={s}>{s}</option>)}
-          </select>
-        </label>
       </div>
     );
-  };
+  }
 
   /* ------------------------------------------------------------------ */
   /*  Comparison helpers                                                 */
   /* ------------------------------------------------------------------ */
 
   const quoteRateOf = (q: RecordRow): number => Number(q.data.unitRate ?? 0);
-  const quoteTotalOf = (q: RecordRow): number => Number(q.data.totalAmount ?? 0);
+  const quoteTotalOf = (q: RecordRow): number => {
+    const stored = Number(q.data.totalAmount ?? 0);
+    if (stored) return stored;
+    // Older rows saved before the total was derived: rate × qty offered.
+    return (Number(q.data.unitRate ?? 0) || 0) * (Number(q.data.quantity ?? 0) || 0);
+  };
 
   const { lowestRateByBoq, lowestTotalByBoq } = useMemo(() => {
     const rateMap = new Map<string, number>();
@@ -668,28 +802,37 @@ export default function EpcRfqPage() {
                   <DataTable
                     columns={[
                       { key: 'no', label: 'RFQ no' },
-                      { key: 'lines', label: 'Lines', align: 'right' },
-                      { key: 'pr', label: 'PR ref' },
-                      { key: 'vendors', label: 'Vendors invited', align: 'right' },
-                      { key: 'offers', label: 'Offers', align: 'right' },
+                      { key: 'subject', label: 'Subject' },
+                      { key: 'boq', label: 'BOQ' },
+                      { key: 'indents', label: 'Indents' },
+                      { key: 'vendors', label: 'Vendors invited' },
                       { key: 'due', label: 'Due' },
-                      { key: 'status', label: 'Status', align: 'right' },
                       { key: 'a', label: '' },
                     ]}
                     rows={
                       rfqs.length === 0
                         ? [['No RFQs yet. Create one to get started.']]
                         : rfqs.map((r) => {
-                            const s = String(r.data.status ?? '');
-                            const ln = linesOf(r);
+                            const invited = suppliersOf(r, quotes);
+                            const subject = String(r.data.subject ?? '').trim();
+                            const src = rfqSources.get(r.id);
+                            const boqRefs = src?.boq ?? [];
+                            const indentRefs = src?.indents ?? [];
                             return [
-                              <span key="no" className="num text-[12px]" style={{ color: 'var(--muted)' }}>{String(r.data.item ?? r.ref)}</span>,
-                              <span key="l" className="num">{ln.length > 0 ? String(ln.length) : '—'}</span>,
-                              <span key="pr">{String(r.data.prRef ?? '') || '—'}</span>,
-                              <span key="v" className="num">{String(r.data.vendorsInvited ?? 0)}</span>,
-                              <span key="o" className="num">{quotes.filter((q) => String(q.data.rfqRef ?? '') === r.ref).length}</span>,
+                              <span key="no" className="num whitespace-nowrap text-[12px]" style={{ color: 'var(--muted)' }}>{String(r.data.item ?? r.ref)}</span>,
+                              <span key="subj" className="block max-w-[320px] truncate" title={subject || undefined}>
+                                {subject || <span style={{ color: 'var(--muted)' }}>—</span>}
+                              </span>,
+                              <span key="boq" className="block max-w-[180px] truncate" title={boqRefs.join(', ') || undefined}>
+                                {boqRefs.length > 0 ? boqRefs.join(', ') : <span style={{ color: 'var(--muted)' }}>—</span>}
+                              </span>,
+                              <span key="ind" className="block max-w-[180px] truncate" title={indentRefs.join(', ') || undefined}>
+                                {indentRefs.length > 0 ? indentRefs.join(', ') : <span style={{ color: 'var(--muted)' }}>—</span>}
+                              </span>,
+                              <span key="v" className="block max-w-[260px] truncate" title={invited.join(', ') || undefined}>
+                                {invited.length > 0 ? invited.join(', ') : <span style={{ color: 'var(--muted)' }}>—</span>}
+                              </span>,
                               fmtDay(r.data.dueDate),
-                              <Chip key="s" tone={RFQ_STATUS_TONE[s] ?? 'mute'}>{s || '—'}</Chip>,
                               <span key="a"><Button variant="small" onClick={() => openRfq(r)}>Open</Button></span>,
                             ];
                           })
@@ -838,10 +981,7 @@ export default function EpcRfqPage() {
                     indented={indented}
                     item={rfqItem} setItem={setRfqItem}
                     prRef={rfqPrRef} setPrRef={setRfqPrRef}
-                    dueDate={rfqDueDate} setDueDate={setRfqDueDate}
-                    vendorsInvited={rfqVendorsInvited} setVendorsInvited={setRfqVendorsInvited}
                     remarks={rfqRemarks} setRemarks={setRfqRemarks}
-                    status={rfqStatus} setStatus={setRfqStatus}
                     lines={rfqLines} setLines={setRfqLines}
                     filter={rfqFilter} setFilter={setRfqFilter}
                     nSel={rfqSelCount} total={rfqSelValue}
@@ -853,6 +993,8 @@ export default function EpcRfqPage() {
                     sourceNote={rfqPrRef ? `Source: indent ${rfqPrRef}` : 'Source: BOQ balances'}
                     indents={indents}
                     vendorMasters={vendorMasters}
+                    suppliers={rfqSupList} setSuppliers={setRfqSupList}
+                    terms={rfqTermRows} setTerms={setRfqTermRows}
                   />
                   {rfqErr ? (
                     <p className="mt-2 mb-0 text-[12.5px]" role="alert" style={{ color: 'var(--danger)' }}>{rfqErr}</p>
@@ -875,7 +1017,7 @@ export default function EpcRfqPage() {
                   <button type="button" className="text-[18px] leading-none" style={{ color: 'var(--muted)', background: 'none', border: 'none', cursor: 'pointer' }} onClick={closeQuoteForm} aria-label="Close">×</button>
                 </header>
                 <div className="p-4">
-                  <QuoteFields />
+                  {quoteFields()}
                   <div className="mt-4 flex justify-end gap-2">
                     <Button variant="small" onClick={closeQuoteForm}>Cancel</Button>
                     <Button variant="primary" onClick={() => void saveQuote()} disabled={quoteBusy}>{quoteBusy ? 'Saving…' : 'Save'}</Button>

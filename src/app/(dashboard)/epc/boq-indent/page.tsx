@@ -1,4 +1,4 @@
-'use client';
+﻿'use client';
 
 import { useCallback, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
@@ -18,11 +18,6 @@ import {
   qtyf,
   useMoney,
 } from '@/components/IndentDialog';
-import { RFQ_DEFAULT_TERMS, RfqFormBody, type RfqSupplierRow, type RfqTermRow } from '@/components/RfqFormBody';
-import { CmpTab } from '@/components/CmpStatement';
-import { TermsEditor } from '@/components/TermsEditor';
-import { clausesFromTerms, standardPoTermsText } from '@/lib/po-terms';
-import { AWD_KEY, commStats, eligible, isCleared, l1Of, supplierContact, suppliersOf, termsOf, viewOf } from '@/lib/comparative';
 import { Button, Chip, DataTable, Grid, KpiGrid, Notice, PageHead, Panel } from '@/components/ui';
 import type { ChipTone } from '@/components/ui';
 import { toast } from '@/components/toast';
@@ -109,11 +104,11 @@ const STATUS_WORDS = ['Draft', 'Submitted', 'Approved', 'Ordered', 'Rejected'];
 /** The desk's tab keys. ?tab= on the URL is one of these: a sidebar row can
  *  open the desk directly on a tab (the Execution "Indents / PR" row lands
  *  on ?lens=execution&tab=pr), so the first paint and LensSync both read it. */
-const DESK_TABS = new Set(['ov', 'boq', 'pr', 'rfq', 'po', 'cmp', 'pt']);
-function tabFromUrl(): 'ov' | 'boq' | 'pr' | 'rfq' | 'po' | 'cmp' | 'pt' {
+const DESK_TABS = new Set(['ov', 'boq', 'pr', 'pt']);
+function tabFromUrl(): 'ov' | 'boq' | 'pr' | 'pt' {
   if (typeof window === 'undefined') return 'ov';
   const t = new URLSearchParams(window.location.search).get('tab');
-  return t && DESK_TABS.has(t) ? (t as 'ov' | 'boq' | 'pr' | 'rfq' | 'po' | 'cmp' | 'pt') : 'ov';
+  return t && DESK_TABS.has(t) ? (t as 'ov' | 'boq' | 'pr' | 'pt') : 'ov';
 }
 
 export default function EpcBoqIndentPage() {
@@ -123,7 +118,7 @@ export default function EpcBoqIndentPage() {
   const mayProcCreate = can('procurement:create');
   const mayProcDelete = can('procurement:delete');
 
-  const [tab, setTab] = useState<'ov' | 'boq' | 'pr' | 'rfq' | 'po' | 'cmp' | 'pt'>(() => tabFromUrl());
+  const [tab, setTab] = useState<'ov' | 'boq' | 'pr' | 'pt'>(() => tabFromUrl());
   /** Execution / Commercial lens: the Execution lens never surfaces money
    *  (rates, amounts, values); Commercial shows the full desk. The URL is
    *  the source of truth — the sidebar carries two rows onto one screen
@@ -162,6 +157,10 @@ export default function EpcBoqIndentPage() {
   const [ptDoc, setPtDoc] = useState<'boq' | 'pr'>('boq');
   const [ptPr, setPtPr] = useState('');
 
+  // Delete confirmation dialog state
+  const [deleteConfirm, setDeleteConfirm] = useState<{ type: 'boq' | 'indent'; ref: string; id: string } | null>(null);
+  const [deleteBusy, setDeleteBusy] = useState(false);
+
   // BOQ line editor + Excel import.
   const [boqForm, setBoqForm] = useState<RecordRow | 'new' | null>(null);
   const [importOpen, setImportOpen] = useState(false);
@@ -169,67 +168,8 @@ export default function EpcBoqIndentPage() {
   // The indent / PR dialog.
   const [dlg, setDlg] = useState<RecordRow | 'new' | null>(null);
 
-  // RFQ tab state.
-  const [rfqs, setRfqs] = useState<RecordRow[]>([]);
-  const [quotes, setQuotes] = useState<RecordRow[]>([]);
-  const [rfqLoading, setRfqLoading] = useState(true);
-  const [rfqError, setRfqError] = useState<string | null>(null);
-  const [vendorMasters, setVendorMasters] = useState<RecordRow[]>([]);
-
-  /* lifted RFQ form state — shared so the three start paths (New RFQ on the
-     RFQ tab, RFQ from a BOQ line, RFQ from an indent) open the SAME form,
-     pre-filled differently. Each item's quantity sits in rfqLines keyed by
-     BOQ ref; a line only lands on the saved RFQ when its quantity is above
-     zero, and save always needs the RFQ number (client spec 4.1). */
-  const [rfqForm, setRfqForm] = useState<RecordRow | 'new' | null>(null);
-  const [rfqItem, setRfqItem] = useState('');
-  const [rfqPrRef, setRfqPrRef] = useState('');
-  const [rfqBoqRef, setRfqBoqRef] = useState('');
-  const [rfqDueDate, setRfqDueDate] = useState('');
-  const [rfqVendorsInvited, setRfqVendorsInvited] = useState('0');
-  const [rfqRemarks, setRfqRemarks] = useState('');
-  const [rfqStatus, setRfqStatus] = useState('Not yet issued');
-  const [rfqLines, setRfqLines] = useState<Record<string, string>>({});
-  const [rfqErr, setRfqErr] = useState('');
-  const [rfqBusy, setRfqBusy] = useState(false);
-  /* The desk's New RFQ dialog head fields: date, delivery site, subject and
-     the terms printed on the RFQ. */
-  const [rfqDate, setRfqDate] = useState('');
-  const [rfqDeliverySite, setRfqDeliverySite] = useState('');
-  const [rfqSubject, setRfqSubject] = useState('');
-  const [rfqTerms, setRfqTerms] = useState('');
-  /* The RFQ's invited suppliers and their quote terms — the columns the
-     Comparative statement tab builds its grids from. */
-  const [rfqSupList, setRfqSupList] = useState<RfqSupplierRow[]>([]);
-  const [rfqTermRows, setRfqTermRows] = useState<Record<string, RfqTermRow>>({});
-
-  /* lifted Quote form state */
-  const [quoteForm, setQuoteForm] = useState<RecordRow | 'new' | null>(null);
-  const [qRfqRef, setQRfqRef] = useState('');
-  const [qBoqRef, setQBoqRef] = useState('');
-  const [qBoqDesc, setQBoqDesc] = useState('');
-  const [qBoqUnit, setQBoqUnit] = useState('');
-  const [qBoqQty, setQBoqQty] = useState('0');
-  const [qVendor, setQVendor] = useState('');
-  const [qQuoteDate, setQQuoteDate] = useState('');
-  const [qValidThrough, setQValidThrough] = useState('');
-  const [qUnitRate, setQUnitRate] = useState('');
-  const [qQtyOffered, setQQtyOffered] = useState('0');
-  const [qTotalAmount, setQTotalAmount] = useState('');
-  const [qDeliveryDays, setQDeliveryDays] = useState('');
-  const [qPaymentTerms, setQPaymentTerms] = useState('');
-  const [qRemarks, setQRemarks] = useState('');
-  const [qStatus, setQStatus] = useState('Received');
-  const [qRank, setQRank] = useState('');
-  const [quoteBusy, setQuoteBusy] = useState(false);
-
-  /* PO tab state */
-  const [pos, setPos] = useState<RecordRow[]>([]);
-  const [poLoading, setPoLoading] = useState(true);
-  const [poError, setPoError] = useState<string | null>(null);
-
-  /* 3.1/4: the "Create PO to L1" draft on the Purchase order tab — pick an
-     RFQ, and the PO draft opens pre-filled from it and its L1 quotation. */
+  /* 3.1/4: the "Create PO to L1" draft — pick an RFQ, and the PO draft opens
+     pre-filled from it and its L1 quotation. */
   const [poType, setPoType] = useState<RecordType | null>(null);
   const [l1RfqSel, setL1RfqSel] = useState('');
   const [l1Busy, setL1Busy] = useState(false);
@@ -267,7 +207,7 @@ export default function EpcBoqIndentPage() {
         records.list(BOQ_KEY, { limit: 500 }),
       ]);
       setBoqType(t);
-      setBoq(b.items);
+      setBoq(b.items.filter((r) => String(r.data.status ?? '') === 'Approved'));
     } catch (err) {
       failed.push(`BOQ list: ${err instanceof Error ? err.message : 'could not load'}`);
     }
@@ -295,69 +235,7 @@ export default function EpcBoqIndentPage() {
     void load();
   }, [load]);
 
-  /* RFQ register + quotes, reloadable after a save so the working view
-     shows the row the form just wrote. */
-  const reloadRfqs = useCallback(async (): Promise<void> => {
-    setRfqLoading(true);
-    setRfqError(null);
-    const failed: string[] = [];
-    try {
-      const r = await records.list('rfq_registers', { limit: 500 });
-      setRfqs(r.items);
-    } catch (err) {
-      failed.push(`RFQ: ${err instanceof Error ? err.message : 'could not load'}`);
-    }
-    try {
-      const q = await records.list('rfq_quotes', { limit: 500 });
-      setQuotes(q.items);
-    } catch (err) {
-      failed.push(`Quotes: ${err instanceof Error ? err.message : 'could not load'}`);
-    }
-    // Load vendor master records so the vendor dropdown is fully dynamic.
-    try {
-      const allTypes = await records.types();
-      const vendorKey = allTypes.find((t) => /vendor/i.test(t.key || t.label || t.description || ''));
-      if (vendorKey) {
-        const v = await records.list(vendorKey.key, { limit: 500 });
-        setVendorMasters(v.items);
-        // Debug: log what the vendor register looks like.
-        if (typeof console !== 'undefined') {
-          console.log('[vendors] register key:', vendorKey.key, 'label:', vendorKey.label, 'fields:', vendorKey.fields?.map((f: any) => f.key).join(', '));
-          console.log('[vendors] sample row:', JSON.stringify(v.items[0]?.data).slice(0, 500));
-        }
-      }
-    } catch { /* vendor master is optional — leave dropdown empty */ }
-    if (failed.length > 0) setRfqError(failed.join(' · '));
-    setRfqLoading(false);
-  }, []);
-
-  /* RFQ + comparative tabs load independently so a missing register does not
-     blank the desk; the comparative statement is built from the RFQ and quote
-     registers. The po tab joins in 3.1: "Create PO to L1" picks an RFQ, so
-     the RFQ and quote registers are read there too. */
-  useEffect(() => {
-    if (tab === 'rfq' || tab === 'cmp' || tab === 'po') void reloadRfqs();
-  }, [tab, reloadRfqs]);
-
-  /* PO tab loads independently. */
-  const reloadPos = useCallback(async (): Promise<void> => {
-    setPoLoading(true);
-    setPoError(null);
-    try {
-      const r = await records.list('purchase_orders', { limit: 500 });
-      setPos(r.items);
-    } catch (err) {
-      setPoError(err instanceof Error ? err.message : 'could not load');
-    }
-    setPoLoading(false);
-  }, []);
-
-  useEffect(() => {
-    if (tab === 'po') void reloadPos();
-  }, [tab, reloadPos]);
-
-  /* 4.1: the L1-draft metadata and the company GSTIN load once on mount,
-     so the Print and export tab's Company and project entry is prefilled. */
+  /* BOQ + indents are the only live loads for this desk. */
   useEffect(() => {
     void loadPoMeta();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -454,28 +332,29 @@ export default function EpcBoqIndentPage() {
 
   // --- mutations -------------------------------------------------------------
   async function removeBoq(r: RecordRow): Promise<void> {
-    // A BOQ line in use by a live indent cannot be deleted — the balance math
-    // would float. Reject it with a reason instead of orphaning indent lines.
     if ((indented.get(r.ref) ?? 0) > 0) {
       toast('This item is used in an indent. Remove it there first.', 'warn');
       return;
     }
-    if (!window.confirm(`Delete ${r.ref}? This cannot be undone.`)) return;
-    try {
-      await records.remove(BOQ_KEY, r.id);
-      await load();
-    } catch (err) {
-      toast(err instanceof Error ? err.message : 'Delete failed', 'warn');
-    }
+    setDeleteConfirm({ type: 'boq', ref: r.ref, id: r.id });
   }
 
   async function removeIndent(r: RecordRow): Promise<void> {
-    if (!window.confirm(`Delete ${r.ref}? This cannot be undone.`)) return;
+    setDeleteConfirm({ type: 'indent', ref: r.ref, id: r.id });
+  }
+
+  async function confirmDelete(): Promise<void> {
+    if (!deleteConfirm) return;
+    setDeleteBusy(true);
     try {
-      await records.remove(IND_KEY, r.id);
+      const key = deleteConfirm.type === 'boq' ? BOQ_KEY : IND_KEY;
+      await records.remove(key, deleteConfirm.id);
       await load();
+      setDeleteConfirm(null);
     } catch (err) {
       toast(err instanceof Error ? err.message : 'Delete failed', 'warn');
+    } finally {
+      setDeleteBusy(false);
     }
   }
 
@@ -608,15 +487,11 @@ export default function EpcBoqIndentPage() {
   function openRfqFrom(kind: 'new' | 'boq' | 'indent', source?: RecordRow): void {
     setRfqPrRef('');
     setRfqBoqRef('');
-    // Desk defaults: today's date (dd-mm-yyyy text) and a seven-day window.
-    setRfqDueDate(addDaysIso(todayIso(), 7));
     setRfqDate(todayDmy());
     setRfqDeliverySite('');
     setRfqSubject('');
     setRfqTerms(RFQ_DEFAULT_TERMS);
-    setRfqVendorsInvited('0');
     setRfqRemarks('');
-    setRfqStatus('Not yet issued');
     setRfqErr('');
     setRfqLines({});
     setRfqSupList([]);
@@ -1305,9 +1180,6 @@ export default function EpcBoqIndentPage() {
             ['ov', 'Overview'],
             ['boq', 'BOQ'],
             ['pr', 'Indents / PR'],
-            ['rfq', 'RFQ'],
-            ['po', 'PO'],
-            ['cmp', 'Comparative statement'],
             ['pt', 'Print and export'],
           ] as const
         ).map(([k, label]) => (
@@ -1356,8 +1228,6 @@ export default function EpcBoqIndentPage() {
               onGo={(t) => setTab(t)}
               onNew={() => setDlg('new')}
               mayNew={mayCreate}
-              rfqs={rfqs}
-              onGoRfq={() => setTab('rfq')}
             />
           ) : null}
 
@@ -1367,14 +1237,10 @@ export default function EpcBoqIndentPage() {
               indented={indented}
               rowRate={rowRate}
               mayCreate={mayCreate}
-              mayProcCreate={mayProcCreate}
               onAdd={() => setBoqForm('new')}
               onEdit={(r) => setBoqForm(r)}
               onImport={() => setImportOpen(true)}
               onDelete={(r) => void removeBoq(r)}
-              quotes={quotes}
-              onCreateRfq={(b) => openRfqFrom('boq', b)}
-              onRfqFromBoq={() => openRfqFrom('boq')}
               onDownloadTemplate={downloadBoqTemplate}
               onLoadSample={() => void loadSampleData()}
               onClearAll={() => void clearAllData()}
@@ -1392,131 +1258,6 @@ export default function EpcBoqIndentPage() {
               onPrint={(r) => openPrintFromPr(r)}
               onStatus={(r, s) => void setStatus(r, s)}
               onDelete={(r) => void removeIndent(r)}
-              onCreateRfq={(indent) => openRfqFrom('indent', indent)}
-            />
-          ) : null}
-
-          {tab === 'rfq' ? (
-            <RfqTab
-              boq={boq}
-              indented={indented}
-              rfqs={rfqs}
-              quotes={quotes}
-              indents={indents}
-              loading={rfqLoading}
-              error={rfqError}
-              onReload={() => void reloadRfqs()}
-              onAwarded={updateBoqRateFromAward}
-              rfqForm={rfqForm}
-              setRfqForm={setRfqForm}
-              rfqItem={rfqItem}
-              setRfqItem={setRfqItem}
-              rfqPrRef={rfqPrRef}
-              setRfqPrRef={setRfqPrRef}
-              rfqBoqRef={rfqBoqRef}
-              setRfqBoqRef={setRfqBoqRef}
-              rfqDueDate={rfqDueDate}
-              setRfqDueDate={setRfqDueDate}
-              rfqVendorsInvited={rfqVendorsInvited}
-              setRfqVendorsInvited={setRfqVendorsInvited}
-              rfqRemarks={rfqRemarks}
-              setRfqRemarks={setRfqRemarks}
-              rfqStatus={rfqStatus}
-              setRfqStatus={setRfqStatus}
-              rfqLines={rfqLines}
-              setRfqLines={setRfqLines}
-              rfqErr={rfqErr}
-              setRfqErr={setRfqErr}
-              rfqBusy={rfqBusy}
-              setRfqBusy={setRfqBusy}
-              rfqDate={rfqDate}
-              setRfqDate={setRfqDate}
-              rfqDeliverySite={rfqDeliverySite}
-              setRfqDeliverySite={setRfqDeliverySite}
-              rfqSubject={rfqSubject}
-              setRfqSubject={setRfqSubject}
-              rfqTerms={rfqTerms}
-              setRfqTerms={setRfqTerms}
-              rfqSupList={rfqSupList}
-              setRfqSupList={setRfqSupList}
-              rfqTermRows={rfqTermRows}
-              setRfqTermRows={setRfqTermRows}
-              onNewRfq={() => openRfqFrom('new')}
-              vendorMasters={vendorMasters}
-              quoteForm={quoteForm}
-              setQuoteForm={setQuoteForm}
-              qRfqRef={qRfqRef}
-              setQRfqRef={setQRfqRef}
-              qBoqRef={qBoqRef}
-              setQBoqRef={setQBoqRef}
-              qBoqDesc={qBoqDesc}
-              setQBoqDesc={setQBoqDesc}
-              qBoqUnit={qBoqUnit}
-              setQBoqUnit={setQBoqUnit}
-              qBoqQty={qBoqQty}
-              setQBoqQty={setQBoqQty}
-              qVendor={qVendor}
-              setQVendor={setQVendor}
-              qQuoteDate={qQuoteDate}
-              setQQuoteDate={setQQuoteDate}
-              qValidThrough={qValidThrough}
-              setQValidThrough={setQValidThrough}
-              qUnitRate={qUnitRate}
-              setQUnitRate={setQUnitRate}
-              qQtyOffered={qQtyOffered}
-              setQQtyOffered={setQQtyOffered}
-              qTotalAmount={qTotalAmount}
-              setQTotalAmount={setQTotalAmount}
-              qDeliveryDays={qDeliveryDays}
-              setQDeliveryDays={setQDeliveryDays}
-              qPaymentTerms={qPaymentTerms}
-              setQPaymentTerms={setQPaymentTerms}
-              qRemarks={qRemarks}
-              setQRemarks={setQRemarks}
-              qStatus={qStatus}
-              setQStatus={setQStatus}
-              qRank={qRank}
-              setQRank={setQRank}
-              quoteBusy={quoteBusy}
-              setQuoteBusy={setQuoteBusy}
-              onCreatePoFromQuote={createPoFromAward}
-            />
-          ) : null}
-
-          {tab === 'po' ? (
-            <PoTab
-              pos={pos}
-              loading={poLoading}
-              error={poError}
-              onReload={() => void reloadPos()}
-              onCreateFromAwards={async () => {
-                const row = quotes.find((q) => ['Accepted', 'Awarded'].includes(String(q.data.status ?? '')));
-                if (row) await createPoFromAward(row);
-                else toast('No accepted/awarded quotes found.', 'warn');
-              }}
-              onCreateManual={createPoManual}
-              onDelete={(r) => void removePo(r)}
-              onIssue={(r) => void issuePo(r)}
-              onCancel={(r) => void cancelPo(r)}
-              onRevert={(r) => void revertPoToDraft(r)}
-              onReopen={(r) => void reopenPo(r)}
-              onSetStatus={(r, s) => void setPoStatus(r, s)}
-              rfqs={rfqs}
-              l1RfqSel={l1RfqSel}
-              onL1RfqSel={(id) => setL1RfqSel(id)}
-              onCreateL1={createPoFromL1}
-              l1Busy={l1Busy}
-              onPrintPo={(r) => printPoL1(r)}
-            />
-          ) : null}
-
-          {tab === 'cmp' ? (
-            <CmpTab
-              rfqs={rfqs}
-              quotes={quotes}
-              boq={boq}
-              indented={indented}
-              onOpenRfq={() => setTab('rfq')}
             />
           ) : null}
 
@@ -1556,19 +1297,27 @@ export default function EpcBoqIndentPage() {
           // While CREATING a line the rate is not even offered: it is
           // derived from the amount (and qty) and saved with the row. Editing
           // keeps the full set so a derived rate can be corrected.
+          // amount and status are hidden (derived / defaulted on save). Rate
+          // stays visible so the operator can enter the line price.
           excludeFields={money
-            ? (boqForm === 'new'
-                ? ['orderedQty', 'vendor', 'poRef', 'rate']
-                : ['orderedQty', 'vendor', 'poRef'])
-            : ['orderedQty', 'vendor', 'poRef', 'rate', 'amount']}
+            ? ['orderedQty', 'vendor', 'poRef', 'amount', 'status']
+            : ['orderedQty', 'vendor', 'poRef', 'rate', 'amount', 'status']}
           // Objection 4: the price is never typed. Entering the BOQ qty on an
           // amount-only line splits the amount into a rate, and entering a
           // rate recomputes the amount — the line is priced either way.
           deriveFrom={deriveBoqLine}
           onCancel={() => setBoqForm(null)}
           onSubmit={async (body) => {
-            if (boqForm === 'new') await records.create(BOQ_KEY, body);
-            else if (boqForm) await records.update(BOQ_KEY, boqForm.id, body);
+            const data = { ...body.data };
+            // amount and status are excluded from the form but required by the
+            // backend: derive amount from qty × rate, default status to Pending approval.
+            const qty = Number(data.quantity) || 0;
+            const rate = Number(data.rate) || 0;
+            if (qty > 0 && rate > 0) data.amount = String(round2((qty * rate) / 100_000));
+            else if (qty <= 0 && !data.amount) data.amount = '0';
+            if (!data.status) data.status = 'Pending approval';
+            if (boqForm === 'new') await records.create(BOQ_KEY, { data });
+            else if (boqForm) await records.update(BOQ_KEY, boqForm.id, { data });
             setBoqForm(null);
             await load();
           }}
@@ -1657,6 +1406,24 @@ export default function EpcBoqIndentPage() {
           onSaved={(ref) => confirmSaved(ref)}
         />
       ) : null}
+
+      {/* Delete confirmation dialog */}
+      {deleteConfirm ? (
+        <div className="fixed inset-0 z-50 grid place-items-center p-4" style={{ background: 'rgba(15, 23, 41, 0.45)' }} role="dialog" aria-modal="true">
+          <div className="w-full max-w-sm rounded-lg p-5" style={{ background: 'var(--panel)', border: '1px solid var(--line)' }}>
+            <h3 className="m-0 text-[14px] font-semibold" style={{ color: 'var(--danger)' }}>Delete {deleteConfirm.type === 'boq' ? 'BOQ item' : 'indent'}</h3>
+            <p className="mt-2 text-[13px]" style={{ color: 'var(--muted)' }}>
+              Delete <strong>{deleteConfirm.ref}</strong>? This cannot be undone.
+            </p>
+            <div className="mt-4 flex justify-end gap-2">
+              <Button onClick={() => setDeleteConfirm(null)} disabled={deleteBusy}>Cancel</Button>
+              <Button variant="primary" disabled={deleteBusy} onClick={() => void confirmDelete()} style={{ background: '#dc2626', borderColor: '#dc2626', color: '#fff' }}>
+                {deleteBusy ? 'Deleting…' : 'Delete'}
+              </Button>
+            </div>
+          </div>
+        </div>
+      ) : null}
     </MoneyCtx.Provider>
   );
 }
@@ -1676,8 +1443,6 @@ function Overview({
   onGo,
   onNew,
   mayNew,
-  rfqs,
-  onGoRfq,
 }: {
   boq: RecordRow[];
   indents: RecordRow[];
@@ -1685,29 +1450,14 @@ function Overview({
   boqValue: number;
   indentedValue: number;
   awaiting: number;
-  indentValue: (p: RecordRow) => number;
+  indentValue: (p: RecordRow) => void;
   onGo: (t: 'boq' | 'pr') => void;
   onNew: () => void;
   mayNew: boolean;
-  rfqs: RecordRow[];
-  onGoRfq: () => void;
 }) {
   // The Execution lens: the money KPIs (BOQ value, Indented value, Balance
   // value) are not shown to execution staff.
   const money = useMoney();
-  const openRfqs = useMemo(
-    () => rfqs.filter((r) => {
-      const s = String(r.data.status ?? '');
-      // 6.2: Awarded is a live state — the L1 PO stands on the RFQ, so it
-      // stays in the open list exactly like PO placed does.
-      return s !== 'Closed';
-    }),
-    [rfqs],
-  );
-  const recentRfqs = useMemo(
-    () => [...rfqs].sort((a, b) => String(b.ref).localeCompare(String(a.ref))).slice(0, 5),
-    [rfqs],
-  );
   // Items indented above their BOQ quantity — the desk's key red flag.
   // A lump-sum line (amount-only import) caps at its single unit, so it is
   // part of the check: indenting it twice reads as over-indented.
@@ -1727,12 +1477,6 @@ function Overview({
         cols={money ? 5 : 3}
         items={[
           { label: 'BOQ items', value: String(boq.length) },
-          {
-            label: 'Open RFQs',
-            value: String(openRfqs.length),
-            note: 'not awarded or closed',
-            tone: openRfqs.length > 0 ? 'warn' : 'good',
-          },
           { label: 'Indents awaiting', value: String(awaiting), note: 'Draft or Submitted' },
           ...(money
             ? [
@@ -1751,28 +1495,6 @@ function Overview({
       <div className="mt-[18px]"></div>
 
       <Grid cols={2}>
-        <Panel title="Recent RFQs">
-          {recentRfqs.length === 0 ? (
-            <Empty text="No RFQs yet." />
-          ) : (
-            <div className="flex flex-col gap-0.5">
-              {recentRfqs.map((r) => {
-                const s = String(r.data.status ?? '');
-                return (
-                  <div key={r.id} className="flex flex-wrap items-center gap-2 py-1.5 text-[13px]">
-                    <span className="num text-[12px]" style={{ color: 'var(--muted)' }}>{r.ref}</span>
-                    <span className="font-medium">{String(r.data.item ?? '')}</span>
-                    <Chip tone={s === 'Closed' || s === 'PO placed' || s === 'Awarded' ? 'ok' : s === 'Awaiting offers' ? 'warn' : 'mute'}>{s || '—'}</Chip>
-                    <span className="num ml-auto text-[12px]" style={{ color: 'var(--muted)' }}>
-                      {String(r.data.vendorsInvited ?? 0)} vendors
-                    </span>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </Panel>
-
         <Panel title="Items indented above BOQ quantity">
           {over.length === 0 ? (
             <Empty text="Every indent is within the BOQ balance." />
@@ -1831,14 +1553,10 @@ function BoqTab({
   indented,
   rowRate,
   mayCreate,
-  mayProcCreate,
   onAdd,
   onEdit,
   onImport,
   onDelete,
-  quotes,
-  onCreateRfq,
-  onRfqFromBoq,
   onDownloadTemplate,
   onLoadSample,
   onClearAll,
@@ -1848,14 +1566,10 @@ function BoqTab({
   indented: Map<string, number>;
   rowRate: (b: RecordRow) => number;
   mayCreate: boolean;
-  mayProcCreate: boolean;
   onAdd: () => void;
   onEdit: (r: RecordRow) => void;
   onImport: () => void;
   onDelete: (r: RecordRow) => void;
-  quotes: RecordRow[];
-  onCreateRfq: (b: RecordRow) => void;
-  onRfqFromBoq: () => void;
   onDownloadTemplate: () => void;
   onLoadSample: () => void;
   onClearAll: () => void;
@@ -1888,21 +1602,6 @@ function BoqTab({
     );
   }, [boq, filter]);
 
-  /* CR-6: lowest quote rate per BOQ ref across all accepted/accepted+received quotes. */
-  const bestQuoteByRef = useMemo(() => {
-    const m = new Map<string, number>();
-    for (const q of quotes) {
-      const ref = String(q.data.boqRef ?? '').trim();
-      if (!ref) continue;
-      const s = String(q.data.status ?? '');
-      const rate = Number(q.data.unitRate) || 0;
-      if (rate <= 0) continue;
-      const cur = m.get(ref);
-      if (cur === undefined || rate < cur) m.set(ref, rate);
-    }
-    return m;
-  }, [quotes]);
-
   // The filtered total, so a search reads like a sub-ledger. Each line's
   // money comes from the shared price rule, so an amount-only imported line
   // counts at the amount it carries instead of 0.
@@ -1925,7 +1624,6 @@ function BoqTab({
           />
           <Button onClick={onImport} className="whitespace-nowrap">Import Excel</Button>
           {mayCreate ? <Button variant="primary" onClick={onAdd} className="whitespace-nowrap">Add item</Button> : null}
-          {mayProcCreate ? <Button onClick={onRfqFromBoq} className="whitespace-nowrap">RFQ from BOQ</Button> : null}
           <Button onClick={onDownloadTemplate} className="whitespace-nowrap">Download template</Button>
           {mayCreate ? <Button onClick={onLoadSample} className="whitespace-nowrap">Load sample data</Button> : null}
           {mayDelete ? (
@@ -1951,7 +1649,6 @@ function BoqTab({
             { key: 'qty', label: 'BOQ qty', align: 'right' },
             { key: 'ind', label: 'Indented', align: 'right' },
             { key: 'bal', label: 'Balance', align: 'right' },
-            ...(money ? [{ key: 'bq', label: 'Best quote', align: 'right' as const }] : []),
             { key: 'a', label: '' },
           ]}
           rows={
@@ -1968,12 +1665,8 @@ function BoqTab({
                 const rate = rowRate(b);
                 const ind = indented.get(b.ref) ?? 0;
                 const bal = units - ind;
-                const bqCell = (
-                  <span key="bq" className="num" style={(() => { const bq = bestQuoteByRef.get(b.ref); return bq !== undefined && rate > 0 && bq <= rate ? { color: 'var(--success, #16a34a)', fontWeight: 600 } : bq !== undefined && rate > 0 ? { color: 'var(--warn)' } : undefined; })()}>{(() => { const bq = bestQuoteByRef.get(b.ref); if (bq === undefined) return '—'; const pct = rate > 0 ? Math.round((bq / rate) * 100) : 100; return `₹${inr(bq)} (${pct}%)`; })()}</span>
-                );
                 const actCell = (
                   <span key="a" className="flex items-center justify-end gap-2 whitespace-nowrap">
-                    <Button variant="small" onClick={() => onCreateRfq(b)}>RFQ</Button>
                     <Button variant="primary" className="min-w-[60px] justify-center" onClick={() => onEdit(b)}>Edit</Button>
                     <Button variant="small" onClick={() => onDelete(b)}>Delete</Button>
                   </span>
@@ -1985,7 +1678,6 @@ function BoqTab({
                   <span key="qty" className="num" title={lump ? 'Lump-sum line: no BOQ qty, so it carries one unit priced at the whole amount.' : units <= 0 ? 'No amount and no BOQ qty: nothing to price or cap against.' : undefined}>{q > 0 ? qtyf(q) : lump ? 'lump sum' : '—'}</span>,
                   <span key="ind" className="num">{units > 0 ? qtyf(ind) : '—'}</span>,
                   <span key="bal" className="num" style={units > 0 && bal < 0 ? { color: 'var(--danger)' } : undefined}>{units > 0 ? qtyf(bal) : '—'}</span>,
-                  ...(money ? [bqCell] : []),
                   actCell,
                 ];
               })
@@ -2019,7 +1711,6 @@ function PrTab({
   onPrint,
   onStatus,
   onDelete,
-  onCreateRfq,
 }: {
   indents: RecordRow[];
   indentValue: (p: RecordRow) => number;
@@ -2029,7 +1720,6 @@ function PrTab({
   onPrint: (r: RecordRow) => void;
   onStatus: (r: RecordRow, s: string) => void;
   onDelete: (r: RecordRow) => void;
-  onCreateRfq: (indent: RecordRow) => void;
 }) {
   // Execution lens: the Est. value column is money, so it stays out of the
   // execution view.
@@ -2082,7 +1772,6 @@ function PrTab({
                     ))}
                   </select>,
                   <span key="a" className="flex items-center justify-end gap-2 whitespace-nowrap">
-                    <Button variant="small" onClick={() => onCreateRfq(p)}>RFQ</Button>
                     <Button variant="primary" className="min-w-[60px] justify-center" onClick={() => onEdit(p)}>Edit</Button>
                     <Button variant="small" onClick={() => onPrint(p)}>Print</Button>
                     <Button variant="small" onClick={() => onDelete(p)}>Delete</Button>
@@ -2482,14 +2171,8 @@ function RfqTab({
   setRfqPrRef,
   rfqBoqRef,
   setRfqBoqRef,
-  rfqDueDate,
-  setRfqDueDate,
-  rfqVendorsInvited,
-  setRfqVendorsInvited,
   rfqRemarks,
   setRfqRemarks,
-  rfqStatus,
-  setRfqStatus,
   rfqLines,
   setRfqLines,
   rfqErr,
@@ -2566,14 +2249,8 @@ function RfqTab({
   setRfqPrRef: (v: string) => void;
   rfqBoqRef: string;
   setRfqBoqRef: (v: string) => void;
-  rfqDueDate: string;
-  setRfqDueDate: (v: string) => void;
-  rfqVendorsInvited: string;
-  setRfqVendorsInvited: (v: string) => void;
   rfqRemarks: string;
   setRfqRemarks: (v: string) => void;
-  rfqStatus: string;
-  setRfqStatus: (v: string) => void;
   rfqLines: Record<string, string>;
   setRfqLines: (v: Record<string, string>) => void;
   rfqErr: string;
@@ -2749,10 +2426,6 @@ function RfqTab({
         item: rfqItem.trim(),
         prRef: rfqPrRef,
         boqRef: headRef,
-        dueDate: rfqDueDate || undefined,
-        vendorsInvited: supOut.length > 0 ? supOut.length : Number(rfqVendorsInvited) || 0,
-        remarks: rfqRemarks,
-        status: rfqStatus,
         lines: [...outLines, ...carried.filter((c) => !outLines.some((o) => o.boqRef === c.boqRef))],
         suppliers: supOut,
         supTerms: termsOut,
@@ -3121,10 +2794,7 @@ function RfqTab({
                 indented={indented}
                 item={rfqItem} setItem={setRfqItem}
                 prRef={rfqPrRef} setPrRef={setRfqPrRef}
-                dueDate={rfqDueDate} setDueDate={setRfqDueDate}
-                vendorsInvited={rfqVendorsInvited} setVendorsInvited={setRfqVendorsInvited}
                 remarks={rfqRemarks} setRemarks={setRfqRemarks}
-                status={rfqStatus} setStatus={setRfqStatus}
                 lines={rfqLines} setLines={setRfqLines}
                 filter={rfqFilter} setFilter={setRfqFilter}
                 nSel={rfqSelCount} total={rfqSelValue}
