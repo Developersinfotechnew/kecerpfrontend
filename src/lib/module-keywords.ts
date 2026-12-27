@@ -51,20 +51,20 @@ export const SUB_SECTIONS: SubSection[] = [
   },
   {
     title: 'RFQ registers',
-    module: 'BOQ Indent Desk · RFQ',
-    path: '/epc/boq-indent?tab=rfq',
-    keywords: ['vendors invited', 'offers', 'quote'],
+    module: 'RFQ Module',
+    path: '/epc/rfq',
+    keywords: ['vendors invited', 'offers', 'quote', 'rfq registers'],
   },
   {
     title: 'Purchase orders',
-    module: 'BOQ Indent Desk · PO',
-    path: '/epc/boq-indent?tab=po',
+    module: 'Raise PO',
+    path: '/registers/raise_po',
     keywords: ['purchase order', 'draft', 'issued', 'delivery'],
   },
   {
     title: 'Comparative statement',
-    module: 'BOQ Indent Desk',
-    path: '/epc/boq-indent?tab=cmp',
+    module: 'Comparative statement',
+    path: '/epc/comparative',
     keywords: ['technical evaluation', 'commercial comparison', 'cleared', 'awards', 'evaluation criteria'],
   },
   {
