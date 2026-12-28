@@ -34,6 +34,109 @@ export interface RfqTermRow {
 /** The desk's default "Terms printed on the RFQ" text. */
 export const RFQ_DEFAULT_TERMS = 'Rates inclusive of delivery at site. GST extra as applicable. Quotation valid for 30 days.';
 
+/**
+ * Indent-quantity vs RFQ-quantity check.
+ *
+ * When an RFQ carries a PR / indent reference, its lines that belong to that
+ * indent may not ask for more than the indent's outstanding quantity —
+ * the indent's original quantity minus the total already asked by the other
+ * active RFQs against the same indent. Closed / cancelled RFQs release
+ * their quantity back to the indent, so they do not count as coverage.
+ * The page-level save handlers call this before persisting; the backend
+ * repeats the same rule on every write so no client can over-commit an
+ * indent by talking to the API directly.
+ */
+const RFQ_INACTIVE_STATUSES = new Set(['Closed', 'Cancelled']);
+
+/**
+ * Indent-quantity tracking for one linked indent: the original indent
+ * quantity per item, what the other active RFQs against the same indent
+ * already ask for, and the outstanding (= original − covered) the new RFQ
+ * may still draw on.
+ */
+export interface RfqIndentQty {
+  /** The indent reference (its register ref or PR no) the RFQ is linked to. */
+  indentRef: string;
+  /** The indent's PR no, for display. */
+  prNo: string;
+  /** The original indent quantity, per BOQ item. */
+  original: Map<string, number>;
+  /** Total quantity already asked by the OTHER active RFQs on this indent,
+   *  per BOQ item. The edited RFQ's own lines are excluded. */
+  covered: Map<string, number>;
+  /** outstanding = original − covered, clamped at 0, per BOQ item. */
+  outstanding: Map<string, number>;
+}
+
+/**
+ * Build the tracking for the indent a PR / indent reference links to, or
+ * null when there is no link, no live indent row, or the indent carries no
+ * items (in which case the form shows the plain BOQ-balance view).
+ */
+export function computeIndentQty(opts: {
+  indents: RecordRow[];
+  rfqs: RecordRow[];
+  prRef: string;
+  /** The RFQ being edited — its own lines do not count as coverage. */
+  selfId?: string;
+}): RfqIndentQty | null {
+  const ref = opts.prRef.trim();
+  if (!ref) return null;
+  const indent = opts.indents.find((i) => i.ref === ref || String(i.data.prNo ?? '').trim() === ref);
+  if (!indent) return null;
+  const original = new Map<string, number>();
+  for (const l of linesOf(indent)) original.set(l.boqRef, (original.get(l.boqRef) ?? 0) + l.qty);
+  if (original.size === 0) return null;
+  // Coverage: everything the other active RFQs against the same indent
+  // already ask for. A Closed / Cancelled RFQ released its quantity back to
+  // the indent, so it does not count.
+  const covered = new Map<string, number>();
+  for (const r of opts.rfqs) {
+    if (opts.selfId && r.id === opts.selfId) continue;
+    if (RFQ_INACTIVE_STATUSES.has(String(r.data.status ?? ''))) continue;
+    if (String(r.data.prRef ?? '').trim() !== ref) continue;
+    for (const l of linesOf(r)) {
+      if (original.has(l.boqRef)) covered.set(l.boqRef, (covered.get(l.boqRef) ?? 0) + l.qty);
+    }
+  }
+  const outstanding = new Map<string, number>();
+  for (const [k, v] of original) outstanding.set(k, Math.max(0, v - (covered.get(k) ?? 0)));
+  return { indentRef: ref, prNo: String(indent.data.prNo ?? '').trim() || indent.ref, original, covered, outstanding };
+}
+
+export interface RfqIndentQtyCheck {
+  /** The RFQ lines being saved, qty already resolved to numbers. */
+  lines: Array<{ boqRef: string; qty: number }>;
+  /** The PR / indent reference the RFQ is raised against (may be blank). */
+  prRef: string;
+  /** The live indent register rows. */
+  indents: RecordRow[];
+  /** All RFQ register rows (the caller's already-loaded list). */
+  rfqs: RecordRow[];
+  /** The RFQ being edited: its own lines do not count against itself. */
+  selfId?: string;
+}
+
+/**
+ * Frontend save guard, the mirror of the backend's indent-quantity check:
+ * an error string when any line exceeds the indent's outstanding quantity,
+ * otherwise ''. A blank prRef or an indent without items leaves the RFQ
+ * uncapped (the BOQ balance view still applies).
+ */
+export function checkRfqIndentQty({ lines, prRef, indents, rfqs, selfId }: RfqIndentQtyCheck): string {
+  const iq = computeIndentQty({ indents, rfqs, prRef, selfId });
+  if (!iq) return '';
+  for (const l of lines) {
+    const o = iq.outstanding.get(l.boqRef); // undefined: item not on this indent
+    if (o === undefined) continue;
+    if (l.qty > o + 1e-9) {
+      const c = iq.covered.get(l.boqRef) ?? 0;
+      return `Item ${l.boqRef}: RFQ qty ${qtyf(l.qty)} exceeds the outstanding indent qty of ${qtyf(o)} (indent ${iq.prNo}: original ${qtyf(o + c)}, already ${qtyf(c)} in other active RFQs).`;
+    }
+  }
+  return '';
+}
+
 export function RfqFormBody({
   existing,
   boq,
@@ -54,6 +157,7 @@ export function RfqFormBody({
   sourceNote,
   vendorMasters,
   indents,
+  rfqs,
 }: {
   existing: RecordRow | 'new';
   boq: RecordRow[];
@@ -88,6 +192,10 @@ export function RfqFormBody({
   vendorMasters?: RecordRow[];
   /** List of indent records for the PR / indent reference dropdown. */
   indents?: RecordRow[];
+  /** All RFQ register rows: the form derives the linked indent's
+   *  outstanding quantity from them (the OTHER active RFQs on the same
+   *  indent are the coverage). */
+  rfqs?: RecordRow[];
 }) {
   // Execution lens of the BOQ Indent Desk: rates, est. amounts and the
   // footer value are masked; the Commercial lens (and every screen without
@@ -103,8 +211,61 @@ export function RfqFormBody({
     for (const l of existing !== 'new' ? linesOf(existing) : []) m.set(l.boqRef, l.qty);
     return m;
   })();
-  const balanceOf = (b: RecordRow): number =>
-    lineUnits(b) - (indented.get(b.ref) ?? 0) + (myOwn.get(b.ref) ?? 0);
+  // Linked-indent view: when this RFQ is raised against an indent, the
+  // Balance column is the indent's outstanding quantity — the original
+  // indent qty minus what the other active RFQs on the same indent already
+  // ask for (the RFQ's own lines stay editable up to it). Unlinked RFQs
+  // keep the plain BOQ balance.
+  const indentCapOf = (b: RecordRow): number | null =>
+    indentOut ? indentOut.outstanding.get(b.ref) ?? null : null;
+  const balanceOf = (b: RecordRow): number => {
+    const cap = indentCapOf(b);
+    if (cap !== null) return cap + (myOwn.get(b.ref) ?? 0);
+    return lineUnits(b) - (indented.get(b.ref) ?? 0) + (myOwn.get(b.ref) ?? 0);
+  };
+  /** The indent's original quantity for the linked item, or null when the
+   *  item is not on the linked indent (the Indent qty column shows '—'). */
+  const indentOrigOf = (b: RecordRow): number | null =>
+    indentOut ? indentOut.original.get(b.ref) ?? null : null;
+
+  // Indent vs RFQ quantity tracking: when this form is linked to an indent
+  // (the PR / indent reference), the item table gains its original indent
+  // quantity and the outstanding — original minus what the OTHER active
+  // RFQs on the same indent already ask for. Closing or cancelling one of
+  // those RFQs frees its quantity, so the figures are recomputed from the
+  // live registers on every open; the RFQ quantity is capped at the
+  // outstanding on save (the backend repeats the check on every write).
+  const indentOut = useMemo(
+    () =>
+      prRef.trim()
+        ? computeIndentQty({ indents: indents ?? [], rfqs: rfqs ?? [], prRef, selfId: existing !== 'new' ? existing.id : undefined })
+        : null,
+    [prRef, indents, rfqs, existing],
+  );
+  // The linked indent's headline figures: original quantity, what the other
+  // active RFQs on it already ask for, and the outstanding left for this
+  // one — shown above the item table (requirement 8).
+  const indentTotals = useMemo(() => {
+    if (!indentOut) return null;
+    const sum = (m: Map<string, number>): number => {
+      let s = 0;
+      for (const v of m.values()) s += v;
+      return s;
+    };
+    return { original: sum(indentOut.original), covered: sum(indentOut.covered), outstanding: sum(indentOut.outstanding) };
+  }, [indentOut]);
+
+  // The hard cap per item — the number the save guard (checkRfqIndentQty)
+  // enforces, so the "Max qty" column always matches what will actually pass.
+  // When the form is linked to an indent, an item on that indent is capped at
+  // the indent's outstanding (original minus the other active RFQs); an item
+  // the indent does not carry, and every RFQ not linked to an indent, falls
+  // back to the plain BOQ remaining balance.
+  const maxOf = (b: RecordRow): number => {
+    const cap = indentOut?.outstanding.get(b.ref);
+    if (cap !== undefined) return cap;
+    return lineUnits(b) - (indented.get(b.ref) ?? 0);
+  };
 
   // Type-ahead picking: the filter box doubles as the picker. While it is
   // focused and has text, a dropdown lists the matching BOQ items; picking
@@ -187,10 +348,12 @@ export function RfqFormBody({
   }, [f, shown, lines]);
 
   function pickAdd(b: RecordRow): void {
-    // Default the line to what is still un-indented: the RFQ asks quotes
-    // for the balance. A line with no balance left still adds at 1 so the
-    // operator can say something explicit in the cell.
-    const bal = lineUnits(b) - (indented.get(b.ref) ?? 0) + (myOwn.get(b.ref) ?? 0);
+    // Default the line to what is still outstanding (the balance column):
+    // when the form is linked to an indent that is the indent's remaining
+    // quantity, otherwise what is still un-indented from the BOQ. A line
+    // with nothing left still adds at 1 so the operator can say something
+    // explicit in the cell.
+    const bal = balanceOf(b);
     setLines({ ...lines, [b.ref]: String(bal > 0 ? bal : 1) });
     setPickOpen(false);
   }
@@ -239,7 +402,7 @@ export function RfqFormBody({
               if (!ref) return;
               const b = boq.find((x) => x.ref === ref);
               if (!b) return;
-              const bal = lineUnits(b) - (indented.get(b.ref) ?? 0) + (myOwn.get(b.ref) ?? 0);
+              const bal = balanceOf(b);
               setLines({ ...lines, [b.ref]: String(bal > 0 ? bal : 1) });
               setFilter('');
               setPickOpen(false);
@@ -365,6 +528,18 @@ export function RfqFormBody({
         </label>
         {sourceNote ? (
           <p className="col-span-full m-0 text-[12px]" style={{ color: 'var(--muted)' }}>{sourceNote}</p>
+        ) : null}
+        {indentOut && indentTotals ? (
+          <p className="col-span-full m-0 text-[12px]" style={{ color: 'var(--muted)' }}>
+            <span style={{ color: 'var(--text)' }}>
+              Indent {indentOut.prNo}: original {qtyf(indentTotals.original)}
+            </span>{' '}
+            · {qtyf(indentTotals.covered)} in other active RFQs · outstanding{' '}
+            <span style={{ color: indentTotals.outstanding === 0 ? 'var(--danger)' : 'var(--text)' }}>
+              {qtyf(indentTotals.outstanding)}
+            </span>{' '}
+            left — an item may not be asked for more than its outstanding quantity.
+          </p>
         ) : null}
       </div>
 
@@ -562,7 +737,7 @@ export function RfqFormBody({
         <table className="w-full border-collapse text-[12.5px]">
           <thead style={{ background: 'var(--panel-2)' }}>
             <tr>
-              {['Item no', 'Description', 'Unit', 'BOQ qty', 'Balance', 'RFQ qty'].map((h, i) => (
+              {['Item no', 'Description', 'Unit', 'BOQ qty', 'Balance', 'Max qty', 'RFQ qty'].map((h, i) => (
                 <th
                   key={i}
                   className="px-2 py-1 text-[11px] font-semibold"
@@ -582,7 +757,7 @@ export function RfqFormBody({
           <tbody>
             {shown.length === 0 ? (
               <tr>
-                <td colSpan={6} className="px-3 py-6 text-center" style={{ color: 'var(--muted)' }}>
+                <td colSpan={7} className="px-3 py-6 text-center" style={{ color: 'var(--muted)' }}>
                   {boq.length === 0 ? 'Add BOQ items first.' : 'No items match the filter.'}
                 </td>
               </tr>
@@ -590,8 +765,13 @@ export function RfqFormBody({
               shown.map((b) => {
                 const units = lineUnits(b);
                 const bal = balanceOf(b);
+                const mx = maxOf(b);
                 const v = lines[b.ref] ?? '';
-                const over = units > 0 && Number(v) > bal + 1e-9;
+                // Linked to an indent: the hard cap is the outstanding, so
+                // going past it is flagged. Not linked: the plain balance
+                // (which gives an edited RFQ's own lines back) is the guide,
+                // and an over-balance qty only warns — it still saves.
+                const over = indentOut ? Number(v) > mx + 1e-9 : units > 0 && Number(v) > bal + 1e-9;
                 return (
                   <tr key={b.id}>
                     <td className="num px-2 py-1.5" style={{ border: '1px solid var(--line)', color: 'var(--muted)' }}>{b.ref}</td>
@@ -602,6 +782,12 @@ export function RfqFormBody({
                     </td>
                     <td className="num px-2 py-1.5 text-right" style={{ border: '1px solid var(--line)', color: units > 0 && bal < 0 ? 'var(--danger)' : undefined }}>
                       {units > 0 ? qtyf(bal) : '—'}
+                    </td>
+                    {/* The hard cap: a linked indent shows the outstanding (what
+                        this RFQ may still draw on), otherwise the BOQ balance.
+                        The red cell / save guard both key off this number. */}
+                    <td className="num px-2 py-1.5 text-right" style={{ border: '1px solid var(--line)', color: 'var(--muted)' }}>
+                      {qtyf(mx)}
                     </td>
                     <td className="px-2 py-1.5" style={{ border: '1px solid var(--line)' }}>
                       <input
@@ -625,7 +811,7 @@ export function RfqFormBody({
       </div>
 
       <p className="mt-2 min-h-[16px] text-[12.5px]" style={{ color: err ? 'var(--danger)' : 'var(--muted)' }}>
-        {err || 'Save needs an RFQ number and at least one item with a quantity above zero. Quantities above the balance are shown in red; the RFQ can still go out for what is left.'}
+        {err || 'Save needs an RFQ number and at least one item with a quantity above zero. The Max qty column is the most you can raise per item — against a linked indent it is that indent\u2019s outstanding quantity, so do not exceed it; otherwise the BOQ balance (going over only warns, the RFQ can still go out).'}
       </p>
     </>
   );

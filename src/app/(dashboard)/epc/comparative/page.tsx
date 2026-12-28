@@ -12,7 +12,7 @@ import {
 
 import { RecordForm } from '@/components/RecordForm';
 import { TermsEditor } from '@/components/TermsEditor';
-import { RFQ_DEFAULT_TERMS, RfqFormBody, type RfqSupplierRow, type RfqTermRow } from '@/components/RfqFormBody';
+import { RFQ_DEFAULT_TERMS, RfqFormBody, checkRfqIndentQty, type RfqSupplierRow, type RfqTermRow } from '@/components/RfqFormBody';
 import { BOQ_KEY, IND_KEY, counts, fmtDay, inr, isoDay, linesOf, qtyf } from '@/components/IndentDialog';
 import {
   Button, Chip, DataTable, Notice, PageHead, Panel, type ChipTone,
@@ -840,6 +840,20 @@ export default function EpcComparativePage() {
     }
     const stored = rfqForm !== 'new' && rfqForm ? linesOf(rfqForm) : [];
     const carried = stored.filter((c) => !(c.boqRef in fLines));
+    // Indent cap: the lines saved with the RFQ (table cells + carried lines)
+    // may not exceed the linked indent's outstanding quantity. The backend
+    // repeats the check on every save.
+    const capErr = checkRfqIndentQty({
+      lines: [...outLines, ...carried],
+      prRef: fPrRef,
+      indents,
+      rfqs,
+      selfId: rfqForm !== 'new' && rfqForm ? rfqForm.id : undefined,
+    });
+    if (capErr) {
+      setFormErr(capErr);
+      return;
+    }
     const supOut = supList.map((s) => ({ s: s.name.trim(), contact: s.contact, phone: s.phone, email: s.email })).filter((x) => x.s);
     const termsOut = Object.entries(termRows)
       .map(([s, t]) => ({ s, pay: t.pay, days: t.days, valid: t.valid, gst: t.gst, freight: t.freight }))
@@ -1461,6 +1475,7 @@ export default function EpcComparativePage() {
           {tab === 'rfq' ? (
             <RfqTab
               rfqs={rfqs}
+              indents={indents}
               selId={selId}
               onSelect={(id) => selectRfq(id)}
               quotes={quotes}
@@ -2144,6 +2159,8 @@ function CommView({ p }: { p: CstTabProps }) {
 
 interface RfqTabProps {
   rfqs: RecordRow[];
+  /** BOQ indent rows: the form's linked-indent quantities are derived from them. */
+  indents: RecordRow[];
   selId: string;
   onSelect: (id: string) => void;
   quotes: RecordRow[];
@@ -2274,6 +2291,8 @@ function RfqTab(p: RfqTabProps) {
               rfqTerms={p.rfqTerms} setRfqTerms={p.setRfqTerms}
               sourceNote={p.prRef ? `Source: indent ${p.prRef}` : 'Source: BOQ balances'}
               vendorMasters={p.vendorMasters}
+              indents={p.indents}
+              rfqs={p.rfqs}
             />
             <div className="mt-4 flex justify-end gap-2">
               <Button variant="small" onClick={p.onCloseForm}>Cancel</Button>

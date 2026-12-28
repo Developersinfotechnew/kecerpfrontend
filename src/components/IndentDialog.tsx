@@ -40,6 +40,100 @@ export type IndLine = IndentLine;
 /** Rejected indents do not count: they were withdrawn, so the balance comes back. */
 export const counts = (p: RecordRow): boolean => String(p.data.status ?? '') !== 'Rejected';
 
+/**
+ * Indent-quantity vs RFQ-quantity tracking.
+ *
+ * An RFQ raised against an indent (its `prRef` links the indent) draws on the
+ * indent's remaining quantity. Several RFQs may be raised against the same
+ * indent until its quantity is fully covered; the total still available for a
+ * given item is the indent's original quantity minus what the OTHER active RFQs
+ * on that indent already ask for.
+ *
+ *   Outstanding = Original Indent Qty − Total Active RFQ Qty
+ *
+ * The figures are derived live from the two registers (boq_indents and
+ * rfq_registers), never stored: creating an RFQ lowers what is left, and
+ * cancelling one (status `Closed`, the register's terminal/cancel word) or
+ * reducing its quantity frees that quantity back to the indent automatically.
+ */
+export interface IndentOutstanding {
+  /** The linked indent row, or null when prRef links to no live indent. */
+  indent: RecordRow | null;
+  /** Original indent quantity, per BOQ item (`boqRef` → qty). */
+  original: Record<string, number>;
+  /** Quantity already claimed by the other active RFQs on this indent. */
+  covered: Record<string, number>;
+  /** max(0, original − covered) per item — what a new RFQ may still draw on. */
+  outstanding: Record<string, number>;
+}
+
+/**
+ * A closed RFQ has been settled (or cancelled): its quantity is released back
+ * to the indent pool, so it no longer counts toward the covered total. Every
+ * other status — including the committed `Awarded` / `PO placed` words — is a
+ * live claim on the indent and counts.
+ */
+export const isRfqActive = (status: unknown): boolean => String(status ?? '') !== 'Closed';
+
+/**
+ * Compute, for one indent (by its `prRef` — its register ref or PR no), the
+ * original per-item indent quantity, how much the other active RFQs already
+ * cover, and the outstanding balance. `selfId` is the RFQ being edited, whose
+ * own lines are excluded so the operator can keep or reduce them freely.
+ *
+ * Returns null when there is no prRef or it does not link to a live indent —
+ * in that case there is nothing to cap against and the plain BOQ balance
+ * applies as before.
+ */
+export function computeIndentOutstanding(
+  prRef: string,
+  indents: RecordRow[],
+  rfqs: RecordRow[],
+  selfId?: string,
+): IndentOutstanding | null {
+  const ref = String(prRef ?? '').trim();
+  if (!ref) return null;
+  // prRef is stored as the indent's register ref (the form's dropdown value);
+  // older or hand-entered rows may hold the PR no instead — match either.
+  const indent =
+    indents.find((i) => i.ref === ref) ??
+    indents.find((i) => String(i.data.prNo ?? '').trim() === ref) ??
+    null;
+  if (!indent) return null;
+
+  const original: Record<string, number> = {};
+  for (const l of linesOf(indent)) original[l.boqRef] = (original[l.boqRef] ?? 0) + l.qty;
+
+  const covered: Record<string, number> = {};
+  for (const r of rfqs) {
+    if (selfId && r.id === selfId) continue; // an edit gives its own lines back
+    if (!isRfqActive(r.data.status)) continue; // closed / cancelled releases its qty
+    if (String(r.data.prRef ?? '').trim() !== ref) continue; // only this indent
+    for (const l of linesOf(r)) covered[l.boqRef] = (covered[l.boqRef] ?? 0) + l.qty;
+  }
+
+  const outstanding: Record<string, number> = {};
+  for (const k of Object.keys(original)) outstanding[k] = Math.max(0, (original[k] ?? 0) - (covered[k] ?? 0));
+
+  return { indent, original, covered, outstanding };
+}
+
+/**
+ * A line of a candidate RFQ is over the indent's outstanding when the item
+ * belongs to that indent and the RFQ asks for more than the remaining balance.
+ * Items the indent does not carry are not capped (no outstanding to cap to).
+ */
+export function indentCapExceeded(
+  o: IndentOutstanding | null,
+  boqRef: string,
+  qty: number,
+): number | null {
+  if (!o) return null;
+  const cap = o.outstanding[boqRef];
+  if (cap === undefined) return null;
+  return qty > cap + 1e-9 ? cap : null;
+}
+
 /** The stored `lines` table, coerced to a safe shape. */
 export function linesOf(row: RecordRow): IndentLine[] {
   const raw = row.data.lines;

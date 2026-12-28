@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
 
-import { RFQ_DEFAULT_TERMS, RfqFormBody, type RfqSupplierRow, type RfqTermRow } from '@/components/RfqFormBody';
+import { RFQ_DEFAULT_TERMS, RfqFormBody, checkRfqIndentQty, computeIndentQty, type RfqSupplierRow, type RfqTermRow } from '@/components/RfqFormBody';
 import {
   Button, Chip, DataTable, Grid, KpiGrid, Notice, PageHead, Panel,
 } from '@/components/ui';
@@ -90,7 +90,7 @@ interface QuoteGroup {
 /* ------------------------------------------------------------------ */
 
 export default function EpcRfqPage() {
-  const [tab, setTab] = useState<'create' | 'quote' | 'compare'>('create');
+  const [tab, setTab] = useState<'create' | 'quote' | 'compare' | 'coverage'>('create');
   const [rfqType, setRfqType] = useState<RecordType | null>(null);
   const [quoteType, setQuoteType] = useState<RecordType | null>(null);
   const [rfqs, setRfqs] = useState<RecordRow[]>([]);
@@ -308,6 +308,21 @@ export default function EpcRfqPage() {
     // Stored lines with no cell in the table carry forward untouched.
     const stored = rfqForm !== 'new' && rfqForm ? linesOf(rfqForm) : [];
     const carried = stored.filter((c) => !(c.boqRef in rfqLines));
+    // Indent cap: every line saved with the RFQ — the table cells plus the
+    // carried lines — may not exceed the linked indent's outstanding
+    // quantity (original minus the other active RFQs). The backend repeats
+    // this check on every save, so a direct API call cannot over-commit it.
+    const capErr = checkRfqIndentQty({
+      lines: [...outLines, ...carried],
+      prRef: rfqPrRef,
+      indents,
+      rfqs,
+      selfId: rfqForm !== 'new' && rfqForm ? rfqForm.id : undefined,
+    });
+    if (capErr) {
+      setRfqErr(capErr);
+      return;
+    }
     // Invited suppliers and their quote terms — the comparative statement
     // builds its grids from these rows.
     const supOut = rfqSupList.map((s) => ({ s: s.name.trim(), contact: s.contact, phone: s.phone, email: s.email })).filter((x) => x.s);
@@ -733,6 +748,62 @@ export default function EpcRfqPage() {
     return refs.size;
   }, [quotes]);
 
+  /* Indent coverage: one panel per live indent — its items, the original
+     quantity, what the active RFQs against it already ask for, and the
+     outstanding left. The same math as the save guard (computeIndentQty),
+     so the tab never disagrees with the cap. Closed / cancelled RFQs
+     release their quantity, so cancelling one frees it here without any
+     stored number. */
+  const indentCoverage = useMemo(() => {
+    interface ItemRow {
+      boqRef: string;
+      desc: string;
+      original: number;
+      covered: number;
+      outstanding: number;
+      activeRfqs: Array<{ label: string; qty: number }>;
+    }
+    interface Group {
+      indentRef: string;
+      prNo: string;
+      totalOriginal: number;
+      totalOutstanding: number;
+      items: ItemRow[];
+    }
+    const descOf = new Map(boq.map((b) => [b.ref, String(b.data.description ?? '')]));
+    const out: Group[] = [];
+    for (const p of indents) {
+      if (!counts(p)) continue; // rejected indents are withdrawn, like the balance map
+      const iq = computeIndentQty({ indents, rfqs, prRef: p.ref });
+      if (!iq) continue; // the indent carries no items
+      // The live RFQs claiming this indent's quantity, per item.
+      const activeRfqs = rfqs
+        .filter((r) => String(r.data.prRef ?? '').trim() === p.ref && !['Closed', 'Cancelled'].includes(String(r.data.status ?? '')))
+        .map((r) => ({ label: String(r.data.item ?? r.ref), lines: linesOf(r) }));
+      const items: ItemRow[] = [];
+      let totalOriginal = 0;
+      let totalOutstanding = 0;
+      for (const [boqRef, original] of [...iq.original.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+        const covered = iq.covered.get(boqRef) ?? 0;
+        const outstanding = iq.outstanding.get(boqRef) ?? 0;
+        totalOriginal += original;
+        totalOutstanding += outstanding;
+        items.push({
+          boqRef,
+          desc: descOf.get(boqRef) ?? '',
+          original,
+          covered,
+          outstanding,
+          activeRfqs: activeRfqs
+            .map((x) => ({ label: x.label, qty: x.lines.find((l) => l.boqRef === boqRef)?.qty ?? 0 }))
+            .filter((x) => x.qty > 0),
+        });
+      }
+      out.push({ indentRef: p.ref, prNo: iq.prNo, totalOriginal, totalOutstanding, items });
+    }
+    return out;
+  }, [boq, indents, rfqs]);
+
   /* ------------------------------------------------------------------ */
   /*  Render                                                             */
   /* ------------------------------------------------------------------ */
@@ -766,6 +837,7 @@ export default function EpcRfqPage() {
                 ['create', 'Create RFQ'],
                 ['quote', 'Enter Quotations'],
                 ['compare', 'Compare and Award'],
+                ['coverage', 'Indent Coverage'],
               ] as const
             ).map(([k, label]) => (
               <button
@@ -966,6 +1038,59 @@ export default function EpcRfqPage() {
             </div>
           ) : null}
 
+          {/* Indent Coverage tab */}
+          {tab === 'coverage' ? (
+            <div className="mt-4 space-y-4">
+              {indentCoverage.length === 0 ? (
+                <Panel title="Indent coverage">
+                  <p className="m-0 text-[13px]" style={{ color: 'var(--muted)' }}>
+                    No indents with items yet. Raise an indent on the BOQ Indent Desk and its
+                    quantity-versus-RFQ tracking will appear here.
+                  </p>
+                </Panel>
+              ) : (
+                indentCoverage.map((g) => (
+                  <Panel
+                    key={g.indentRef}
+                    title={`${g.prNo} — Indent ${g.indentRef}`}
+                    sub={`original ${qtyf(g.totalOriginal)} · outstanding ${qtyf(g.totalOutstanding)}`}
+                    bodyless
+                  >
+                    <div className="overflow-x-auto p-3">
+                      <DataTable
+                        columns={[
+                          { key: 'boq', label: 'Item' },
+                          { key: 'desc', label: 'Description' },
+                          { key: 'orig', label: 'Indent qty', align: 'right' },
+                          { key: 'cov', label: 'In active RFQs', align: 'right' },
+                          { key: 'out', label: 'Outstanding', align: 'right' },
+                          { key: 'rfqs', label: 'Covering RFQs' },
+                        ]}
+                        rows={g.items.map((it) => [
+                          <span key="boq" className="num text-[12px]" style={{ color: 'var(--muted)' }}>{it.boqRef}</span>,
+                          <span key="desc" className="block max-w-[260px] truncate" title={it.desc || undefined}>
+                            {it.desc || '—'}
+                          </span>,
+                          <span key="orig" className="num">{qtyf(it.original)}</span>,
+                          <span key="cov" className="num">{qtyf(it.covered)}</span>,
+                          <span key="out" className="num font-medium" style={{ color: it.outstanding === 0 ? 'var(--danger)' : 'var(--text)' }}>
+                            {qtyf(it.outstanding)}
+                          </span>,
+                          <span key="rfqs" className="block max-w-[220px] truncate text-[12px]" style={{ color: 'var(--muted)' }} title={it.activeRfqs.map((x) => `${x.label} (${qtyf(x.qty)})`).join(', ') || undefined}>
+                            {it.activeRfqs.length > 0
+                              ? it.activeRfqs.map((x) => `${x.label} · ${qtyf(x.qty)}`).join(', ')
+                              : '—'}
+                          </span>,
+                        ])}
+                        empty="No items on this indent."
+                      />
+                    </div>
+                  </Panel>
+                ))
+              )}
+            </div>
+          ) : null}
+
           {/* RFQ editor modal */}
           {rfqForm && rfqType ? (
             <div className="fixed inset-0 z-50 grid place-items-center p-4" style={{ background: 'rgba(15, 23, 41, 0.45)' }} role="dialog" aria-modal="true">
@@ -992,6 +1117,7 @@ export default function EpcRfqPage() {
                     rfqTerms={rfqTerms} setRfqTerms={setRfqTerms}
                     sourceNote={rfqPrRef ? `Source: indent ${rfqPrRef}` : 'Source: BOQ balances'}
                     indents={indents}
+                    rfqs={rfqs}
                     vendorMasters={vendorMasters}
                     suppliers={rfqSupList} setSuppliers={setRfqSupList}
                     terms={rfqTermRows} setTerms={setRfqTermRows}
