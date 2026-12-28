@@ -251,9 +251,12 @@ function TableBlock({ field, rows }: { field: RecordField; rows: Array<Record<st
                           const legacy = ['subTask', 'subTaskL2', 'subTaskL3', 'subTaskL4', 'activity']
                             .map((k) => String(r[k] ?? '').trim())
                             .filter((s2) => s2 !== '');
-                          const names = Array.isArray(v)
-                            ? ((v as unknown[]).map((x) => String(x ?? '').trim()).filter((x) => x !== ''), ...legacy)
-                            : legacy;
+                          const names = [
+                            ...(Array.isArray(v)
+                              ? (v as unknown[]).map((x) => String(x ?? '').trim()).filter((x) => x !== '')
+                              : []),
+                            ...legacy,
+                          ];
                           const uniq = [...new Set(names)];
                           return uniq.length > 0 ? <span>{uniq.join(' · ')}</span> : <Muted>—</Muted>;
                         })()
