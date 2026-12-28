@@ -54,14 +54,6 @@ export default function EpcDsrPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [scopeName]);
 
-  // Raise-requirement tab (client): one DSR row raises the purchase
-  // requirement it is linked to. The PR form opens pre-filled with the
-  // report's project, its activity as the item, and the DSR's ref as the
-  // back-reference.
-  const [prType, setPrType] = useState<RecordType | null>(null);
-  const [prOpen, setPrOpen] = useState(false);
-  const [prPrefill, setPrPrefill] = useState<{ item: string; dsrRef: string; project: string | null } | null>(null);
-
   const { isApproved, hasChain, inApproval, openDetail, detail, setDetail, detailBusy } =
     useRowApprovals(DSR_KEY, rows);
 
@@ -69,13 +61,11 @@ export default function EpcDsrPage() {
     setLoading(true);
     setError(null);
     try {
-      const [typeRes, page, prRes] = await Promise.all([
+      const [typeRes, page] = await Promise.all([
         records.type(DSR_KEY),
         records.list(DSR_KEY, projectId ? { projectId, limit: 300 } : { limit: 300 }),
-        records.type('purchase_requirements').catch(() => null),
       ]);
       setType(typeRes);
-      setPrType(prRes);
       setRows(page.items);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not load DSR');
@@ -207,31 +197,19 @@ export default function EpcDsrPage() {
       const approved = isApproved(r.ref);
       const chain = hasChain(r.ref);
       // Fixed equal width, no-wrap, centred — one line, whichever subset a
-      // row shows. w-[120px] is just wide enough for "Raise requirement"
-      // (the longest label) with no slack, so all three buttons stay
-      // compact; the shorter ones pad out to match, not grow.
+      // row shows. w-[120px] keeps Edit / Details on a single compact row;
+      // the shorter label pads out to match, not grow.
       const cls = 'small whitespace-nowrap w-[120px] justify-center';
       // Same row rule the other registers follow: while the chain is in
       // flight, or once it approves, the row shows Details — the submit
       // already sent the report into approval, and a settled report is a
       // fact to read, not to change.
       cells.push(
-        <span key="actions" className="flex flex-nowrap items-center justify-end gap-1.5" style={{ minWidth: 270 }}>
+        <span key="actions" className="flex flex-nowrap items-center justify-end gap-1.5">
           {!approved && !inApproval(r.ref) ? <Button variant="primary" className={cls} onClick={() => { setEditing(r); setFormOpen(true); }}>Edit</Button> : null}
           {approved || chain || inApproval(r.ref) ? (
             <Button variant="primary" className={cls} disabled={detailBusy} onClick={() => void openDetail(r.ref)}>Details</Button>
           ) : null}
-          <Button
-            variant="small"
-            className={cls}
-            disabled={!prType}
-            onClick={() => {
-              setPrPrefill({ item: String(r.data.item ?? '').trim(), dsrRef: r.ref, project: r.projectId });
-              setPrOpen(true);
-            }}
-          >
-            Raise requirement
-          </Button>
         </span>,
       );
       return cells;
@@ -294,22 +272,6 @@ export default function EpcDsrPage() {
             }
             setFormOpen(false);
             setEditing(null);
-            void load();
-          }}
-        />
-      ) : null}
-
-      {prOpen && prType && prPrefill ? (
-        <RecordForm
-          type={prType}
-          record={null}
-          initialValues={{ item: prPrefill.item, dsrRef: prPrefill.dsrRef, raisedBy: 'Site DSR' }}
-          initialProjectId={prPrefill.project ?? undefined}
-          onCancel={() => { setPrOpen(false); setPrPrefill(null); }}
-          onSubmit={async (body) => {
-            await records.create('purchase_requirements', body);
-            setPrOpen(false);
-            setPrPrefill(null);
             void load();
           }}
         />
