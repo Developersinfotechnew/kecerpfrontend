@@ -95,12 +95,14 @@ export default function EpcDsrPage() {
     if (Array.isArray(r.data.planTasks)) {
       for (const row of r.data.planTasks as Array<Record<string, unknown>>) {
         const task = String(row.task ?? row.mainTask ?? '').trim();
-        const sub = String(row.subTask ?? '').trim();
-        const act = String(row.activity ?? '').trim();
+        // New rows keep the on-demand sub-task list on `subTasks`; older rows
+        // still carry the legacy level keys — read whichever is present.
+        const subs = Array.isArray(row.subTasks)
+          ? (row.subTasks as unknown[]).map((s) => String(s ?? '').trim()).filter((s) => s !== '')
+          : [row.subTask, row.subTaskL2, row.subTaskL3, row.subTaskL4, row.activity].map((s) => String(s ?? '').trim()).filter((s) => s !== '');
         const pct = String(row.percentComplete ?? '').trim();
-        const files: string[] = Array.isArray(row.files) ? row.files.filter((f) => typeof f === 'string') : [];
-        const taskStr = [task, sub ? `${task ? '·' : ''}${sub}` : '', act ? `${sub ? '·' : ''}${act}` : ''].filter((s) => s !== '').join('');
-        const parts = [taskStr, pct ? `${pct}%` : '', files.length ? `${files.length} file${files.length > 1 ? 's' : ''}` : ''].filter((s) => s !== '');
+        const taskStr = [task, ...subs.map((s, i) => (i === 0 ? `${task ? '·' : ''}${s}` : s))].filter((s) => s !== '').join('');
+        const parts = [taskStr, pct ? `${pct}%` : ''].filter((s) => s !== '');
         lines.push(parts.join(' ') || '—');
       }
     }
@@ -126,7 +128,7 @@ export default function EpcDsrPage() {
     if (!filter.trim()) return rows;
     const q = filter.trim().toLowerCase();
     return rows.filter((r) =>
-      [r.ref, r.data.activity, r.data.item, r.data.status, ...(Array.isArray(r.data.planTasks) ? r.data.planTasks.flatMap((pt) => [String(pt.task ?? ''), String(pt.subTask ?? ''), String(pt.activity ?? '')]).filter((s) => s !== '') as string[] : [])]
+      [r.ref, r.data.activity, r.data.item, r.data.status, ...(Array.isArray(r.data.planTasks) ? r.data.planTasks.flatMap((pt) => [String(pt.task ?? ''), String(pt.subTask ?? ''), String(pt.activity ?? ''), ...(Array.isArray(pt.subTasks) ? (pt.subTasks as unknown[]).map((s) => String(s ?? '').trim()) : [])]).filter((s) => s !== '') as string[] : [])]
         .map((v) => String(v ?? '').toLowerCase())
         .some((v) => v.includes(q)),
     );
@@ -170,9 +172,12 @@ export default function EpcDsrPage() {
                 <table style={{ borderCollapse: 'collapse', width: 'fit-content' }}>
                   <tbody>
                     {show.map((row, i) => {
-                      const main = String(row.mainTask ?? '').trim();
-                      const sub = String(row.subTask ?? '').trim();
-                      const act = String(row.activity ?? '').trim();
+                      const main = String(row.mainTask ?? row.task ?? '').trim();
+                      // New rows: the on-demand sub-task list; older rows:
+                      // their legacy level keys.
+                      const subs = Array.isArray(row.subTasks)
+                        ? (row.subTasks as unknown[]).map((s) => String(s ?? '').trim()).filter((s) => s !== '')
+                        : [row.subTask, row.subTaskL2, row.subTaskL3, row.subTaskL4, row.activity].map((s) => String(s ?? '').trim()).filter((s) => s !== '');
                       const est = String(row.qtyEstimated ?? '').trim();
                       const actQty = String(row.qtyActual ?? '').trim();
                       const qty = [est, actQty].filter((s) => s !== '').join(' → ');
@@ -180,8 +185,7 @@ export default function EpcDsrPage() {
                       return (
                         <tr key={i} style={{ color: 'var(--text)' }}>
                           <td style={{ padding: '1px 8px 1px 0', whiteSpace: 'nowrap' }}>{main || '—'}</td>
-                          <td style={{ padding: '1px 8px 1px 0', whiteSpace: 'nowrap' }}>{sub || '—'}</td>
-                          <td style={{ padding: '1px 8px 1px 0', whiteSpace: 'nowrap' }}>{act || '—'}</td>
+                          <td style={{ padding: '1px 8px 1px 0', whiteSpace: 'nowrap' }}>{subs.length > 0 ? subs.join(' · ') : '—'}</td>
                           <td style={{ padding: '1px 8px 1px 0', whiteSpace: 'nowrap' }}>{qty || '—'}</td>
                           <td style={{ padding: '1px 0', whiteSpace: 'nowrap' }}>{pct !== '' ? `${pct}%` : '—'}</td>
                         </tr>

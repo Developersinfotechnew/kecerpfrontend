@@ -149,7 +149,7 @@ export interface RecordField {
   tableColumnSpecs?: Array<{
     key: string;
     label?: string;
-    type: 'text' | 'select' | 'number' | 'percent' | 'file' | 'files';
+    type: 'text' | 'select' | 'number' | 'percent' | 'file' | 'files' | 'subtasks';
     optionsFrom?: string;
     optionsFromScope?: string;
     level?: 'root' | 'child' | 'grandchild';

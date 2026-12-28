@@ -243,6 +243,20 @@ function TableBlock({ field, rows }: { field: RecordField; rows: Array<Record<st
                     <span className="min-w-0 break-words">
                       {s.type === 'files' ? (
                         <DocLinks docs={docs} />
+                      ) : s.type === 'subtasks' ? (
+                        (() => {
+                          // New rows: the on-demand sub-task list. Older rows
+                          // keep their legacy level keys — read both so an
+                          // existing DSR's sub tasks still show here.
+                          const legacy = ['subTask', 'subTaskL2', 'subTaskL3', 'subTaskL4', 'activity']
+                            .map((k) => String(r[k] ?? '').trim())
+                            .filter((s2) => s2 !== '');
+                          const names = Array.isArray(v)
+                            ? ((v as unknown[]).map((x) => String(x ?? '').trim()).filter((x) => x !== ''), ...legacy)
+                            : legacy;
+                          const uniq = [...new Set(names)];
+                          return uniq.length > 0 ? <span>{uniq.join(' · ')}</span> : <Muted>—</Muted>;
+                        })()
                       ) : isEmptyValue(v) ? (
                         <Muted>—</Muted>
                       ) : (

@@ -239,7 +239,12 @@ export function ApprovalDetailsModal({
                               if (!row || typeof row !== 'object') return <div key={ri}>{String(row)}</div>;
                               const r = row as Record<string, unknown>;
                               const main = String(r.mainTask ?? r.task ?? r.activity ?? '').trim();
-                              const sub = String(r.subTask ?? '').trim();
+                              // New rows carry the on-demand sub-task list; older
+                              // rows keep the legacy level keys — read whichever.
+                              const subs = Array.isArray(r.subTasks)
+                                ? (r.subTasks as unknown[]).map((s) => String(s ?? '').trim()).filter((s) => s !== '')
+                                : [String(r.subTask ?? '').trim(), String(r.activity ?? '').trim()].filter((s) => s !== '');
+                              const sub = subs.join(' · ');
                               const pct = String(r.percentComplete ?? r.qtyDone ?? '').trim();
                               const parts = [main, sub ? `${main ? ' · ' : ''}${sub}` : '', pct ? `${pct}%` : ''].filter((s) => s !== '');
                               const fileKeys = ['filesTask','filesSubTask','filesSubTaskL2','filesSubTaskL3','filesSubTaskL4','files'];

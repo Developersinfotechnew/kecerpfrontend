@@ -894,10 +894,19 @@ function TableInput({
 
   function setCell(rowIdx: number, col: string, cell: unknown): void {
     const next = value.map((r, i) => (i === rowIdx ? { ...r, [col]: cell } : r));
+    // Normalizing a legacy row: the first write to the sub-task column
+    // retires the per-level keys so a row never carries both shapes.
+    if ((specs ?? []).some((s) => s.key === col && s.type === 'subtasks')) {
+      const cleared = { ...next[rowIdx] };
+      for (const k of SUBTASK_LEGACY_KEYS) if (k in cleared) delete cleared[k];
+      next[rowIdx] = cleared;
+    }
     // Build full descendant map: for every column, which columns depend on it transitively?
     const childrenOf = new Map<string, string[]>();
     for (const s of specs ?? []) {
-      if (s.type === 'select' && s.optionsFrom === 'planner' && s.parentCell) {
+      // A planner select, and an on-demand sub-task list whose options follow
+      // the picked parent, both break when their parent cell changes.
+      if (((s.type === 'select' && s.optionsFrom === 'planner') || s.type === 'subtasks') && s.parentCell) {
         if (!childrenOf.has(s.parentCell)) childrenOf.set(s.parentCell, []);
         childrenOf.get(s.parentCell)!.push(s.key);
       }
@@ -1008,7 +1017,12 @@ function TableInput({
 
 const TASK_CELL_CLASS = 'w-full rounded px-2 py-1.5 text-[12.5px]';
 
-function SpecRowCard({ index, row, columns, specs, planner, onCell, onRemove, onInjectTask, onSetAddName, addBusy, uploading, uploadService: _uploadService, uploadPermission, fieldKey, uploadingRowFile, onFilePick, rowLabel = 'Task', showPlannerHint = false }: { index: number; row: Record<string, unknown>; columns: string[]; specs: NonNullable<RecordField['tableColumnSpecs']>; planner?: PlannerOptions; onCell: (col: string, v: string) => void; onRemove: () => void; onInjectTask?: (parentName: string | null, name: string) => Promise<string>; onSetAddName: (v: string) => void; addBusy: boolean; uploading?: boolean; uploadService: typeof uploadService; uploadPermission: string; fieldKey: string; uploadingRowFile: string | null; onFilePick?: (fieldKey: string, rowIdx: number, colKey: string, files: File[]) => void; rowLabel?: string; showPlannerHint?: boolean; }) {
+/* DSR plan-tasks: older rows store sub tasks on these level keys; new rows
+   use the `subTasks` array. Writers normalize — clearing these on the first
+   `subTasks` write so readers see one shape, not both. */
+const SUBTASK_LEGACY_KEYS = ['subTask', 'subTaskL2', 'subTaskL3', 'subTaskL4', 'activity'];
+
+function SpecRowCard({ index, row, columns, specs, planner, onCell, onRemove, onInjectTask, onSetAddName, addBusy, uploading, uploadService: _uploadService, uploadPermission, fieldKey, uploadingRowFile, onFilePick, rowLabel = 'Task', showPlannerHint = false }: { index: number; row: Record<string, unknown>; columns: string[]; specs: NonNullable<RecordField['tableColumnSpecs']>; planner?: PlannerOptions; onCell: (col: string, v: unknown) => void; onRemove: () => void; onInjectTask?: (parentName: string | null, name: string) => Promise<string>; onSetAddName: (v: string) => void; addBusy: boolean; uploading?: boolean; uploadService: typeof uploadService; uploadPermission: string; fieldKey: string; uploadingRowFile: string | null; onFilePick?: (fieldKey: string, rowIdx: number, colKey: string, files: File[]) => void; rowLabel?: string; showPlannerHint?: boolean; }) {
   const specByKey = new Map(specs.map((s) => [s.key, s]));
   const cellVal = (c: string): string => row[c] === undefined || row[c] === null ? '' : String(row[c]);
   const selectCols = columns.filter((c) => specByKey.get(c)?.type === 'select');
@@ -1029,7 +1043,6 @@ function SpecRowCard({ index, row, columns, specs, planner, onCell, onRemove, on
     }
     // No parent column: the root phases are the top-level tasks.
     const unique = [...new Set(planner.roots), 'Others'];
-    console.log('[DSRDBG] taskOptions NO_PARENT roots=' + planner.roots.length + ' result=' + JSON.stringify(unique.slice(0, 5)));
     return unique;
   }
 
@@ -1038,6 +1051,148 @@ function SpecRowCard({ index, row, columns, specs, planner, onCell, onRemove, on
   for (let i = 0; i < columns.length - 1; i++) {
     const next = columns[i + 1];
     if (next.startsWith('files') && isFileCol.has(next)) fileMap.set(columns[i], next);
+  }
+
+  /* On-demand sub-task list (a `subtasks` column, the DSR plan-tasks shape):
+     one picker per level — the first under the row's task, each next under
+     the previous level — so a task that has no sub tasks shows nothing but
+     the "Add sub task" button. New rows store the picked names on `subTasks`;
+     older rows keep their legacy level keys, which read back as the list so
+     they stay visible and editable. */
+  function subTaskList(row: Record<string, unknown>, key: string): string[] {
+    const raw = row[key];
+    if (Array.isArray(raw)) {
+      // A '' entry is a just-added slot with nothing picked yet; it renders
+      // as a picker row and must survive the read-back.
+      return raw.map((x) => String(x ?? '').trim());
+    }
+    if (raw !== undefined && raw !== null && raw !== '') return [String(raw)];
+    return SUBTASK_LEGACY_KEYS.map((k) => String(row[k] ?? '').trim()).filter((s) => s !== '');
+  }
+  function subTaskOptions(parentName: string): string[] {
+    if (!planner || !parentName) return [];
+    const kids = plannerChildrenFor(planner, parentName);
+    // No children in the plan for this task — allow adding a custom entry.
+    return kids && kids.length > 0 ? [...kids, 'Others'] : ['Others'];
+  }
+  function subTaskBlock(key: string, spec: NonNullable<RecordField['tableColumnSpecs']>[number]): ReactElement {
+    const taskKey = spec.parentCell || '';
+    const taskVal = taskKey ? cellVal(taskKey).trim() : '';
+    const list = subTaskList(row, key);
+    const setList = (next: string[]) => onCell(key, next);
+    const entryParent = (i: number): string =>
+      i === 0 ? taskVal : list[i - 1] !== 'Others' ? list[i - 1] : '';
+    const commitEntry = async (i: number, text: string): Promise<void> => {
+      const next = [...list];
+      const clean = text.trim();
+      if (clean !== 'Others') {
+        next[i] = clean;
+        setList(next);
+        return;
+      }
+      // 'Others' sentinel: inject the typed name under its level, then store
+      // the resolved plan name (the typed name when the inject fails).
+      const parentName = entryParent(i);
+      if (!clean || !onInjectTask || !parentName) {
+        next[i] = '';
+        setList(next);
+        return;
+      }
+      try {
+        next[i] = await onInjectTask(parentName, clean);
+      } catch {
+        next[i] = clean;
+      }
+      setList(next);
+    };
+    const attachedFile = fileMap.get(key);
+    return (
+      <div>
+        <span className="mb-0.5 block text-[11px] font-medium" style={{ color: 'var(--muted)' }}>
+          {spec.label ?? key}{list.length > 0 ? ` (${list.length})` : ''}
+        </span>
+        <div className="flex flex-col gap-1.5">
+          {list.map((name, i) => {
+            const parent = entryParent(i);
+            const adding = name === 'Others';
+            return (
+              <div key={i} style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <span className="num text-[10.5px]" style={{ color: 'var(--faint)' }}>{i + 1}.</span>
+                {adding ? (
+                  <input
+                    autoFocus
+                    placeholder={`Add sub task under ${parent || 'the task'}...`}
+                    className={TASK_CELL_CLASS}
+                    style={{ flex: 1, border: '1px solid var(--accent)', background: '#fff' }}
+                    onBlur={(e) => void commitEntry(i, e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
+                    }}
+                  />
+                ) : parent ? (
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <WidthSelect
+                      value={name}
+                      onChange={(v) => {
+                        const next = [...list];
+                        next[i] = v;
+                        setList(next);
+                      }}
+                      options={subTaskOptions(parent)}
+                      placeholder={`Pick under ${parent}...`}
+                    />
+                  </div>
+                ) : (
+                  <span className={TASK_CELL_CLASS} style={{ flex: 1, border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--faint)' }}>
+                    {name || '—'} · pick the {spec.parentCell || 'task'} first
+                  </span>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setList(list.filter((_, j) => j !== i))}
+                  className="text-[14px] leading-none"
+                  style={{ color: 'var(--muted)', background: 'none', border: 'none', cursor: 'pointer', flexShrink: 0 }}
+                  aria-label={`Remove sub task ${i + 1}`}
+                >
+                  ×
+                </button>
+              </div>
+            );
+          })}
+          <button
+            type="button"
+            onClick={() => {
+              // An empty slot is a just-added picker; don't stack another
+              // on top of it — the user picks from the open one instead.
+              if (list.length > 0 && list[list.length - 1] === '') return;
+              setList([...list, '']);
+            }}
+            className="self-start rounded px-2 py-1 text-[11.5px] font-medium"
+            style={{ border: '1px dashed var(--line)', background: 'var(--panel-2)', color: 'var(--ink)' }}
+          >
+            + Add sub task
+          </button>
+        </div>
+        {attachedFile ? (() => {
+          const fc = specByKey.get(attachedFile)!;
+          const current = row[attachedFile] as Array<{ url?: string; name?: string }> | undefined;
+          const savedFiles = Array.isArray(current) ? current : current ? [current] : [];
+          const isUploading = uploadingRowFile === `${index - 1}|${attachedFile}`;
+          return (
+            <div style={{ marginTop: 6 }}>
+              <span className="mb-0.5 flex items-center gap-1 text-[10.5px] font-medium" style={{ color: 'var(--muted)' }}>{fc.label ?? attachedFile.replace(/([A-Z])/g, ' $1').toLowerCase()}</span>
+              <RowFileCard
+                label={isUploading ? 'Uploading…' : `${fc.label ?? attachedFile.replace(/([A-Z])/g, ' $1').toLowerCase()}`}
+                savedFiles={savedFiles}
+                isUploading={isUploading}
+                uploading={uploading}
+                onPick={(files) => { if (onFilePick) onFilePick(fieldKey, index - 1, attachedFile, files); }}
+              />
+            </div>
+          );
+        })() : null}
+      </div>
+    );
   }
   // File columns that render under their previous column (DSR plan pattern).
   // Every other files column is standalone and gets its own block below.
@@ -1082,6 +1237,10 @@ function SpecRowCard({ index, row, columns, specs, planner, onCell, onRemove, on
           const isFree = freeCols.includes(c);
           const val = cellVal(c);
           const isOther = isSelect && val === 'Others';
+
+          if (spec.type === 'subtasks') {
+            return <div key={c}>{subTaskBlock(c, spec)}</div>;
+          }
 
           if (isFile) {
             // Attached file columns (keyed 'files…') render below their
