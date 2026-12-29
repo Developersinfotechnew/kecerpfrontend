@@ -766,6 +766,7 @@ export default function EpcBoqIndentPage() {
           suggestNo={suggestPrNo}
           onClose={() => setDlg(null)}
           onSaved={(ref) => confirmSaved(ref)}
+          indents={indents}
         />
       ) : null}
 

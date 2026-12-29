@@ -1,10 +1,10 @@
 'use client';
 
-import { createContext, useContext, useEffect, useRef, useState, type CSSProperties } from 'react';
+import { createContext, useContext, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 
 import { Button } from '@/components/ui';
 import { hasBidQty, isLumpSum, lineRate, lineUnits } from '@/lib/boq-price';
-import { records } from '@/lib/services';
+import { projects, records } from '@/lib/services';
 import type { RecordRow } from '@/lib/types';
 
 /**
@@ -216,6 +216,7 @@ export function IndentDialog({
   suggestNo,
   onClose,
   onSaved,
+  indents,
 }: {
   boq: RecordRow[];
   indented: Map<string, number>;
@@ -230,6 +231,8 @@ export function IndentDialog({
    * success: only the caller, after that check, does.
    */
   onSaved: (ref: string) => void | Promise<void>;
+  /** The register's live indent rows: the PR/indents item filter. */
+  indents?: RecordRow[];
 }) {
   // The BOQ Indent Desk's Execution lens masks every money surface; screens
   // without the provider keep the full commercial view (context default true).
@@ -299,8 +302,65 @@ export function IndentDialog({
   const balanceOf = (b: RecordRow): number =>
     unitsOf(b) - (indented.get(b.ref) ?? 0) + (myOwn.get(b.ref) ?? 0);
 
+  // Dynamic item filters, stacked on the text search above: BOQ number,
+  // project and PR/indent — each a select whose options derive from the rows
+  // the dialog was given, so a value can only be picked while some carries it.
+  const [fNo, setFNo] = useState('');
+  const [fProject, setFProject] = useState('');
+  const [fIndent, setFIndent] = useState('');
+  /** Names for the project select: the rows only carry ids. */
+  const [projectNames, setProjectNames] = useState<Record<string, string>>({});
+  useEffect(() => {
+    void projects.list()
+      .then((list) => setProjectNames(Object.fromEntries(list.map((p) => [p.id, p.name]))))
+      .catch(() => setProjectNames({}));
+  }, []);
+  const noOpts = useMemo(
+    () => [...new Set(boq.map((b) => String(b.data.boqNo ?? '').trim()).filter((v) => v !== ''))],
+    [boq],
+  );
+  const projOpts = useMemo(
+    () => [...new Set(boq.map((b) => (b.projectId ? String(b.projectId) : '')).filter((v) => v !== ''))],
+    [boq],
+  );
+  // The PR / indent references carrying at least one BOQ line: the pickers'
+  // options. When the desk passes its live indent rows we prefer them; the
+  // dialog can also fall back to the BOQ rows' own indent reference.
+  const indentOpts = useMemo(() => {
+    const refs = new Set<string>();
+    for (const p of indents ?? []) {
+      if (!counts(p)) continue; // a rejected indent is withdrawn
+      const label = String(p.data.prNo ?? '').trim() || p.ref;
+      if (label !== '') refs.add(label);
+    }
+    // When no indent rows are passed, the option still reads from the BOQ
+    // register's own `prRef` / indent fields, if any carry one.
+    if (indents === undefined) {
+      for (const b of boq) {
+        const v = String(b.data.prRef ?? b.data.indentRef ?? '').trim();
+        if (v !== '') refs.add(v);
+      }
+    }
+    return [...refs];
+  }, [indents, boq]);
+
+  // The BOQ items a chosen PR / indent covers, so the filter narrows the
+  // picker to the lines that document actually raised.
+  const indentCoveredRefs = useMemo(() => {
+    if (!fIndent) return null;
+    const target = (indents ?? []).find((p) => counts(p) && (String(p.data.prNo ?? '').trim() || p.ref) === fIndent);
+    if (target) return new Set(linesOf(target).map((l) => l.boqRef));
+    return null;
+  }, [fIndent, indents]);
+
   const f = dq.trim().toLowerCase();
-  const shown = !f ? boq : boq.filter((b) => (b.ref + ' ' + String(b.data.description ?? '')).toLowerCase().includes(f));
+  const shown = boq.filter((b) => {
+    if (fNo && String(b.data.boqNo ?? '').trim() !== fNo) return false;
+    if (fProject && String(b.projectId ?? '') !== fProject) return false;
+    if (fIndent && indentCoveredRefs && !indentCoveredRefs.has(b.ref)) return false;
+    if (f && !(b.ref + ' ' + String(b.data.description ?? '')).toLowerCase().includes(f)) return false;
+    return true;
+  });
 
   // Live count + estimated total as the operator types.
   let nSel = 0;
@@ -466,15 +526,53 @@ export function IndentDialog({
             </label>
           </div>
 
-          <div className="mt-4 flex items-center gap-2">
+          <div className="mt-4 flex flex-wrap items-center gap-2">
             <input
               type="search"
               value={dq}
               onChange={(e) => setDq(e.target.value)}
               placeholder="Filter BOQ items"
               className={inp}
-              style={{ ...inpStyle, flex: 1 }}
+              style={{ ...inpStyle, flex: 1, minWidth: 160 }}
             />
+            {/* Dynamic filters: options come from the items themselves, so a
+                value appears only while some item actually carries it. */}
+            <select
+              value={fNo}
+              onChange={(e) => setFNo(e.target.value)}
+              aria-label="Filter by BOQ number"
+              className={inp}
+              style={{ ...inpStyle, maxWidth: 150 }}
+            >
+              <option value="">BOQ no: All</option>
+              {noOpts.map((v) => (
+                <option key={v} value={v}>BOQ no: {v}</option>
+              ))}
+            </select>
+            <select
+              value={fProject}
+              onChange={(e) => setFProject(e.target.value)}
+              aria-label="Filter by project"
+              className={inp}
+              style={{ ...inpStyle, maxWidth: 170 }}
+            >
+              <option value="">Project: All</option>
+              {projOpts.map((id) => (
+                <option key={id} value={id}>Project: {projectNames[id] ?? id.slice(0, 6)}</option>
+              ))}
+            </select>
+            <select
+              value={fIndent}
+              onChange={(e) => setFIndent(e.target.value)}
+              aria-label="Filter by PR / indent"
+              className={inp}
+              style={{ ...inpStyle, maxWidth: 150 }}
+            >
+              <option value="">PR / Indents: All</option>
+              {indentOpts.map((v) => (
+                <option key={v} value={v}>PR: {v}</option>
+              ))}
+            </select>
             <span className="whitespace-nowrap text-[12px]" style={{ color: 'var(--muted)' }}>
               {nSel} item{nSel === 1 ? '' : 's'} selected{money ? ` · value ₹${inr(total)}` : ''}
             </span>

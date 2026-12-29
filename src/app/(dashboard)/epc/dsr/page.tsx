@@ -203,8 +203,19 @@ export default function EpcDsrPage() {
       // report can be fixed and resubmitted; once settled (or the row's own
       // status reads approved) it is a fact — Details only. The backend
       // keeps the same freeze (client log item 5, PM exception).
+      // Three buttons don't fit the dense row's 120px cell on one line, so
+      // the cell wraps: "Requirements" drops under Edit/Details instead of
+      // being clipped off the right edge.
       cells.push(
-        <span key="actions" className="flex flex-nowrap items-center justify-end gap-1.5">
+        <span key="actions" className="flex flex-wrap items-center justify-end gap-1.5" style={{ rowGap: 4, maxWidth: 240 }}>
+          {/* This DSR's own requirements screen: its tasks, raise
+              buttons, and the PRs already raised off it. */}
+          <Button
+            variant="small"
+            onClick={() => { window.location.href = `/epc/dsr-prs/${encodeURIComponent(r.ref)}`; }}
+          >
+            Requirements
+          </Button>
           {!approved ? (
             <Button variant="primary" className={cls} onClick={() => { setEditing(r); setFormOpen(true); }}>Edit</Button>
           ) : (

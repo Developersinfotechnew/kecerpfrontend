@@ -9,7 +9,7 @@ import {
 import { counts, isoDay, linesOf } from '@/components/IndentDialog';
 import { lineRate } from '@/lib/boq-price';
 import { supplierContact, suppliersOf, termsOf } from '@/lib/comparative';
-import { records } from '@/lib/services';
+import { projects, records } from '@/lib/services';
 import type { RecordRow, RecordType } from '@/lib/types';
 
 /* ------------------------------------------------------------------ */
@@ -123,6 +123,127 @@ export default function EpcRfqPage() {
   /* Vendor master: the New RFQ form's invite picker draws its options from
      this register, so vendors are picked, not typed. */
   const [vendorMasters, setVendorMasters] = useState<RecordRow[]>([]);
+
+  /* Register-table filters, the desk's dynamic set: status, BOQ number,
+     project and PR/indent. Options derive from the data already on this
+     screen — the RFQ rows, the indent lines behind them and the BOQ
+     register — so a value can be picked only while some row carries it. */
+  const [rfRegStatus, setRfRegStatus] = useState('');
+  const [rfRegBoq, setRfRegBoq] = useState('');
+  const [rfRegProject, setRfRegProject] = useState('');
+  const [rfRegPr, setRfRegPr] = useState('');
+
+  /* Quotation-table filters: BOQ, RFQ and vendor. Options derive from the
+     quote lines on this screen, so a value appears only while some line
+     carries it. */
+  const [qRegBoq, setQRegBoq] = useState('');
+  const [qRegRfq, setQRegRfq] = useState('');
+  const [qRegVendor, setQRegVendor] = useState('');
+  /** Names for the project select: the rows only carry ids. */
+  const [rfProjectNames, setRfProjectNames] = useState<Record<string, string>>({});
+  useEffect(() => {
+    void projects.list()
+      .then((list) => setRfProjectNames(Object.fromEntries(list.map((p) => [p.id, p.name]))))
+      .catch(() => setRfProjectNames({}));
+  }, []);
+
+  /** BOQ item ref → the document number that groups it. */
+  const boqNoMap = useMemo(
+    () => new Map(boq.map((b) => [b.ref, String(b.data.boqNo ?? '').trim()])),
+    [boq],
+  );
+
+  /** The register's distinct BOQ numbers: each RFQ's own lines (or its head
+   *  reference on old rows) mapped to the item's document number. */
+  const rfBoqNoOptions = useMemo(() => {
+    const ofLines = (lines: Array<{ boqRef: string }>): string[] =>
+      [...new Set(lines.map((l) => boqNoMap.get(l.boqRef) ?? ''))].filter((v) => v !== '');
+    const seen = new Set<string>();
+    for (const r of rfqs) {
+      for (const n of ofLines(linesOf(r))) seen.add(n);
+      const head = boqNoMap.get(String(r.data.boqRef ?? '').trim()) ?? '';
+      if (head) seen.add(head);
+    }
+    return [...seen];
+  }, [rfqs, boqNoMap]);
+
+  const rfProjectIds = useMemo(
+    () => [...new Set(rfqs.map((r) => (r.projectId ? String(r.projectId) : '')).filter((v) => v !== ''))],
+    [rfqs],
+  );
+
+  /** The PR / indent references the register's RFQs can be narrowed by:
+   *  the live indents' PR numbers (the indent ref when no PR no is set). */
+  const rfPrOptions = useMemo(() => {
+    const seen = new Set<string>();
+    for (const p of indents) {
+      if (!counts(p)) continue;
+      const label = String(p.data.prNo ?? '').trim() || p.ref;
+      if (label !== '') seen.add(label);
+    }
+    return [...seen];
+  }, [indents]);
+
+  /** The BOQ items a chosen PR / indent covers, so the filter narrows the
+   *  register to the RFQs that document's lines reach. */
+  const prCoveredRefs = useMemo(() => {
+    if (!rfRegPr) return null;
+    const target = (indents ?? []).find(
+      (p) => counts(p) && (String(p.data.prNo ?? '').trim() || p.ref) === rfRegPr,
+    );
+    if (target) return new Set(linesOf(target).map((l) => l.boqRef));
+    return null;
+  }, [rfRegPr, indents]);
+
+  /** The register table after all four filters: BOQ matches a row's own
+   *  lines or head reference, PR/indent matches through the covered BOQ
+   *  items, project and status match directly. */
+  const rfFiltered = useMemo(() => {
+    return rfqs.filter((r) => {
+      if (rfRegStatus && String(r.data.status ?? '') !== rfRegStatus) return false;
+      if (rfRegProject && String(r.projectId ?? '') !== rfRegProject) return false;
+      const ownNos = new Set(
+        [...linesOf(r).map((l) => boqNoMap.get(l.boqRef) ?? ''), boqNoMap.get(String(r.data.boqRef ?? '').trim()) ?? '']
+          .filter((v) => v !== ''),
+      );
+      if (rfRegBoq && !ownNos.has(rfRegBoq)) return false;
+      if (prCoveredRefs) {
+        const refs = linesOf(r).map((l) => l.boqRef);
+        const head = String(r.data.boqRef ?? '').trim();
+        if (head) refs.push(head);
+        if (!refs.some((ref) => prCoveredRefs.has(ref))) return false;
+      }
+      return true;
+    });
+  }, [rfqs, rfRegStatus, rfRegProject, rfRegBoq, rfRegPr, prCoveredRefs, boqNoMap]);
+
+  const rfAnyFilter = rfRegStatus !== '' || rfRegBoq !== '' || rfRegProject !== '' || rfRegPr !== '';
+
+  const qBoqOptions = useMemo(
+    () => [...new Set(quotes.map((q) => String(q.data.boqRef ?? '').trim()).filter((v) => v !== ''))],
+    [quotes],
+  );
+  const qRfqOptions = useMemo(
+    () => [...new Set(quotes.map((q) => String(q.data.rfqRef ?? '').trim()).filter((v) => v !== ''))],
+    [quotes],
+  );
+  const qVendorOptions = useMemo(
+    () => [...new Set(quotes.map((q) => String(q.data.vendor ?? '').trim()).filter((v) => v !== ''))],
+    [quotes],
+  );
+
+  /** The quote table after all three filters: BOQ / RFQ / vendor, each
+   *  matching the quote line's own fields. */
+  const qFiltered = useMemo(() => {
+    return quotes.filter((q) => {
+      if (qRegBoq && String(q.data.boqRef ?? '').trim() !== qRegBoq) return false;
+      if (qRegRfq && String(q.data.rfqRef ?? '').trim() !== qRegRfq) return false;
+      if (qRegVendor && String(q.data.vendor ?? '').trim() !== qRegVendor) return false;
+      return true;
+    });
+  }, [quotes, qRegBoq, qRegRfq, qRegVendor]);
+
+  const qAnyFilter = qRegBoq !== '' || qRegRfq !== '' || qRegVendor !== '';
   /* Invited suppliers and quote terms for the current RFQ dialog. The
      shared form writes the Vendors invited picker straight into these rows,
      so the dropdown and the Suppliers invited table are one list. */
@@ -864,10 +985,63 @@ export default function EpcRfqPage() {
             <div className="mt-4">
               <Panel
                 title="RFQ register"
-                sub={`${rfqs.length} raised`}
+                sub={rfAnyFilter ? `${rfFiltered.length} of ${rfqs.length} raised` : `${rfqs.length} raised`}
                 bodyless
                 actions={
-                  <Button variant="primary" onClick={openNewRfq}>New RFQ</Button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {/* Dynamic filters: options derive from the register rows
+                        and the indents / BOQ behind them, so a value appears
+                        only while some row carries it. */}
+                    <select
+                      value={rfRegStatus}
+                      onChange={(e) => setRfRegStatus(e.target.value)}
+                      aria-label="Filter RFQs by status"
+                      className="h-9 rounded-md border px-3 text-[13px] outline-none"
+                      style={{ border: '1px solid var(--line)', background: 'var(--panel)' }}
+                    >
+                      <option value="">Status: All</option>
+                      {RFQ_STATUSES.map((s) => (
+                        <option key={s} value={s}>Status: {s}</option>
+                      ))}
+                    </select>
+                    <select
+                      value={rfRegBoq}
+                      onChange={(e) => setRfRegBoq(e.target.value)}
+                      aria-label="Filter RFQs by BOQ number"
+                      className="h-9 rounded-md border px-3 text-[13px] outline-none"
+                      style={{ border: '1px solid var(--line)', background: 'var(--panel)' }}
+                    >
+                      <option value="">BOQ: All</option>
+                      {rfBoqNoOptions.map((no) => (
+                        <option key={no} value={no}>BOQ: {no}</option>
+                      ))}
+                    </select>
+                    <select
+                      value={rfRegProject}
+                      onChange={(e) => setRfRegProject(e.target.value)}
+                      aria-label="Filter RFQs by project"
+                      className="h-9 rounded-md border px-3 text-[13px] outline-none"
+                      style={{ border: '1px solid var(--line)', background: 'var(--panel)' }}
+                    >
+                      <option value="">Project: All</option>
+                      {rfProjectIds.map((id) => (
+                        <option key={id} value={id}>Project: {rfProjectNames[id] ?? id.slice(0, 6)}</option>
+                      ))}
+                    </select>
+                    <select
+                      value={rfRegPr}
+                      onChange={(e) => setRfRegPr(e.target.value)}
+                      aria-label="Filter RFQs by PR / indent"
+                      className="h-9 rounded-md border px-3 text-[13px] outline-none"
+                      style={{ border: '1px solid var(--line)', background: 'var(--panel)' }}
+                    >
+                      <option value="">PR / Indents: All</option>
+                      {rfPrOptions.map((no) => (
+                        <option key={no} value={no}>PR: {no}</option>
+                      ))}
+                    </select>
+                    <Button variant="primary" onClick={openNewRfq}>New RFQ</Button>
+                  </div>
                 }
               >
                 <div className="p-3">
@@ -882,9 +1056,9 @@ export default function EpcRfqPage() {
                       { key: 'a', label: '' },
                     ]}
                     rows={
-                      rfqs.length === 0
-                        ? [['No RFQs yet. Create one to get started.']]
-                        : rfqs.map((r) => {
+                      rfFiltered.length === 0
+                        ? [rfqs.length > 0 ? 'No RFQs match the filters.' : 'No RFQs yet. Create one to get started.']
+                        : rfFiltered.map((r) => {
                             const invited = suppliersOf(r, quotes);
                             const subject = String(r.data.subject ?? '').trim();
                             const src = rfqSources.get(r.id);
@@ -921,10 +1095,51 @@ export default function EpcRfqPage() {
             <div className="mt-4">
               <Panel
                 title="Vendor quotations"
-                sub={`${quotes.length} lines`}
+                sub={qAnyFilter ? `${qFiltered.length} of ${quotes.length} lines` : `${quotes.length} lines`}
                 bodyless
                 actions={
-                  <Button variant="primary" onClick={openNewQuote}>Add quote</Button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {/* Dynamic filters: options come from the quote lines
+                        themselves, so a value appears only while some line
+                        carries it. */}
+                    <select
+                      value={qRegBoq}
+                      onChange={(e) => setQRegBoq(e.target.value)}
+                      aria-label="Filter quotes by BOQ"
+                      className="h-9 rounded-md border px-3 text-[13px] outline-none"
+                      style={{ border: '1px solid var(--line)', background: 'var(--panel)' }}
+                    >
+                      <option value="">BOQ: All</option>
+                      {qBoqOptions.map((v) => (
+                        <option key={v} value={v}>BOQ: {v}</option>
+                      ))}
+                    </select>
+                    <select
+                      value={qRegRfq}
+                      onChange={(e) => setQRegRfq(e.target.value)}
+                      aria-label="Filter quotes by RFQ"
+                      className="h-9 rounded-md border px-3 text-[13px] outline-none"
+                      style={{ border: '1px solid var(--line)', background: 'var(--panel)' }}
+                    >
+                      <option value="">RFQ: All</option>
+                      {qRfqOptions.map((v) => (
+                        <option key={v} value={v}>RFQ: {v}</option>
+                      ))}
+                    </select>
+                    <select
+                      value={qRegVendor}
+                      onChange={(e) => setQRegVendor(e.target.value)}
+                      aria-label="Filter quotes by vendor"
+                      className="h-9 rounded-md border px-3 text-[13px] outline-none"
+                      style={{ border: '1px solid var(--line)', background: 'var(--panel)' }}
+                    >
+                      <option value="">Vendor: All</option>
+                      {qVendorOptions.map((v) => (
+                        <option key={v} value={v}>Vendor: {v}</option>
+                      ))}
+                    </select>
+                    <Button variant="primary" onClick={openNewQuote}>Add quote</Button>
+                  </div>
                 }
               >
                 <div className="p-3">
@@ -943,9 +1158,9 @@ export default function EpcRfqPage() {
                       { key: 'status', label: 'Status', align: 'right' },
                     ]}
                     rows={
-                      quotes.length === 0
-                        ? [['No quotations yet. Use Add quote to enter a vendor response.']]
-                        : quotes.map((q) => {
+                      qFiltered.length === 0
+                        ? [quotes.length > 0 ? 'No quotations match the filters.' : 'No quotations yet. Use Add quote to enter a vendor response.']
+                        : qFiltered.map((q) => {
                             const s = String(q.data.status ?? '');
                             return [
                               <span key="rfq" className="num text-[12px]" style={{ color: 'var(--muted)' }}>{String(q.data.rfqRef ?? '')}</span>,

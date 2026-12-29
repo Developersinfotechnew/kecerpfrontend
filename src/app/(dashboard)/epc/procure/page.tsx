@@ -1,11 +1,13 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useRouter } from 'next/navigation';
 
 import { RecordForm } from '@/components/RecordForm';
 import { useRowApprovals } from '@/lib/row-approvals';
 import { ApprovalDetailsModal } from '@/components/ApprovalDetailsModal';
 import { Bar, Button, Chip, DataTable, Flow, Notice, PageHead, Panel } from '@/components/ui';
+import { toast } from '@/components/toast';
 import { records, vendorScores, type VendorScoreResult } from '@/lib/services';
 import type { RecordRow, RecordType } from '@/lib/types';
 
@@ -51,6 +53,7 @@ const money = (n: number) => n.toLocaleString('en-IN', { maximumFractionDigits: 
 
 /** Purchase and procurement — requirements and orders, both read from records. */
 export default function EpcProcurePage() {
+  const router = useRouter();
   const [prType, setPrType] = useState<RecordType | null>(null);
   const [poType, setPoType] = useState<RecordType | null>(null);
   const [prs, setPrs] = useState<RecordRow[]>([]);
@@ -115,6 +118,41 @@ export default function EpcProcurePage() {
     return { awaitingApproval, blocked, openPoValue, delayed };
   }, [prs, pos]);
 
+  /* The stage flow, live from the two registers: the furthest stage any PR or
+     PO has actually reached decides which step reads "now", never a hardcoded
+     position. Steps before it are done, after it are to-do. */
+  const flowSteps = useMemo(() => {
+    const reached = new Set<string>();
+    for (const pr of prs) reached.add(String(pr.data.stage ?? ''));
+    for (const po of pos) {
+      const s = String(po.data.status ?? '');
+      if (s !== 'Not started') reached.add('PO raised');
+      if (['Delivered', 'Closed'].includes(s)) reached.add('Delivered');
+    }
+    // Each flow step and the register stage that means it has been reached.
+    // The furthest stage any row has hit decides the "now" step; every step
+    // before it reads done, every step after it reads to-do.
+    const order: Array<{ label: string; marker: string | null }> = [
+      { label: 'Site requirement', marker: 'Site requirement' },
+      { label: 'BOQ & budget check', marker: 'BOQ check' },
+      { label: 'PM approval', marker: 'PM approval' },
+      { label: 'Management approval', marker: 'Mgmt approval' },
+      { label: 'RFQ to vendors', marker: 'RFQ sent' },
+      { label: 'Quote comparison', marker: 'Quotes received' },
+      { label: 'Purchase order', marker: 'PO raised' },
+      { label: 'Delivery & GRN', marker: 'Delivered' },
+    ];
+    // The furthest step whose marker has been reached, else 0 (nothing yet).
+    let last = -1;
+    order.forEach((s, i) => {
+      if (s.marker && reached.has(s.marker)) last = i;
+    });
+    return order.map((s, i) => ({
+      label: s.label,
+      state: i < last ? ('done' as const) : i === last ? ('now' as const) : ('todo' as const),
+    }));
+  }, [prs, pos]);
+
   return (
     <>
       <PageHead
@@ -122,15 +160,27 @@ export default function EpcProcurePage() {
         description="Site requirement is validated against the approved BOQ and remaining budget before it can move to quotation and order."
         actions={
           <>
-            <Button>Compare quotations</Button>
+            {/* The comparison screen is the Comparative statement module:
+                it carries the quote grid, the technical / commercial
+                evaluations and the award. The button just jumps to it. */}
+            <Button onClick={() => router.push('/epc/comparative')}>
+              Compare quotations
+            </Button>
             <Button
               disabled={scoring}
               onClick={async () => {
                 setScoring(true);
                 try {
-                  setScores(await vendorScores.compute());
-                } catch {
-                  // silent: a failure leaves scores null
+                  const result = await vendorScores.compute();
+                  setScores(result);
+                  toast(
+                    result.scored.length > 0
+                      ? `Scored ${result.scored.length} vendor${result.scored.length === 1 ? '' : 's'} from delivery history.`
+                      : 'No vendor delivery history to score yet.',
+                    result.scored.length > 0 ? 'ok' : 'warn',
+                  );
+                } catch (err) {
+                  toast(err instanceof Error ? err.message : 'Vendor scoring failed', 'warn');
                 } finally {
                   setScoring(false);
                 }
@@ -150,19 +200,11 @@ export default function EpcProcurePage() {
 
       {error ? <Notice>{error}</Notice> : null}
 
-      <Panel title="How a requirement becomes an order">
-        <Flow
-          steps={[
-            { label: 'Site requirement', state: 'done' },
-            { label: 'BOQ & budget check', state: 'done' },
-            { label: 'PM approval', state: 'done' },
-            { label: 'Management approval', state: 'now' },
-            { label: 'RFQ to vendors', state: 'todo' },
-            { label: 'Quote comparison', state: 'todo' },
-            { label: 'Purchase order', state: 'todo' },
-            { label: 'Delivery & GRN', state: 'todo' },
-          ]}
-        />
+      <Panel
+        title="How a requirement becomes an order"
+        sub="Live from the PR and PO registers — the furthest stage anything has reached is the 'now' step"
+      >
+        <Flow steps={flowSteps} />
       </Panel>
 
       <div className="mt-[18px]" />

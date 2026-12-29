@@ -18,6 +18,9 @@ const STATUS_TONE: Record<string, 'ok' | 'info' | 'warn' | 'bad' | 'mute'> = {
   Closed: 'mute',
 };
 
+const SERVICE_LINES = ['EPC', 'PMC', 'EPTP', 'O&M'];
+const DISCIPLINES = ['Process', 'Civil', 'Mechanical', 'Electrical', 'Instrumentation', 'Commissioning'];
+
 export default function RaisePoPage() {
   const { can } = useSession();
   const mayCreate = can('procurement:create');
@@ -26,6 +29,18 @@ export default function RaisePoPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
+
+  /* The manual PO panel: the native prompt() chain was the ugliest surface on
+     the screen. A small inline form instead — vendor picked off the vendor
+     master, not typed, so the PO joins the vendor registers properly. */
+  const [manual, setManual] = useState(false);
+  const [mVendor, setMVendor] = useState('');
+  const [mItem, setMItem] = useState('');
+  const [mValue, setMValue] = useState('');
+  const [mLine, setMLine] = useState('EPC');
+  const [mDisc, setMDisc] = useState('Process');
+  const [vendors, setVendors] = useState<string[]>([]);
+  const [creatingManual, setCreatingManual] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -103,31 +118,40 @@ export default function RaisePoPage() {
     }
   }, [load]);
 
-  const onCreateManual = useCallback(async () => {
-    const vendor = prompt('Vendor:');
-    if (!vendor?.trim()) return;
-    const item = prompt('Item / description:');
-    if (!item?.trim()) return;
-    const valStr = prompt('PO value (₹L):');
-    const value = valStr ? Number(valStr) : 0;
+  // The vendor master's names, so the manual PO's vendor is picked, not typed.
+  useEffect(() => {
+    void records
+      .list('vendor_master', { limit: 300 })
+      .then((r) => setVendors(r.items.map((v) => String(v.data.vendor ?? v.ref)).filter(Boolean)))
+      .catch(() => setVendors([]));
+  }, []);
 
+  const onCreateManual = useCallback(async () => {
+    if (!mVendor.trim() || !mItem.trim()) return;
+    setCreatingManual(true);
     try {
       const po = await records.create('purchase_orders', {
         data: {
-          vendor: vendor.trim(),
-          item: item.trim(),
-          serviceLine: 'EPC',
-          discipline: 'Process',
-          value,
+          vendor: mVendor.trim(),
+          item: mItem.trim(),
+          serviceLine: mLine,
+          discipline: mDisc,
+          value: Number(mValue) || 0,
           status: 'Not started',
         },
       });
+      setManual(false);
+      setMVendor('');
+      setMItem('');
+      setMValue('');
       await load();
       toast(`PO ${po.ref} created.`, 'ok');
     } catch (err) {
       toast(err instanceof Error ? err.message : 'Could not create PO', 'warn');
+    } finally {
+      setCreatingManual(false);
     }
-  }, [load]);
+  }, [mVendor, mItem, mValue, mLine, mDisc, load]);
 
   const onDelete = useCallback(async (r: RecordRow) => {
     if (!window.confirm(`Delete PO ${r.ref}? This cannot be undone.`)) return;
@@ -202,12 +226,92 @@ export default function RaisePoPage() {
                   <Button variant="primary" onClick={onCreateFromAwards} disabled={creating}>
                     {creating ? 'Creating…' : 'Create POs from awards'}
                   </Button>
-                  <Button onClick={onCreateManual}>Create PO manually</Button>
+                  <Button onClick={() => setManual((v) => !v)}>{manual ? 'Hide manual form' : 'Create PO manually'}</Button>
                 </>
               ) : null}
             </div>
           }
         >
+          {manual ? (
+            <div
+              className="grid gap-2.5 p-3"
+              style={{
+                gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))',
+                borderBottom: '1px solid var(--line)',
+                background: 'var(--panel-2)',
+              }}
+            >
+              <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
+                Vendor
+                <select
+                  value={mVendor}
+                  onChange={(e) => setMVendor(e.target.value)}
+                  className="mt-1 w-full rounded px-2 py-[6px] text-[13px] outline-none"
+                  style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }}
+                >
+                  <option value="">— select a vendor —</option>
+                  {vendors.map((v) => (
+                    <option key={v} value={v}>{v}</option>
+                  ))}
+                </select>
+              </label>
+              <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
+                Item / description
+                <input
+                  value={mItem}
+                  onChange={(e) => setMItem(e.target.value)}
+                  className="mt-1 w-full rounded px-2 py-[6px] text-[13px] outline-none"
+                  style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }}
+                />
+              </label>
+              <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
+                Value (₹L)
+                <input
+                  type="number"
+                  min="0"
+                  value={mValue}
+                  onChange={(e) => setMValue(e.target.value)}
+                  className="mt-1 w-full rounded px-2 py-[6px] text-[13px] outline-none"
+                  style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }}
+                />
+              </label>
+              <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
+                Service line
+                <select
+                  value={mLine}
+                  onChange={(e) => setMLine(e.target.value)}
+                  className="mt-1 w-full rounded px-2 py-[6px] text-[13px] outline-none"
+                  style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }}
+                >
+                  {SERVICE_LINES.map((s) => (
+                    <option key={s} value={s}>{s}</option>
+                  ))}
+                </select>
+              </label>
+              <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
+                Discipline
+                <select
+                  value={mDisc}
+                  onChange={(e) => setMDisc(e.target.value)}
+                  className="mt-1 w-full rounded px-2 py-[6px] text-[13px] outline-none"
+                  style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }}
+                >
+                  {DISCIPLINES.map((d) => (
+                    <option key={d} value={d}>{d}</option>
+                  ))}
+                </select>
+              </label>
+              <div className="flex items-end gap-2">
+                <Button
+                  variant="primary"
+                  disabled={creatingManual || !mVendor.trim() || !mItem.trim()}
+                  onClick={() => void onCreateManual()}
+                >
+                  {creatingManual ? 'Creating…' : 'Create PO'}
+                </Button>
+              </div>
+            </div>
+          ) : null}
           <DataTable
             columns={[
               { key: 'ref', label: 'PO' },
