@@ -23,7 +23,7 @@ import type { ChipTone } from '@/components/ui';
 import { toast } from '@/components/toast';
 import { deriveBoqLine, isLumpSum, lineAmount, lineRate, lineUnits, round2 } from '@/lib/boq-price';
 import { openPrintReport } from '@/lib/print-report';
-import { records } from '@/lib/services';
+import { projects, records } from '@/lib/services';
 import { useSession } from '@/app/session';
 import type { RecordRow, RecordType } from '@/lib/types';
 
@@ -53,45 +53,6 @@ const BOQ_STATUS_TONE: Record<string, ChipTone> = {
   Superseded: 'mute',
 };
 
-/** Today as YYYY-MM-DD from LOCAL date pieces. toISOString() is UTC: at
- *  UTC+5:30 the first 5:30 of the morning would report yesterday. */
-function todayIso(): string {
-  const d = new Date();
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-}
-
-/** The desk's sample BOQ: [description, unit, qty, rate per unit]. Unit is
- *  the desk's short form; `UNIT_MAP` lands it on a registered option. */
-const SAMPLE_BOQ: [string, string, number, number][] = [
-  ['Site clearing and grubbing', 'sqm', 2400, 38],
-  ['Excavation in ordinary soil', 'cum', 950, 185],
-  ['Backfilling with selected earth', 'cum', 420, 142],
-  ['PCC 1:4:8 below foundation', 'cum', 64, 5650],
-  ['RCC M25 in footings and columns', 'cum', 180, 7850],
-  ['RCC M25 in slabs and beams', 'cum', 310, 8120],
-  ['Reinforcement steel Fe500D', 'kg', 42000, 68],
-  ['Shuttering for columns and beams', 'sqm', 1650, 540],
-  ['Brick masonry 230 mm in CM 1:6', 'cum', 210, 6900],
-  ['AAC block masonry 150 mm', 'cum', 140, 5400],
-  ['Cement plaster 12 mm internal', 'sqm', 3800, 285],
-  ['Cement plaster 20 mm external', 'sqm', 2100, 340],
-  ['Vitrified tile flooring 600x600', 'sqm', 1450, 980],
-  ['Granite counter slab 20 mm', 'sqm', 85, 4200],
-  ['Waterproofing, brick bat coba', 'sqm', 640, 420],
-  ['Anti-termite treatment', 'sqm', 1200, 46],
-  ['Internal emulsion paint, two coat', 'sqm', 6200, 92],
-  ['External acrylic paint', 'sqm', 2300, 128],
-  ['UPVC pipe 110 mm, supply and fix', 'rmt', 380, 620],
-  ['CPVC pipe 25 mm, supply and fix', 'rmt', 720, 235],
-  ['FRLS copper wire 2.5 sqmm', 'rmt', 5400, 58],
-  ['Modular switch and socket points', 'nos', 460, 640],
-  ['Aluminium sliding window', 'sqm', 190, 6200],
-  ['Flush door with frame, teak finish', 'nos', 72, 9400],
-];
-/** Desk short units → the boq_register select options. */
-const UNIT_MAP: Record<string, string> = { sqm: 'Sq m', cum: 'Cum', kg: 'Kg', rmt: 'Rmt', nos: 'No' };
-const SAMPLE_RAISED_BY = ['Ramesh Patil', 'Sunita Rao', 'Imran Sheikh', 'Anita Desai', 'Vikram Joshi'];
-const SAMPLE_SITES = ['Block A', 'Block B', 'Podium level', 'Basement raft', 'Site store'];
 const STATUS_TONE: Record<string, ChipTone> = { Draft: 'mute', Submitted: 'warn', Approved: 'ok', Ordered: 'ok', Rejected: 'bad' };
 const STATUS_WORDS = ['Draft', 'Submitted', 'Approved', 'Ordered', 'Rejected'];
 
@@ -353,59 +314,6 @@ export default function EpcBoqIndentPage() {
       ['Excavation in ordinary soil', 'Cum', 120, 185],
       ['PCC 1:4:8 below foundation', 'Cum', 18, 5200],
     ]);
-  }
-
-  /** The desk's sample data: the 24-line sample BOQ, then — only when the
-   *  desk is empty — five indents that use it. Re-loading after data exists
-   *  only tops up missing BOQ lines, so a click never doubles what is
-   *  already there. */
-  async function loadSampleData(): Promise<void> {
-    if (boq.length > 0 || indents.length > 0) {
-      if (!window.confirm('Load the sample BOQ? Missing sample lines are added; existing items stay. Sample indents are added only while the desk is empty.')) return;
-    }
-    try {
-      const existing = new Set(boq.map((b) => String(b.data.description ?? '').trim().toLowerCase()));
-      const rows = SAMPLE_BOQ
-        .filter(([desc]) => !existing.has(desc.trim().toLowerCase()))
-        .map(([description, u, quantity, rate]) => ({
-          description,
-          unit: UNIT_MAP[u] ?? u,
-          quantity,
-          rate,
-          status: 'Approved',
-        }));
-      let refs: string[] = [];
-      if (rows.length > 0) {
-        refs = (await records.createBulk(BOQ_KEY, { rows })).refs;
-      }
-      // Sample indents only make sense on a fully empty desk.
-      if (indents.length === 0 && refs.length === SAMPLE_BOQ.length) {
-        const y = String(new Date().getFullYear());
-        // Each sample indent covers a quarter of the sample BOQ: 4 lines,
-        // 40 % of each line's quantity, rounded to at least 1.
-        const indLines = (i: number): { boqRef: string; qty: number }[] =>
-          SAMPLE_BOQ.slice(i * 4, i * 4 + 4)
-            .map((row, k) => ({ boqRef: refs[i * 4 + k] ?? '', qty: Math.max(1, Math.round(row[2] * 0.4)) }));
-        await Promise.all(
-          SAMPLE_RAISED_BY.map((by, i) =>
-            records.create(IND_KEY, {
-              data: {
-                prNo: `PR-${y}-${String(i + 1).padStart(3, '0')}`,
-                date: todayIso(),
-                raisedBy: by,
-                deliverySite: SAMPLE_SITES[i],
-                lines: indLines(i),
-                status: 'Draft',
-              },
-            }),
-          ),
-        );
-      }
-      await load();
-      toast('Sample data loaded.', 'ok', 6000);
-    } catch (err) {
-      toast(err instanceof Error ? err.message : 'Could not load sample data', 'warn');
-    }
   }
 
   /** The desk's Clear-all: every BOQ item and indent in the desk's two
@@ -730,7 +638,6 @@ export default function EpcBoqIndentPage() {
               onImport={() => setImportOpen(true)}
               onDelete={(r) => void removeBoq(r)}
               onDownloadTemplate={downloadBoqTemplate}
-              onLoadSample={() => void loadSampleData()}
               onClearAll={() => void clearAllData()}
               mayDelete={mayDelete && mayProcDelete}
             />
@@ -1020,7 +927,6 @@ function BoqTab({
   onImport,
   onDelete,
   onDownloadTemplate,
-  onLoadSample,
   onClearAll,
   mayDelete,
 }: {
@@ -1034,7 +940,6 @@ function BoqTab({
   onImport: () => void;
   onDelete: (r: RecordRow) => void;
   onDownloadTemplate: () => void;
-  onLoadSample: () => void;
   onClearAll: () => void;
   mayDelete: boolean;
 }) {
@@ -1042,6 +947,19 @@ function BoqTab({
   // commercial, so they stay out of the execution view.
   const money = useMoney();
   const [filter, setFilter] = useState('');
+  // One select each for status, BOQ number, project, DSR — where the desk's
+  // old "Load sample data" button sat; all four stack on top of the text search.
+  const [fStatus, setFStatus] = useState('');
+  const [fNo, setFNo] = useState('');
+  const [fProject, setFProject] = useState('');
+  const [fDsr, setFDsr] = useState('');
+  /** Names for the project select: the register rows only carry ids. */
+  const [projectNames, setProjectNames] = useState<Record<string, string>>({});
+  useEffect(() => {
+    void projects.list()
+      .then((list) => setProjectNames(Object.fromEntries(list.map((p) => [p.id, p.name]))))
+      .catch(() => setProjectNames({}));
+  }, []);
   /* The desk's two-step Clear all: the first click arms the button for 3.5 s,
      the second one inside the window does the damage. */
   const [clearArmed, setClearArmed] = useState(false);
@@ -1057,13 +975,39 @@ function BoqTab({
     onClearAll();
   }
   useEffect(() => () => { if (clearTimer.current) clearTimeout(clearTimer.current); }, []);
+  // The distinct values the four selects can show. Each is derived from the
+  // rows themselves, so an option exists only while some item carries it.
+  const statusOptions = useMemo(() => [...new Set(boq.map((b) => String(b.data.status ?? 'Pending approval')))], [boq]);
+  const noOptions = useMemo(
+    () => [...new Set(boq.map((b) => String(b.data.boqNo ?? '').trim()).filter((v) => v !== ''))],
+    [boq],
+  );
+  const projectIds = useMemo(
+    () => [...new Set(boq.map((b) => (b.projectId ? String(b.projectId) : '')).filter((v) => v !== ''))],
+    [boq],
+  );
+  const dsrOptions = useMemo(
+    () => [...new Set(boq.map((b) => String(b.data.dsrRef ?? '').trim()).filter((v) => v !== ''))],
+    [boq],
+  );
+
   const rows = useMemo(() => {
     const q = filter.trim().toLowerCase();
-    const base = q
-      ? boq.filter((b) =>
-          [b.ref, b.data.boqNo, b.data.description, b.data.trade].some((v) => String(v ?? '').toLowerCase().includes(q)),
+    // The four header selects narrow first; the text search stacks on top.
+    const base = boq.filter((b) => {
+      if (fStatus && String(b.data.status ?? 'Pending approval') !== fStatus) return false;
+      if (fNo && String(b.data.boqNo ?? '').trim() !== fNo) return false;
+      if (fProject && String(b.projectId ?? '') !== fProject) return false;
+      if (fDsr && String(b.data.dsrRef ?? '').trim() !== fDsr) return false;
+      if (
+        q &&
+        ![b.ref, b.data.boqNo, b.data.description, b.data.trade].some((v) =>
+          String(v ?? '').toLowerCase().includes(q),
         )
-      : boq;
+      )
+        return false;
+      return true;
+    });
     // Searching keeps the API order. Unfiltered, items of one document
     // (the same BOQ number) must sit together, so sort by BOQ number then
     // item code; lines without a number (plain Excel import) sink to the end.
@@ -1075,7 +1019,9 @@ function BoqTab({
         ? String(a.ref).localeCompare(String(b.ref), undefined, { numeric: true })
         : an.localeCompare(bn);
     });
-  }, [boq, filter]);
+  }, [boq, filter, fStatus, fNo, fProject, fDsr]);
+
+  const anyFilter = filter !== '' || fStatus !== '' || fNo !== '' || fProject !== '' || fDsr !== '';
 
   // The filtered total, so a search reads like a sub-ledger. Each line's
   // money comes from the shared price rule, so an amount-only imported line
@@ -1085,7 +1031,7 @@ function BoqTab({
   return (
     <Panel
       title="BOQ line items"
-      sub={filter ? `${rows.length} of ${boq.length}` : undefined}
+      sub={anyFilter ? `${rows.length} of ${boq.length}` : undefined}
       bodyless
       actions={
         <div className="flex flex-wrap items-center gap-2">
@@ -1104,7 +1050,59 @@ function BoqTab({
           {mayCreate ? <Button variant="primary" onClick={onNewBoq} className="whitespace-nowrap">New BOQ</Button> : null}
           {mayCreate ? <Button onClick={onAdd} className="whitespace-nowrap">Add item</Button> : null}
           <Button onClick={onDownloadTemplate} className="whitespace-nowrap">Download template</Button>
-          {mayCreate ? <Button onClick={onLoadSample} className="whitespace-nowrap">Load sample data</Button> : null}
+          {/* The desk's item filters: any one of the four narrows the list;
+              All resets that dimension. Options derive from the rows, so a
+              value can only be picked while some item actually carries it. */}
+          <select
+            value={fStatus}
+            onChange={(e) => setFStatus(e.target.value)}
+            aria-label="Filter by status"
+            className="rounded py-[6px] pr-2 text-[13px] outline-none sm:w-[150px]"
+            style={{ border: '1px solid var(--line)', background: 'var(--panel)' }}
+          >
+            <option value="">Status: All</option>
+            <option value="Pending approval">Status: Pending approval</option>
+            <option value="Approved">Status: Approved</option>
+            {statusOptions.filter((s) => s !== 'Pending approval' && s !== 'Approved').map((s) => (
+              <option key={s} value={s}>Status: {s}</option>
+            ))}
+          </select>
+          <select
+            value={fNo}
+            onChange={(e) => setFNo(e.target.value)}
+            aria-label="Filter by BOQ number"
+            className="rounded py-[6px] pr-2 text-[13px] outline-none sm:w-[150px]"
+            style={{ border: '1px solid var(--line)', background: 'var(--panel)' }}
+          >
+            <option value="">BOQ no: All</option>
+            {noOptions.map((v) => (
+              <option key={v} value={v}>BOQ no: {v}</option>
+            ))}
+          </select>
+          <select
+            value={fProject}
+            onChange={(e) => setFProject(e.target.value)}
+            aria-label="Filter by project"
+            className="rounded py-[6px] pr-2 text-[13px] outline-none sm:w-[170px]"
+            style={{ border: '1px solid var(--line)', background: 'var(--panel)' }}
+          >
+            <option value="">Project: All</option>
+            {projectIds.map((id) => (
+              <option key={id} value={id}>Project: {projectNames[id] ?? id.slice(0, 6)}</option>
+            ))}
+          </select>
+          <select
+            value={fDsr}
+            onChange={(e) => setFDsr(e.target.value)}
+            aria-label="Filter by DSR"
+            className="rounded py-[6px] pr-2 text-[13px] outline-none sm:w-[150px]"
+            style={{ border: '1px solid var(--line)', background: 'var(--panel)' }}
+          >
+            <option value="">DSR: All</option>
+            {dsrOptions.map((v) => (
+              <option key={v} value={v}>DSR: {v}</option>
+            ))}
+          </select>
           {mayDelete ? (
             <Button
               onClick={onClearClick}
@@ -1134,7 +1132,7 @@ function BoqTab({
           ]}
           rows={
             rows.length === 0
-              ? [[boq.length ? 'No items match the search.' : 'No items yet. Use Import Excel or Add item.']]
+              ? [[boq.length ? 'No items match the filters.' : 'No items yet. Use Import Excel or Add item.']]
               : rows.map((b) => {
                 const q = Number(b.data.quantity) || 0;
                 // A lump-sum line (amount, no qty) carries one indentable
