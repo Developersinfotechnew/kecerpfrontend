@@ -17,6 +17,7 @@ import {
   qtyf,
   useMoney,
 } from '@/components/IndentDialog';
+import { NewBoqModal } from '@/components/NewBoqModal';
 import { Button, Chip, DataTable, Grid, KpiGrid, Notice, PageHead, Panel } from '@/components/ui';
 import type { ChipTone } from '@/components/ui';
 import { toast } from '@/components/toast';
@@ -144,6 +145,9 @@ export default function EpcBoqIndentPage() {
 
   // BOQ line editor + Excel import.
   const [boqForm, setBoqForm] = useState<RecordRow | 'new' | null>(null);
+  // "One BOQ document, many items" batch editor — the multi-item dialog the
+  // desk's BOQ tab opens instead of (or in addition to) the single-item form.
+  const [newBoqOpen, setNewBoqOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
 
   // The indent / PR dialog.
@@ -706,6 +710,7 @@ export default function EpcBoqIndentPage() {
               rowRate={rowRate}
               mayCreate={mayCreate}
               onAdd={() => setBoqForm('new')}
+              onNewBoq={() => setNewBoqOpen(true)}
               onEdit={(r) => setBoqForm(r)}
               onImport={() => setImportOpen(true)}
               onDelete={(r) => void removeBoq(r)}
@@ -789,6 +794,18 @@ export default function EpcBoqIndentPage() {
             setBoqForm(null);
             await load();
           }}
+        />
+      ) : null}
+
+      {/* New BOQ: one document with many item lines, saved together. New
+          lines land as Pending approval — this desk's table shows the
+          approved reference only, so the operator sees them on the BOQ &
+          estimation screen; after approval they join this desk's lines. */}
+      {newBoqOpen && boqType ? (
+        <NewBoqModal
+          type={boqType}
+          onCreated={() => { setNewBoqOpen(false); void load(); }}
+          onClose={() => setNewBoqOpen(false)}
         />
       ) : null}
 
@@ -983,6 +1000,7 @@ function BoqTab({
   rowRate,
   mayCreate,
   onAdd,
+  onNewBoq,
   onEdit,
   onImport,
   onDelete,
@@ -996,6 +1014,7 @@ function BoqTab({
   rowRate: (b: RecordRow) => number;
   mayCreate: boolean;
   onAdd: () => void;
+  onNewBoq: () => void;
   onEdit: (r: RecordRow) => void;
   onImport: () => void;
   onDelete: (r: RecordRow) => void;
@@ -1052,7 +1071,8 @@ function BoqTab({
             style={{ border: '1px solid var(--line)', background: 'var(--panel)' }}
           />
           <Button onClick={onImport} className="whitespace-nowrap">Import Excel</Button>
-          {mayCreate ? <Button variant="primary" onClick={onAdd} className="whitespace-nowrap">Add item</Button> : null}
+          {mayCreate ? <Button variant="primary" onClick={onNewBoq} className="whitespace-nowrap">New BOQ</Button> : null}
+          {mayCreate ? <Button onClick={onAdd} className="whitespace-nowrap">Add item</Button> : null}
           <Button onClick={onDownloadTemplate} className="whitespace-nowrap">Download template</Button>
           {mayCreate ? <Button onClick={onLoadSample} className="whitespace-nowrap">Load sample data</Button> : null}
           {mayDelete ? (
