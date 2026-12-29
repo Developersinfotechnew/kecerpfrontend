@@ -24,6 +24,7 @@ import type { RecordRow, RecordType } from '@/lib/types';
 
 const DSR_KEY = 'dsr_entries';
 const PR_KEY = 'purchase_requirements';
+const BOQ_KEY = 'boq_register';
 
 const PR_STAGE_TONE: Record<string, 'ok' | 'info' | 'warn' | 'bad' | 'mute'> = {
   'Site requirement': 'info',
@@ -99,6 +100,25 @@ export default function DsrPrsPage() {
   // the project, like the DSR row's own raise flow.
   const [prOpen, setPrOpen] = useState(false);
   const [prPrefill, setPrPrefill] = useState<{ item: string; dsrRef: string; dsrTask: string; project: string | null } | null>(null);
+  // The BOQ register, so the dialog's "BOQ ref" is a select of real lines
+  // rather than free text. Listed globally, the same way the BQ screen lists
+  // it (BQ refs are globally unique BQ-#### codes the RFQ/PO screens join
+  // on). Loaded lazily when a requirement is raised.
+  const [boqRefs, setBoqRefs] = useState<{ ref: string; desc: string }[]>([]);
+
+  const loadBoqRefs = useCallback(async () => {
+    try {
+      const page = await records.list(BOQ_KEY, { limit: 500 });
+      const seen = new Set<string>();
+      setBoqRefs(
+        page.items
+          .map((r) => ({ ref: r.ref, desc: String(r.data.description ?? r.ref).trim() }))
+          .filter((x) => x.ref && !seen.has(x.ref) && (seen.add(x.ref), true)),
+      );
+    } catch {
+      setBoqRefs([]);
+    }
+  }, []);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -205,6 +225,7 @@ export default function DsrPrsPage() {
             dsrTask: t.label,
             project: t.dsr.projectId,
           });
+          void loadBoqRefs();
           setPrOpen(true);
         };
         cells.push(
@@ -220,7 +241,7 @@ export default function DsrPrsPage() {
         );
         return cells;
       }),
-    [tasks, prsByDsr, prType],
+    [tasks, prsByDsr, prType, loadBoqRefs],
   );
 
   const taskCols = useMemo(
@@ -318,6 +339,24 @@ export default function DsrPrsPage() {
             raisedBy: 'Site DSR',
           }}
           initialProjectId={prPrefill.project ?? undefined}
+          fieldOverrides={{
+            // Select-only: the BOQ ref must point at a real line on this
+            // project's approved BOQ, so the field stores the BQ ref code
+            // that the RFQ / PO screens later join on. Not free text.
+            boqRef: ({ value, onChange }) => (
+              <select
+                value={value}
+                onChange={(e) => onChange(e.target.value)}
+                className="w-full rounded px-2.5 py-1.5 text-[13px]"
+                style={{ border: '1px solid var(--line)', background: '#fff' }}
+              >
+                <option value="">{boqRefs.length === 0 ? 'No BOQ lines yet' : 'Select a BOQ ref…'}</option>
+                {boqRefs.map((b) => (
+                  <option key={b.ref} value={b.ref}>{b.ref} — {b.desc}</option>
+                ))}
+              </select>
+            ),
+          }}
           onCancel={() => { setPrOpen(false); setPrPrefill(null); }}
           onSubmit={async (body) => {
             await records.create(PR_KEY, body);

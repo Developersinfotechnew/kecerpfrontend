@@ -23,11 +23,66 @@ export function ApprovalDetailsModal({
   state: RecordApprovalState;
   onClose: () => void;
 }) {
-  const [lightbox, setLightbox] = useState<{ src: string; name: string } | null>(null);
+  const [lightbox, setLightbox] = useState<{ items: Array<{ src: string; name: string }>; index: number } | null>(null);
   const [syncing, setSyncing] = useState(false);
   const [syncMsg, setSyncMsg] = useState<string | null>(null);
 
   const r = state.record;
+
+  // Batched file previews: the DSR's "Site images" field and its plan-task
+  // files arrive as structured `files` arrays the backend now carries
+  // through. Group them so the reader sees big photo previews, not tiny
+  // "📎 doc" links.
+  const toItems = (f: { label: string; value: string; files?: Array<{ url: string; name: string; mimetype: string }> }) =>
+    (f.files ?? [])
+      .filter((d) => d.url)
+      .map((d) => ({ src: d.url, name: d.name, mimetype: d.mimetype }));
+  const siteItems = r.fields
+    .filter((f) => f.files && f.files.length > 0 && /site images/i.test(f.label))
+    .flatMap(toItems);
+  const taskItems = r.fields
+    .filter((f) => f.files && f.files.length > 0 && /plan tasks/i.test(f.label))
+    .flatMap(toItems);
+
+  /** The gallery grid: big square thumbnails for photos, download chips
+   *  for documents, click a photo to open it full-size in the lightbox. */
+  const gallery = (items: Array<{ src: string; name: string; mimetype: string }>, title: string) => (
+    <div className="mt-3">
+      <div className="mb-1.5 text-[12px] font-medium" style={{ color: 'var(--text)' }}>{title}</div>
+      <div className="grid grid-cols-3 gap-2 sm:grid-cols-4">
+        {items.map((p, i) =>
+          p.mimetype.startsWith('image/') ? (
+            <button
+              key={`${p.src}-${i}`}
+              type="button"
+              onClick={() => setLightbox({ items: items.map(({ src, name }) => ({ src, name })), index: i })}
+              title={`View ${p.name}`}
+              style={{ border: 'none', padding: 0, background: 'none', cursor: 'zoom-in', borderRadius: 8, overflow: 'hidden' }}
+            >
+              <img
+                src={p.src}
+                alt={p.name}
+                style={{ width: '100%', height: 88, objectFit: 'cover', display: 'block', borderRadius: 6, border: '1px solid var(--line)' }}
+              />
+            </button>
+          ) : (
+            <a
+              key={`${p.src}-${i}`}
+              href={p.src}
+              target="_blank"
+              rel="noreferrer"
+              className="flex items-center gap-1.5 rounded-md px-2.5 py-2 text-[12px] no-underline"
+              style={{ border: '1px solid var(--line)', background: 'var(--panel-2, #f9fafb)', color: 'var(--text)', textDecoration: 'none' }}
+              title={p.name}
+            >
+              <span aria-hidden="true">📎</span>
+              <span className="truncate">{p.name}</span>
+            </a>
+          ),
+        )}
+      </div>
+    </div>
+  );
   const statusWord =
     state.status === 'pending'
       ? state.awaitingUser
@@ -181,15 +236,26 @@ export function ApprovalDetailsModal({
                       {fv.mimetype.startsWith('image/') ? (
                         <button
                           type="button"
-                          onClick={() => setLightbox({ src: fv.url, name: fv.name })}
+                          onClick={() =>
+                            setLightbox({
+                              items: [{ src: fv.url, name: fv.name }],
+                              index: 0,
+                            })
+                          }
                           title={`View ${fv.name}`}
-                          style={{ border: 'none', padding: 0, background: 'none', cursor: 'pointer' }}
+                          style={{ border: 'none', padding: 0, background: 'none', cursor: 'zoom-in' }}
                         >
                           <img
                             src={fv.url}
                             alt={fv.name}
-                            width={72}
-                            style={{ borderRadius: 4, border: '1px solid var(--line)', display: 'block' }}
+                            style={{
+                              width: 160,
+                              height: 110,
+                              objectFit: 'cover',
+                              borderRadius: 8,
+                              border: '1px solid var(--line)',
+                              display: 'block',
+                            }}
                           />
                         </button>
                       ) : (
@@ -210,72 +276,13 @@ export function ApprovalDetailsModal({
                     <span className="min-w-0 break-words">
                       {(() => {
                         const raw = String(f.value ?? '');
-                        // If the backend already formatted lines with 📎 markers, render them.
-                        if (raw.includes('📎')) {
-                          return raw.split('\n').map((line, li) => {
-                            const trimmed = line.trim();
-                            if (!trimmed) return null;
-                            if (trimmed.startsWith('📎 ')) {
-                              const urls = trimmed.slice(3).split(' | ');
-                              return (
-                                <div key={li} style={{ marginTop: 2 }}>
-                                  {urls.map((url, ui) => (
-                                    <a key={ui} href={url.trim()} target="_blank" rel="noreferrer" style={{ color: 'var(--accent)', fontSize: 10, textDecoration: 'underline', marginRight: 8 }}>
-                                      📎 doc
-                                    </a>
-                                  ))}
-                                </div>
-                              );
-                            }
-                            if (trimmed === '📎') return null;
-                            return <div key={li}>{trimmed}</div>;
-                          });
-                        }
-                        // Try to parse as JSON array of rows (old format).
-                        try {
-                          const parsed = JSON.parse(raw);
-                          if (Array.isArray(parsed)) {
-                            return parsed.map((row, ri) => {
-                              if (!row || typeof row !== 'object') return <div key={ri}>{String(row)}</div>;
-                              const r = row as Record<string, unknown>;
-                              const main = String(r.mainTask ?? r.task ?? r.activity ?? '').trim();
-                              // New rows carry the on-demand sub-task list; older
-                              // rows keep the legacy level keys — read whichever.
-                              const subs = Array.isArray(r.subTasks)
-                                ? (r.subTasks as unknown[]).map((s) => String(s ?? '').trim()).filter((s) => s !== '')
-                                : [String(r.subTask ?? '').trim(), String(r.activity ?? '').trim()].filter((s) => s !== '');
-                              const sub = subs.join(' · ');
-                              const pct = String(r.percentComplete ?? r.qtyDone ?? '').trim();
-                              const parts = [main, sub ? `${main ? ' · ' : ''}${sub}` : '', pct ? `${pct}%` : ''].filter((s) => s !== '');
-                              const fileKeys = ['filesTask','filesSubTask','filesSubTaskL2','filesSubTaskL3','filesSubTaskL4','files'];
-                              const fileParts: string[] = [];
-                              for (const k of fileKeys) {
-                                const fv = r[k];
-                                if (Array.isArray(fv)) {
-                                  for (const file of fv as Array<{ url?: string; name?: string }>) {
-                                    if (file?.url) fileParts.push(file.url);
-                                  }
-                                }
-                              }
-                              return (
-                                <div key={ri} style={{ marginTop: 2 }}>
-                                  {parts.join(' ')}
-                                  {fileParts.length > 0 ? (
-                                    <div style={{ marginTop: 2 }}>
-                                      {fileParts.map((url, ui) => (
-                                        <a key={ui} href={url} target="_blank" rel="noreferrer" style={{ color: 'var(--accent)', fontSize: 10, textDecoration: 'underline', marginRight: 8 }}>
-                                          📎 doc
-                                        </a>
-                                      ))}
-                                    </div>
-                                  ) : null}
-                                </div>
-                              );
-                            });
-                          }
-                        } catch { /* not JSON, render as plain text below */ }
-                        // Plain text fallback.
-                        return raw.split('\n').map((line, li) => <div key={li}>{line.trim()}</div>);
+                        // Batched uploads now arrive as structured `files`
+                        // (previewed in the "Images & files" gallery above),
+                        // so the value is plain text — one line per task.
+                        return raw
+                          .split('\n')
+                          .filter((line) => line.trim() !== '')
+                          .map((line, li) => <div key={li}>{line}</div>);
                       })()}
                     </span>
                   )}
@@ -284,6 +291,21 @@ export function ApprovalDetailsModal({
               })}
             </div>
           </div>
+
+          {/* Big previews of the DSR's own uploads — the photo batches the
+              text field list above can only summarise. */}
+          {siteItems.length > 0 || taskItems.length > 0 ? (
+            <div className="mt-4">
+              <div
+                className="mb-1.5 text-[11px] font-semibold uppercase tracking-wide"
+                style={{ color: 'var(--muted)' }}
+              >
+                Images & files
+              </div>
+              {siteItems.length > 0 ? gallery(siteItems, `Site images (${siteItems.length})`) : null}
+              {taskItems.length > 0 ? gallery(taskItems, `Task files (${taskItems.length})`) : null}
+            </div>
+          ) : null}
 
           <div className="mt-4">
             <div
@@ -314,7 +336,14 @@ export function ApprovalDetailsModal({
         </div>
       </div>
       {lightbox ? (
-        <Lightbox src={lightbox.src} name={lightbox.name} onClose={() => setLightbox(null)} />
+        <Lightbox
+          src={lightbox.items[lightbox.index]?.src ?? ''}
+          name={lightbox.items[lightbox.index]?.name ?? ''}
+          items={lightbox.items}
+          index={lightbox.index}
+          onNavigate={(i) => setLightbox({ ...lightbox, index: i })}
+          onClose={() => setLightbox(null)}
+        />
       ) : null}
     </div>
   );

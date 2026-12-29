@@ -74,6 +74,18 @@ export default function ProjectPlannerPage(): React.JSX.Element {
   const [projectId, setProjectId] = useState<string>('');
   const [savedPlans, setSavedPlans] = useState<RecordRow[]>([]);
   const [planRowId, setPlanRowId] = useState<string | null>(null);
+  const [planSelOpen, setPlanSelOpen] = useState(false);
+  const planSelRef = useRef<HTMLDivElement | null>(null);
+  // Close the plan picker when a click lands outside it (the native <select>
+  // auto-closed; our custom list needs the dismissal handled ourselves).
+  useEffect(() => {
+    if (!planSelOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (planSelRef.current && !planSelRef.current.contains(e.target as Node)) setPlanSelOpen(false);
+    };
+    document.addEventListener('mousedown', onDown);
+    return () => document.removeEventListener('mousedown', onDown);
+  }, [planSelOpen]);
   const [planName, setPlanName] = useState('Baseline schedule');
 
   const [roots, setRoots] = useState<PTask[]>([]);
@@ -617,21 +629,13 @@ export default function ProjectPlannerPage(): React.JSX.Element {
       // the register kept its old rows.
       lastMirror.current = { project: projectId, plan: planJson };
     } catch (err) {
-      // Best-effort: the plan save already succeeded, so the mirror failure
-      // is reported, not raised. It IS logged though — a silent swallow is
-      // what made the DSR dropdown empty look like "the plan has no tasks".
-      // A 403 here means the user's token predates the engineering:* grants
-      // (re-login needed); a validation error names the bad row's index.
+      // Best-effort: the plan save already succeeded, so a failed mirror is
+      // logged only, never shown to the user — the orange banner here
+      // (engineering:update 403) was noise once the plan itself had landed.
+      // The console log is kept so a real failure stays diagnosable: a 403
+      // means the token predates the engineering:* grants (re-login needed);
+      // a validation error names the bad row's index.
       console.error('planner: WBS mirror failed', err);
-      const apiErr = err as Error & { status?: number; code?: string; details?: unknown };
-      const extra =
-        apiErr && apiErr.status
-          ? `HTTP ${apiErr.status}${apiErr.code ? ` (${apiErr.code})` : ''}`
-          : '';
-      say(
-        `Plan saved, but the WBS mirror failed (${err instanceof Error ? err.message : 'unknown'}${extra}). The DSR task lists will not update until it lands.`,
-        'warn',
-      );
     }
   };
 
@@ -1329,22 +1333,43 @@ export default function ProjectPlannerPage(): React.JSX.Element {
         actions={
           <>
             {savedPlans.length > 0 ? (
-              <select
-                className="planner-sel"
-                value={planRowId ?? ''}
-                onChange={(e) => {
-                  const row = savedPlans.find((p) => p.id === e.target.value);
-                  if (row) openPlan(row);
-                  else newBlankPlan();
-                }}
-              >
-                <option value="">+ New blank plan</option>
-                {savedPlans.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {String(p.data.name ?? p.ref)}
-                  </option>
-                ))}
-              </select>
+              <div className="plan-sel" ref={planSelRef}>
+                <button
+                  type="button"
+                  className="plan-sel-toggle"
+                  onClick={() => setPlanSelOpen((o) => !o)}
+                  title="Choose a saved plan (or start a new blank one)"
+                >
+                  <span className="plan-sel-val">
+                    {savedPlans.find((p) => p.id === planRowId)
+                      ? String(planName || '(saved plan)')
+                      : '+ New blank plan'}
+                  </span>
+                  <span className="plan-sel-caret">▾</span>
+                </button>
+                {planSelOpen ? (
+                  <div className="plan-sel-menu">
+                    <button
+                      type="button"
+                      className="plan-sel-item"
+                      onClick={() => { setPlanSelOpen(false); newBlankPlan(); }}
+                    >
+                      + New blank plan
+                    </button>
+                    {savedPlans.map((p) => (
+                      <button
+                        key={p.id}
+                        type="button"
+                        className={'plan-sel-item' + (p.id === planRowId ? ' active' : '')}
+                        title={String(p.data.name ?? p.ref)}
+                        onClick={() => { setPlanSelOpen(false); openPlan(p); }}
+                      >
+                        <span className="plan-sel-item-text">{String(p.data.name ?? p.ref)}</span>
+                      </button>
+                    ))}
+                  </div>
+                ) : null}
+              </div>
             ) : null}
             <Button variant="primary" onClick={addPhase}>
               + Add phase
@@ -2086,6 +2111,20 @@ const PLANNER_CSS = `
 .planner-root .planner-toolbar input[type=checkbox]{background:transparent;padding:2px}
 .planner-root .planner-sel{font-size:12.5px;border-radius:5px;border:1px solid #cbd5e1;background:#fff;padding:5px 8px;max-width:260px}
 .planner-root .tb-left .planner-sel{max-width:220px}
+/* Saved-plan picker: a native <select> sizes its open popup to the longest
+   option (the imported plan names are very long) and CSS can't cap that, so
+   it's a custom list with a fixed 240px width and ellipsized rows. */
+.planner-root .plan-sel{position:relative;display:inline-block;flex:none}
+.planner-root .plan-sel-toggle{display:flex;align-items:center;gap:6px;justify-content:space-between;width:240px;max-width:40vw;padding:5px 8px;font-size:12.5px;border-radius:5px;border:1px solid #cbd5e1;background:#fff;color:#1e293b;cursor:pointer}
+.planner-root .plan-sel-toggle:hover{border-color:#1e40af}
+.planner-root .plan-sel-val{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.planner-root .plan-sel-caret{flex:none;font-size:10px;color:#64748b}
+.planner-root .plan-sel-menu{position:absolute;top:calc(100% + 4px);right:0;width:240px;max-height:280px;overflow:auto;background:#fff;border:1px solid #cbd5e1;border-radius:6px;box-shadow:0 8px 20px rgba(15,23,41,.18);z-index:70;padding:4px}
+.planner-root .plan-sel-item{display:block;width:100%;text-align:left;font-size:12px;padding:6px 8px;border:none;background:none;cursor:pointer;border-radius:4px;color:#1e293b}
+.planner-root .plan-sel-item:hover{background:#eef2ff}
+.planner-root .plan-sel-item.active{background:#1e40af;color:#fff}
+.planner-root .plan-sel-item.active:hover{background:#1a358f}
+.planner-root .plan-sel-item-text{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .planner-root .planner-toolbar label{flex:none}
 .planner-root .planner-toolbar button{flex:none;white-space:nowrap}
 .planner-root .planner-save{font-size:11.5px;color:#cfe8dc;background:rgba(255,255,255,.12);padding:3px 8px;border-radius:10px;margin-left:2px}

@@ -54,7 +54,7 @@ export default function EpcDsrPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [scopeName]);
 
-  const { isApproved, hasChain, inApproval, openDetail, detail, setDetail, detailBusy } =
+  const { isApproved, openDetail, detail, setDetail, detailBusy } =
     useRowApprovals(DSR_KEY, rows);
 
   const load = useCallback(async () => {
@@ -193,28 +193,28 @@ export default function EpcDsrPage() {
           cells.push(<span key={f.key} className="whitespace-nowrap">{String(v ?? '') || '—'}</span>);
         }
       }
-      cells.push(<span key="ref" className="num">{r.ref}</span>);
+      cells.push(<span key="ref" className="num whitespace-nowrap">{r.ref}</span>);
       const approved = isApproved(r.ref);
-      const chain = hasChain(r.ref);
       // Fixed equal width, no-wrap, centred — one line, whichever subset a
       // row shows. w-[120px] keeps Edit / Details on a single compact row;
       // the shorter label pads out to match, not grow.
       const cls = 'small whitespace-nowrap w-[120px] justify-center';
-      // Same row rule the other registers follow: while the chain is in
-      // flight, or once it approves, the row shows Details — the submit
-      // already sent the report into approval, and a settled report is a
-      // fact to read, not to change.
+      // One button per row: before approval the raiser keeps Edit so the
+      // report can be fixed and resubmitted; once settled (or the row's own
+      // status reads approved) it is a fact — Details only. The backend
+      // keeps the same freeze (client log item 5, PM exception).
       cells.push(
         <span key="actions" className="flex flex-nowrap items-center justify-end gap-1.5">
-          {!approved && !inApproval(r.ref) ? <Button variant="primary" className={cls} onClick={() => { setEditing(r); setFormOpen(true); }}>Edit</Button> : null}
-          {approved || chain || inApproval(r.ref) ? (
+          {!approved ? (
+            <Button variant="primary" className={cls} onClick={() => { setEditing(r); setFormOpen(true); }}>Edit</Button>
+          ) : (
             <Button variant="primary" className={cls} disabled={detailBusy} onClick={() => void openDetail(r.ref)}>Details</Button>
-          ) : null}
+          )}
         </span>,
       );
       return cells;
     });
-  }, [visible, type, listFields, isApproved, hasChain, inApproval, detailBusy, setEditing, setFormOpen, openDetail]);
+  }, [visible, type, listFields, isApproved, detailBusy, setEditing, setFormOpen, openDetail]);
 
   const cols = useMemo(() => {
     const c = listFields.map((f) => ({ key: f.key, label: f.label, align: f.align as 'left' | 'right' | 'center' }));

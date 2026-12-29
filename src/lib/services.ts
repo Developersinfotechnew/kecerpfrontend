@@ -979,6 +979,9 @@ export interface RecordApprovalState {
       value: string;
       /** Present when the field is a document upload: the signed download url. */
       file?: { url: string; name: string; mimetype: string };
+      /** Present when the field is a batch of uploads (site images, task
+       *  files): every descriptor, previewable in the approval screen. */
+      files?: Array<{ url: string; name: string; mimetype: string }>;
     }>;
   };
 }

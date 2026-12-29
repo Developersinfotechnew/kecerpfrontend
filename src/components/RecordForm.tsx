@@ -586,6 +586,12 @@ function Input({ field, value, onChange, planner, pending, uploading, onPick, on
           ? []
           : String(value).split(',')
       ).map((s) => s.trim()).filter(Boolean);
+      // Register-fed pickers (a live roster, e.g. KEC employees) are a wall
+      // of checkboxes — render them as a compact chip + search-dropdown box
+      // instead.
+      if (field.optionsFrom) {
+        return <MultiComboSelect key={field.key} options={field.options} value={list} onChange={onChange} />;
+      }
       const toggle = (word: string) => {
         onChange(list.includes(word) ? list.filter((w) => w !== word) : [...list, word]);
       };
@@ -654,6 +660,50 @@ function Input({ field, value, onChange, planner, pending, uploading, onPick, on
     );
     default: return <input type="text" value={str} onChange={(e) => onChange(e.target.value)} className={INPUT_CLASS} style={INPUT_STYLE} />;
   }
+}
+
+function MultiComboSelect({ options, value, onChange }: { options: string[]; value: string[]; onChange: (value: string[]) => void }) {
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState('');
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const visible = options.filter((o) => query === '' ? true : o.toLowerCase().includes(query.toLowerCase()));
+  const toggle = (word: string) => onChange(value.includes(word) ? value.filter((w) => w !== word) : [...value, word]);
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: MouseEvent) => {
+      if (rootRef.current && !rootRef.current.contains(e.target as Node)) setOpen(false);
+    };
+    document.addEventListener('mousedown', onDown);
+    return () => document.removeEventListener('mousedown', onDown);
+  }, [open]);
+
+  return (
+    <div ref={rootRef} style={{ position: 'relative' }}>
+      <div className="flex flex-wrap items-center gap-1.5 rounded px-2 py-1.5" style={INPUT_STYLE}>
+        {value.length > 0 ? value.map((v) => (
+          <span key={v} className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[12px]" style={{ background: 'var(--accent-soft, #eef1f7)', color: 'var(--text)' }}>
+            {v}
+            <button type="button" onClick={() => onChange(value.filter((w) => w !== v))} aria-label={`Remove ${v}`} style={{ cursor: 'pointer', background: 'none', border: 'none', padding: 0, color: 'var(--muted)', fontSize: 13, lineHeight: 1 }}>x</button>
+          </span>
+        )) : <span style={{ fontSize: 13, color: 'var(--muted)' }}>Pick one or more…</span>}
+        <button type="button" onClick={() => { setQuery(''); setOpen((o) => !o); }} aria-label="Toggle options" className="ml-auto text-[12px]" style={{ cursor: 'pointer', background: 'none', border: 'none', color: 'var(--muted)' }}>
+          {value.length > 0 ? `+ add` : 'add'}
+        </button>
+      </div>
+      {open ? (
+        <div style={{ position: 'absolute', top: '100%', left: 0, right: 0, zIndex: 30, margin: 0, maxHeight: 220, overflowY: 'auto', background: '#fff', border: '1px solid var(--line)', borderRadius: 6, boxShadow: '0 6px 16px rgba(0, 0, 0, 0.12)' }}>
+          <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search…" autoFocus
+            className="w-full px-3 py-2 text-[13px]" style={{ border: 'none', borderBottom: '1px solid var(--line)', outline: 'none' }} />
+          {visible.map((o) => (
+            <label key={o} style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '6px 10px', fontSize: 13, color: 'var(--text)', cursor: 'pointer', background: value.includes(o) ? 'var(--accent-soft, #eef1f7)' : '#fff' }}>
+              <input type="checkbox" checked={value.includes(o)} onChange={() => toggle(o)} style={{ accentColor: 'var(--accent)' }} />
+              {o}
+            </label>
+          ))}
+        </div>
+      ) : null}
+    </div>
+  );
 }
 
 function ComboSelect({ options, value, onChange }: { options: string[]; value: string; onChange: (value: string) => void }) {
