@@ -1162,9 +1162,7 @@ export default function EpcRfqPage() {
                       { key: 'status', label: 'Status', align: 'right' },
                     ]}
                     rows={
-                      qFiltered.length === 0
-                        ? [quotes.length > 0 ? 'No quotations match the filters.' : 'No quotations yet. Use Add quote to enter a vendor response.']
-                        : qFiltered.map((q) => {
+                      qFiltered.map((q) => {
                             const s = String(q.data.status ?? '');
                             return [
                               <span key="rfq" className="num text-[12px]" style={{ color: 'var(--muted)' }}>{String(q.data.rfqRef ?? '')}</span>,
@@ -1181,7 +1179,13 @@ export default function EpcRfqPage() {
                             ];
                           })
                       }
-                    empty="No quotations yet."
+                    empty={
+                      qFiltered.length === 0
+                        ? quotes.length > 0
+                          ? 'No quotations match the filters.'
+                          : 'No quotations yet. Use Add quote to enter a vendor response.'
+                        : undefined
+                    }
                   />
                 </div>
               </Panel>
