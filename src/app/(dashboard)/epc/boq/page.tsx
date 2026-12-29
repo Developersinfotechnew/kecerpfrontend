@@ -212,6 +212,7 @@ export default function EpcBoqPage() {
         <DataTable
           columns={[
             { key: 'ref', label: 'Code' },
+            { key: 'no', label: 'BOQ no' },
             { key: 'd', label: 'Description' },
             { key: 'dsr', label: 'DSR' },
             { key: 'u', label: 'Unit' },
@@ -226,7 +227,7 @@ export default function EpcBoqPage() {
                   [
                     loading
                       ? 'Loading BOQ items…'
-                      : 'No BOQ items yet. Use Add BOQ item to create the first one.',
+                      : 'No BOQ items yet. Use New BOQ to add a document with its items.',
                   ],
                 ]
               : visible.map((r): React.ReactNode[] => {
@@ -247,6 +248,7 @@ export default function EpcBoqPage() {
                     <span key="ref" className="num text-[12px]" style={{ color: 'var(--muted)' }}>
                       {r.ref}
                     </span>,
+                    <span key="no">{String(r.data.boqNo ?? '') || '—'}</span>,
                     String(r.data.description ?? ''),
                     <span key="dsr" style={{ color: 'var(--muted)' }}>
                       {String(r.data.dsrRef ?? '') || '—'}
