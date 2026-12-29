@@ -6,9 +6,11 @@ import { RecordForm } from '@/components/RecordForm';
 import { ImportExcelModal } from '@/components/ImportExcelModal';
 import { useRowApprovals } from '@/lib/row-approvals';
 import { ApprovalDetailsModal } from '@/components/ApprovalDetailsModal';
+import { NewBoqModal } from '@/components/NewBoqModal';
 import { Button, Chip, DataTable, Notice, PageHead, Panel, VitalsRail } from '@/components/ui';
 import { deriveBoqLine, lineRate, round2 } from '@/lib/boq-price';
-import { records } from '@/lib/services';
+import { projects, records } from '@/lib/services';
+import type { ProjectOption } from '@/lib/services';
 import type { RecordRow, RecordType } from '@/lib/types';
 
 /** BOQ register key. The fields come from record.seed.ts, not from this file. */
@@ -31,6 +33,7 @@ export default function EpcBoqPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [formOpen, setFormOpen] = useState(false);
+  const [newBoqOpen, setNewBoqOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
   // Approval rule: a BOQ line in its chain, or an approved one, shows
   // Details only — the submit already sent the line into approval, and the
@@ -140,12 +143,9 @@ export default function EpcBoqPage() {
             <Button>Revision history</Button>
             <Button
               variant="primary"
-              onClick={() => {
-                setEditing(null);
-                setFormOpen(true);
-              }}
+              onClick={() => setNewBoqOpen(true)}
             >
-              Add BOQ item
+              New BOQ
             </Button>
           </>
         }
@@ -285,7 +285,15 @@ export default function EpcBoqPage() {
         />
       </Panel>
 
-      {formOpen && type ? (
+      {newBoqOpen && type ? (
+        <NewBoqModal
+          type={type}
+          onCreated={() => { setNewBoqOpen(false); void load(); }}
+          onClose={() => setNewBoqOpen(false)}
+        />
+      ) : null}
+
+      {formOpen && editing && type ? (
         <RecordForm
           type={type}
           record={editing}
