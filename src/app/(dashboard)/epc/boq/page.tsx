@@ -213,6 +213,7 @@ export default function EpcBoqPage() {
           columns={[
             { key: 'ref', label: 'Code' },
             { key: 'd', label: 'Description' },
+            { key: 'dsr', label: 'DSR' },
             { key: 'u', label: 'Unit' },
             { key: 'q', label: 'BOQ qty', align: 'right' },
             { key: 'o', label: 'Ordered', align: 'right' },
@@ -247,6 +248,9 @@ export default function EpcBoqPage() {
                       {r.ref}
                     </span>,
                     String(r.data.description ?? ''),
+                    <span key="dsr" style={{ color: 'var(--muted)' }}>
+                      {String(r.data.dsrRef ?? '') || '—'}
+                    </span>,
                     String(r.data.unit ?? ''),
                     <span key="q" className="num">{qty > 0 ? qty.toLocaleString('en-IN') : '—'}</span>,
                     <span key="o" className="num">{pctText(qty, orderedQty)}</span>,
