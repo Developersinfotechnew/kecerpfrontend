@@ -68,10 +68,20 @@ export default function EpcBoqPage() {
   }, [load]);
 
   const visible = useMemo(() => {
-    if (!filter.trim()) return rows;
+    if (!filter.trim()) {
+      // Unfiltered: documents first (by BOQ number), lines of one document
+      // together; unnumbered import lines sink to the end.
+      return [...rows].sort((a, b) => {
+        const an = String(a.data.boqNo ?? '').trim() || '\uFFFF';
+        const bn = String(b.data.boqNo ?? '').trim() || '\uFFFF';
+        return an === bn
+          ? String(a.ref).localeCompare(String(b.ref), undefined, { numeric: true })
+          : an.localeCompare(bn);
+      });
+    }
     const q = filter.trim().toLowerCase();
     return rows.filter((r) =>
-      [r.ref, r.data.description, r.data.trade, r.data.vendor, r.data.status]
+      [r.ref, r.data.boqNo, r.data.description, r.data.trade, r.data.vendor, r.data.status]
         .map((v) => String(v ?? '').toLowerCase())
         .some((v) => v.includes(q)),
     );
@@ -146,6 +156,17 @@ export default function EpcBoqPage() {
               onClick={() => setNewBoqOpen(true)}
             >
               New BOQ
+            </Button>
+            {/* The full single-item form: Revision, WBS ref, DSR, Attachment
+                and every other line field — the path for a line typed field
+                by field rather than as part of a multi-item document. */}
+            <Button
+              onClick={() => {
+                setEditing(null);
+                setFormOpen(true);
+              }}
+            >
+              Add item
             </Button>
           </>
         }
@@ -295,7 +316,7 @@ export default function EpcBoqPage() {
         />
       ) : null}
 
-      {formOpen && editing && type ? (
+      {formOpen && type ? (
         <RecordForm
           type={type}
           record={editing}

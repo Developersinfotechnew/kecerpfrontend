@@ -42,6 +42,17 @@ import type { RecordRow, RecordType } from '@/lib/types';
 
 const PRIORITY_TONE: Record<string, ChipTone> = { Urgent: 'bad', Normal: 'info', Low: 'mute' };
 
+/** The BOQ line's approval state, as it moves through the chain. */
+const BOQ_STATUS_TONE: Record<string, ChipTone> = {
+  'Pending approval': 'warn',
+  Approved: 'ok',
+  'PR raised': 'info',
+  'PO raised': 'info',
+  'Partially received': 'info',
+  Received: 'ok',
+  Superseded: 'mute',
+};
+
 /** Today as YYYY-MM-DD from LOCAL date pieces. toISOString() is UTC: at
  *  UTC+5:30 the first 5:30 of the morning would report yesterday. */
 function todayIso(): string {
@@ -178,7 +189,11 @@ export default function EpcBoqIndentPage() {
         records.list(BOQ_KEY, { limit: 500 }),
       ]);
       setBoqType(t);
-      setBoq(b.items.filter((r) => String(r.data.status ?? '') === 'Approved'));
+      // Show every BOQ line, not just approved ones: a line the operator just
+      // raised is "Pending approval" until the site→commercial→pm chain
+      // completes, and the Status column below is what says so. Filtering to
+      // Approved hid the operator's own new lines behind "0 shown".
+      setBoq(b.items);
     } catch (err) {
       failed.push(`BOQ list: ${err instanceof Error ? err.message : 'could not load'}`);
     }
@@ -1044,10 +1059,22 @@ function BoqTab({
   useEffect(() => () => { if (clearTimer.current) clearTimeout(clearTimer.current); }, []);
   const rows = useMemo(() => {
     const q = filter.trim().toLowerCase();
-    if (!q) return boq;
-    return boq.filter((b) =>
-      [b.ref, b.data.description, b.data.trade].some((v) => String(v ?? '').toLowerCase().includes(q)),
-    );
+    const base = q
+      ? boq.filter((b) =>
+          [b.ref, b.data.boqNo, b.data.description, b.data.trade].some((v) => String(v ?? '').toLowerCase().includes(q)),
+        )
+      : boq;
+    // Searching keeps the API order. Unfiltered, items of one document
+    // (the same BOQ number) must sit together, so sort by BOQ number then
+    // item code; lines without a number (plain Excel import) sink to the end.
+    if (q) return base;
+    return [...base].sort((a, b) => {
+      const an = String(a.data.boqNo ?? '').trim() || '\uffff';
+      const bn = String(b.data.boqNo ?? '').trim() || '\uffff';
+      return an === bn
+        ? String(a.ref).localeCompare(String(b.ref), undefined, { numeric: true })
+        : an.localeCompare(bn);
+    });
   }, [boq, filter]);
 
   // The filtered total, so a search reads like a sub-ledger. Each line's
@@ -1071,6 +1098,9 @@ function BoqTab({
             style={{ border: '1px solid var(--line)', background: 'var(--panel)' }}
           />
           <Button onClick={onImport} className="whitespace-nowrap">Import Excel</Button>
+          {/* New BOQ: the bulk entry — one document, many item lines. Add item:
+              the full single-item form (Revision, WBS ref, DSR, Attachment…),
+              which stays the path for a line with the complete field set. */}
           {mayCreate ? <Button variant="primary" onClick={onNewBoq} className="whitespace-nowrap">New BOQ</Button> : null}
           {mayCreate ? <Button onClick={onAdd} className="whitespace-nowrap">Add item</Button> : null}
           <Button onClick={onDownloadTemplate} className="whitespace-nowrap">Download template</Button>
@@ -1093,9 +1123,11 @@ function BoqTab({
         <DataTable
           columns={[
             { key: 'ref', label: 'Item no' },
+            { key: 'no', label: 'BOQ no' },
             { key: 'desc', label: 'Description' },
             { key: 'unit', label: 'Unit' },
             { key: 'qty', label: 'BOQ qty', align: 'right' },
+            { key: 'st', label: 'Status', align: 'right' },
             { key: 'ind', label: 'Indented', align: 'right' },
             { key: 'bal', label: 'Balance', align: 'right' },
             { key: 'a', label: '' },
@@ -1120,11 +1152,15 @@ function BoqTab({
                     <Button variant="small" onClick={() => onDelete(b)}>Delete</Button>
                   </span>
                 );
+                const status = String(b.data.status ?? 'Pending approval');
+                const boqNo = String(b.data.boqNo ?? '').trim();
                 return [
                   <span key="ref" className="num text-[12px]" style={{ color: 'var(--muted)' }}>{b.ref}</span>,
+                  boqNo ? <Chip key="no">{boqNo}</Chip> : <span key="no" style={{ color: 'var(--faint)' }}>—</span>,
                   String(b.data.description ?? ''),
                   String(b.data.unit ?? ''),
                   <span key="qty" className="num" title={lump ? 'Lump-sum line: no BOQ qty, so it carries one unit priced at the whole amount.' : units <= 0 ? 'No amount and no BOQ qty: nothing to price or cap against.' : undefined}>{q > 0 ? qtyf(q) : lump ? 'lump sum' : '—'}</span>,
+                  <Chip key="st" tone={BOQ_STATUS_TONE[status] ?? 'mute'}>{status}</Chip>,
                   <span key="ind" className="num">{units > 0 ? qtyf(ind) : '—'}</span>,
                   <span key="bal" className="num" style={units > 0 && bal < 0 ? { color: 'var(--danger)' } : undefined}>{units > 0 ? qtyf(bal) : '—'}</span>,
                   actCell,
