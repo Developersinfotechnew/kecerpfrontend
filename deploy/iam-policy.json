@@ -13,6 +13,18 @@
         "arn:aws:s3:::kec-erp-backups",
         "arn:aws:s3:::kec-erp-backups/*"
       ]
+    },
+    {
+      "Sid": "S3UploadsBucket",
+      "Effect": "Allow",
+      "Action": [
+        "s3:PutObject",
+        "s3:GetObject"
+      ],
+      "Resource": [
+        "arn:aws:s3:::kec-erp-uploads",
+        "arn:aws:s3:::kec-erp-uploads/*"
+      ]
     }
   ]
 }
