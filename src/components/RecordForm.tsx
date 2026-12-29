@@ -737,8 +737,27 @@ function ComboSelect({ options, value, onChange }: { options: string[]; value: s
   );
 }
 
+/** Object URLs for the pending files that are images, so a live thumbnail can render before save. */
+function useObjectUrls(files: File[]): (string | undefined)[] {
+  const [urls, setUrls] = useState<(string | undefined)[]>([]);
+  useEffect(() => {
+    const created = files.map((f) => (f.type.startsWith('image/') ? URL.createObjectURL(f) : undefined));
+    setUrls(created);
+    return () => created.forEach((u) => u && URL.revokeObjectURL(u));
+  }, [files]);
+  return urls;
+}
+
+/** True when a stored descriptor points at a file the browser can render as an image. */
+function isImageName(name?: string): boolean {
+  if (!name) return false;
+  const ext = name.split('.').pop()?.toLowerCase() ?? '';
+  return ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg'].includes(ext);
+}
+
 function FilesInput({ value, pending, uploading, onPickMany, onRemoveFile, onChange }: { value: Array<{ url?: string; name?: string }> | { url?: string; name?: string } | null; pending: File[]; uploading?: boolean; onPickMany?: (files: File[]) => void; onRemoveFile?: (index: number) => void; onChange: (value: unknown) => void }) {
   const saved = Array.isArray(value) ? value : value && typeof value === 'object' && value.url ? [value] : [];
+  const pendingUrls = useObjectUrls(pending);
 
   if (uploading) {
     return (
@@ -755,6 +774,9 @@ function FilesInput({ value, pending, uploading, onPickMany, onRemoveFile, onCha
         <div className="flex flex-wrap gap-1.5">
           {pending.map((f, i) => (
             <span key={`${f.name}-${i}`} className="inline-flex items-center gap-1.5 rounded px-2 py-1 text-[12px]" style={{ border: '1px solid var(--line)', background: 'var(--panel-2, #f9faf8)' }}>
+              {pendingUrls[i] ? (
+                <img src={pendingUrls[i]} alt="" className="h-9 w-9 flex-none rounded object-cover" style={{ border: '1px solid var(--line)' }} />
+              ) : null}
               <span className="truncate" style={{ maxWidth: 160 }}>{f.name}</span>
               <span style={{ color: 'var(--muted)' }}>({humanSize(f.size)})</span>
               <button type="button" onClick={() => onRemoveFile?.(i)} className="ml-0.5 text-[14px] leading-none" style={{ color: 'var(--muted)' }} aria-label={`Remove ${f.name}`}>x</button>
@@ -765,7 +787,12 @@ function FilesInput({ value, pending, uploading, onPickMany, onRemoveFile, onCha
       {saved.length > 0 ? (
         <div className="flex flex-wrap items-center gap-2 text-[12.5px]">
           {saved.map((d, i) => (
-            <a key={`${d.url}-${i}`} href={d.url} target="_blank" rel="noreferrer" style={{ color: 'var(--accent)', textDecoration: 'underline' }}>{d.name || 'Download'}</a>
+            <span key={`${d.url}-${i}`} className="inline-flex items-center gap-1.5">
+              {d.url && isImageName(d.name) ? (
+                <img src={d.url} alt={d.name || ''} className="h-12 w-12 flex-none rounded object-cover" style={{ border: '1px solid var(--line)' }} />
+              ) : null}
+              <a href={d.url} target="_blank" rel="noreferrer" style={{ color: 'var(--accent)', textDecoration: 'underline' }}>{d.name || 'Download'}</a>
+            </span>
           ))}
           {pending.length === 0 ? (
             <button type="button" onClick={() => onChange(null)} className="rounded px-1.5 py-0.5 text-[12px]" style={{ border: '1px solid var(--line)', color: 'var(--muted)' }}>Clear all</button>
