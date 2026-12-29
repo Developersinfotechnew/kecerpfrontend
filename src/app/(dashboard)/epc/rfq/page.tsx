@@ -1056,9 +1056,7 @@ export default function EpcRfqPage() {
                       { key: 'a', label: '' },
                     ]}
                     rows={
-                      rfFiltered.length === 0
-                        ? [rfqs.length > 0 ? 'No RFQs match the filters.' : 'No RFQs yet. Create one to get started.']
-                        : rfFiltered.map((r) => {
+                      rfFiltered.map((r) => {
                             const invited = suppliersOf(r, quotes);
                             const subject = String(r.data.subject ?? '').trim();
                             const src = rfqSources.get(r.id);
@@ -1083,7 +1081,13 @@ export default function EpcRfqPage() {
                             ];
                           })
                       }
-                    empty="No RFQs yet."
+                    empty={
+                      rfFiltered.length === 0
+                        ? rfqs.length > 0
+                          ? 'No RFQs match the filters.'
+                          : 'No RFQs yet. Create one to get started.'
+                        : undefined
+                    }
                   />
                 </div>
               </Panel>
