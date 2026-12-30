@@ -450,8 +450,11 @@ export default function EpcBoqIndentPage() {
             const base: string[] = [
               String(i + 1),
               l.boqRef,
-              String(b?.data.description ?? l.boqRef),
-              String(b?.data.unit ?? ''),
+              // Graduated indent lines (equipment reqs, not on the BOQ)
+              // carry their own description and UoM on the line; a line
+              // raised from the BOQ still joins the register row live.
+              l.item ?? String(b?.data.description ?? l.boqRef),
+              l.uom ?? String(b?.data.unit ?? ''),
               q > 0 ? qtyf(q) : isLumpSum(b) ? 'lump sum' : '—',
               qtyf(l.qty),
             ];
@@ -502,8 +505,10 @@ export default function EpcBoqIndentPage() {
       const q = Number(b?.data.quantity ?? 0);
       const base: (string | number)[] = [
         l.boqRef,
-        String(b?.data.description ?? l.boqRef),
-        String(b?.data.unit ?? ''),
+        // Graduated indent lines carry their own description / UoM; BOQ
+        // lines still join the register row live.
+        l.item ?? String(b?.data.description ?? l.boqRef),
+        l.uom ?? String(b?.data.unit ?? ''),
         // A lump-sum line has no BOQ qty; the indent is one line at the whole
         // amount, so the sheet says so instead of printing 0.
         q > 0 ? q : isLumpSum(b) ? 'lump sum' : 0,

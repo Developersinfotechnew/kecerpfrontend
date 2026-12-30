@@ -53,13 +53,6 @@ function taskChain(row: Record<string, unknown>): string[] {
   return [main, ...subs].filter((s) => s !== '');
 }
 
-// The requirement's value (₹ lakhs, the register's own unit). Unset reads
-// as a quiet dash, not ₹ 0.
-function fmtValue(v: unknown): string {
-  const n = Number(v ?? 0);
-  return n > 0 ? `₹ ${n.toLocaleString('en-IN', { maximumFractionDigits: 2 })}` : '—';
-}
-
 function fmtDay(v: unknown): string {
   if (v === null || v === undefined || String(v).trim() === '') return '—';
   const d = new Date(String(v));
@@ -106,6 +99,12 @@ export default function DsrPrsDetailPage() {
   }, []);
 
   const [prOpen, setPrOpen] = useState(false);
+  // Filters over the raised-requirements table: task/sub task, status stage
+  // and BOQ ref — the same distinct-words rule the register pickers use, so a
+  // pick only offers a value some loaded row carries.
+  const [prFilterTask, setPrFilterTask] = useState('');
+  const [prFilterStage, setPrFilterStage] = useState('');
+  const [prFilterBoq, setPrFilterBoq] = useState('');
   // The PR currently being edited (a sub-row's "Edit DSR requirement").
   const [prEdit, setPrEdit] = useState<RecordRow | null>(null);
   const [prPrefill, setPrPrefill] = useState<{ item: string; dsrRef: string; dsrTask: string; project: string | null } | null>(null);
@@ -171,6 +170,43 @@ export default function DsrPrsDetailPage() {
     return out;
   }, [dsr]);
 
+  // The three filter pickers over the raised-requirements table. The offer
+  // list is the distinct words already on the loaded rows, so a pick never
+  // reads "0 of N" — the same rule the register pickers use.
+  const prFilterOptions = useMemo(() => {
+    const distinctOf = (get: (p: RecordRow) => string): string[] =>
+      [...new Set(prs.map(get).map((s) => s.trim()).filter(Boolean))].sort();
+    const boqShownOf = (p: RecordRow): string => {
+      const graduated = Array.isArray(p.data.graduatedToBoq)
+        ? (p.data.graduatedToBoq as unknown[]).map((g) => String(g)).filter(Boolean).join(', ')
+        : '';
+      return graduated || String(p.data.boqRef ?? '').trim();
+    };
+    return {
+      tasks: distinctOf((p) => String(p.data.dsrTask ?? '')),
+      stages: distinctOf((p) => String(p.data.stage ?? '')),
+      boqs: distinctOf(boqShownOf),
+    };
+  }, [prs]);
+
+  const visiblePrs = useMemo(() => {
+    if (!prFilterTask && !prFilterStage && !prFilterBoq) return prs;
+    return prs.filter((p) => {
+      const boqShown = (() => {
+        const graduated = Array.isArray(p.data.graduatedToBoq)
+          ? (p.data.graduatedToBoq as unknown[]).map((g) => String(g)).filter(Boolean).join(', ')
+          : '';
+        return graduated || String(p.data.boqRef ?? '').trim();
+      })();
+      if (prFilterTask && String(p.data.dsrTask ?? '').trim() !== prFilterTask) return false;
+      if (prFilterStage && String(p.data.stage ?? '').trim() !== prFilterStage) return false;
+      if (prFilterBoq && boqShown !== prFilterBoq) return false;
+      return true;
+    });
+  }, [prs, prFilterTask, prFilterStage, prFilterBoq]);
+
+  const anyPrFilter = prFilterTask !== '' || prFilterStage !== '' || prFilterBoq !== '';
+
   // A flat register: one row per raised requirement — a new DSR requirement
   // adds a new record row (like BQ-0024 / BQ-0025 of the same BQ number),
   // not a nested entry under the task row. The requirement's task is shown
@@ -178,11 +214,10 @@ export default function DsrPrsDetailPage() {
   // "not tied to a task".
   const taskRows = useMemo(() => {
     const rows: React.ReactNode[][] = [];
-    // The record's stage + action: the register's own rule (Edit while
-    // draft / rework, Details once the chain is live or settled), the
-    // button beside the chip.
+    // Before approval the row keeps Edit; once approved only Details —
+    // an approved requirement is settled, no more editing.
     const prAction = (pr: RecordRow) =>
-      inApproval(pr.ref) || isApproved(pr.ref) ? (
+      isApproved(pr.ref) ? (
         <Button
           variant="primary"
           className="px-[9px] py-1 text-[12px]"
@@ -212,8 +247,9 @@ export default function DsrPrsDetailPage() {
         {prAction(pr)}
       </div>
     );
-    // prs is already filtered to this DSR on load.
-    for (const pr of prs) {
+    // prs is already filtered to this DSR on load; visiblePrs applies the
+    // task / status / BOQ-ref pickers above.
+    for (const pr of visiblePrs) {
       const stage = String(pr.data.stage ?? '');
       const srcTask = String(pr.data.dsrTask ?? '').trim();
       const lines = Array.isArray(pr.data.lines)
@@ -231,7 +267,6 @@ export default function DsrPrsDetailPage() {
         ? (pr.data.graduatedToBoq as unknown[]).map((g) => String(g)).filter(Boolean).join(', ')
         : '';
       const boqShown = graduated || boqRef;
-      const value = fmtValue(pr.data.value);
       rows.push([
         // Requirement cell: the item (the register's title field) on top,
         // its PR ref small underneath, the line-item toggle.
@@ -252,13 +287,10 @@ export default function DsrPrsDetailPage() {
           </div>
         </div>,
         // BOQ cell: the BQ lines it graduated into, else the source BOQ ref
-        // it buys against, else —.
+        // it buys against. A requirement raised off this DSR with neither
+        // is an indent — equipment not in the BOQ yet — and reads as one.
         <div key="boq" className="num text-[12px]" style={{ minWidth: 80, color: boqShown ? 'var(--text)' : 'var(--faint)' }}>
-          {boqShown || '—'}
-        </div>,
-        // Value cell: the requirement's estimated value (₹ lakhs).
-        <div key="value" className="num" style={{ minWidth: 80, color: value === '—' ? 'var(--faint)' : 'var(--text)' }}>
-          {value}
+          {boqShown || 'Indent'}
         </div>,
         // Task cell: the task it was raised for (or that it isn't).
         <div key="task" style={{ minWidth: 220, maxWidth: 420, color: srcTask ? 'var(--text)' : 'var(--faint)' }}>
@@ -272,7 +304,6 @@ export default function DsrPrsDetailPage() {
           rows.push([
             <span key={`d${i}`} />,
             <span key={`db${i}`} />,
-            <span key={`dv${i}`} />,
             <div key={`di${i}`} style={{ paddingLeft: 14, color: 'var(--muted)' }}>
               <span style={{ color: 'var(--faint)' }}>·</span> {String(it.item ?? '')}
               <span style={{ color: 'var(--faint)' }}>
@@ -286,14 +317,13 @@ export default function DsrPrsDetailPage() {
       }
     }
     return rows;
-  }, [prs, prType, openPrs, loadBoqRefs, inApproval, isApproved, openDetail, detailBusy, togglePrItems]);
+  }, [visiblePrs, prType, openPrs, loadBoqRefs, inApproval, isApproved, openDetail, detailBusy, togglePrItems]);
 
 
   const taskCols = useMemo(
     () => [
       { key: 'req', label: 'Requirement', align: 'left' as const },
       { key: 'boq', label: 'BOQ ref', align: 'left' as const },
-      { key: 'value', label: 'Value (₹L)', align: 'right' as const },
       { key: 'task', label: 'Task / sub task', align: 'left' as const },
       { key: 'prs', label: 'Status', align: 'left' as const },
     ],
@@ -352,7 +382,54 @@ export default function DsrPrsDetailPage() {
                 : 'Each raised requirement is its own row below — a new one adds a new record, not a row under the DSR.'
             }
           >
-            <DataTable columns={taskCols} rows={taskRows} empty="No requirements raised off this DSR yet — use “New DSR requirement” to add the first one." />
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center', padding: '10px 14px', flexWrap: 'wrap' }}>
+              <select
+                value={prFilterTask}
+                onChange={(e) => setPrFilterTask(e.target.value)}
+                className="rounded px-2 py-1 text-[12.5px] outline-none"
+                style={{ border: '1px solid var(--line)', background: 'var(--panel-2)', color: 'var(--ink)', minWidth: 200 }}
+              >
+                <option value="">Task / sub task — all</option>
+                {prFilterOptions.tasks.map((t) => (
+                  <option key={t} value={t}>{t}</option>
+                ))}
+              </select>
+              <select
+                value={prFilterStage}
+                onChange={(e) => setPrFilterStage(e.target.value)}
+                className="rounded px-2 py-1 text-[12.5px] outline-none"
+                style={{ border: '1px solid var(--line)', background: 'var(--panel-2)', color: 'var(--ink)', minWidth: 150 }}
+              >
+                <option value="">Status — all</option>
+                {prFilterOptions.stages.map((s) => (
+                  <option key={s} value={s}>{s}</option>
+                ))}
+              </select>
+              <select
+                value={prFilterBoq}
+                onChange={(e) => setPrFilterBoq(e.target.value)}
+                className="rounded px-2 py-1 text-[12.5px] outline-none"
+                style={{ border: '1px solid var(--line)', background: 'var(--panel-2)', color: 'var(--ink)', minWidth: 130 }}
+              >
+                <option value="">BOQ ref — all</option>
+                {prFilterOptions.boqs.map((b) => (
+                  <option key={b} value={b}>{b}</option>
+                ))}
+              </select>
+              {anyPrFilter ? (
+                <Button
+                  variant="small"
+                  onClick={() => { setPrFilterTask(''); setPrFilterStage(''); setPrFilterBoq(''); }}
+                >
+                  Clear filters
+                </Button>
+              ) : null}
+              <span style={{ marginLeft: 'auto', fontSize: 12, color: 'var(--faint)' }}>
+                {visiblePrs.length} of {prs.length} requirement{prs.length === 1 ? '' : 's'}
+              </span>
+            </div>
+
+            <DataTable columns={taskCols} rows={taskRows} empty={anyPrFilter ? 'No requirements match the selected filters.' : 'No requirements raised off this DSR yet — use “New DSR requirement” to add the first one.'} />
           </Panel>
 
         </>
@@ -368,6 +445,7 @@ export default function DsrPrsDetailPage() {
             dsrTask: prPrefill.dsrTask,
             raisedBy: 'Site DSR',
           }}
+          excludeFields={['quantity', 'value']}
           initialProjectId={prPrefill.project ?? undefined}
           fieldOverrides={{
             // The task is a live picker off this DSR's task chain, not free
@@ -400,7 +478,7 @@ export default function DsrPrsDetailPage() {
                 className="w-full rounded px-2.5 py-1.5 text-[13px]"
                 style={{ border: '1px solid var(--line)', background: '#fff' }}
               >
-                <option value="">{boqRefs.length === 0 ? 'No BOQ lines yet' : 'Select a BOQ ref…'}</option>
+                <option value="">{boqRefs.length === 0 ? 'No BOQ lines yet' : 'No BOQ line — raise as indent'}</option>
                 {boqRefs.map((b) => (
                   <option key={b.ref} value={b.ref}>{b.ref} — {b.desc}</option>
                 ))}
@@ -425,6 +503,7 @@ export default function DsrPrsDetailPage() {
         <RecordForm
           type={prType}
           record={prEdit}
+          excludeFields={['quantity', 'value']}
           onCancel={() => setPrEdit(null)}
           onSubmit={async (body) => {
             await records.update(PR_KEY, prEdit.id, body);

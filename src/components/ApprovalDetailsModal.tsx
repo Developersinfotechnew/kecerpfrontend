@@ -43,6 +43,12 @@ export function ApprovalDetailsModal({
   const taskItems = r.fields
     .filter((f) => f.files && f.files.length > 0 && /plan tasks/i.test(f.label))
     .flatMap(toItems);
+  // Every other field whose rows carry files — a PR requirement's line-item
+  // documents (photo / drawing / quote per BQ line) — the same gallery, so
+  // the approver sees them instead of a collapsed count.
+  const docItems = r.fields
+    .filter((f) => f.files && f.files.length > 0 && !/site images|plan tasks/i.test(f.label))
+    .flatMap(toItems);
 
   /** The gallery grid: big square thumbnails for photos, download chips
    *  for documents, click a photo to open it full-size in the lightbox. */
@@ -294,7 +300,7 @@ export function ApprovalDetailsModal({
 
           {/* Big previews of the DSR's own uploads — the photo batches the
               text field list above can only summarise. */}
-          {siteItems.length > 0 || taskItems.length > 0 ? (
+          {siteItems.length > 0 || taskItems.length > 0 || docItems.length > 0 ? (
             <div className="mt-4">
               <div
                 className="mb-1.5 text-[11px] font-semibold uppercase tracking-wide"
@@ -304,6 +310,7 @@ export function ApprovalDetailsModal({
               </div>
               {siteItems.length > 0 ? gallery(siteItems, `Site images (${siteItems.length})`) : null}
               {taskItems.length > 0 ? gallery(taskItems, `Task files (${taskItems.length})`) : null}
+              {docItems.length > 0 ? gallery(docItems, `Documents (${docItems.length})`) : null}
             </div>
           ) : null}
 

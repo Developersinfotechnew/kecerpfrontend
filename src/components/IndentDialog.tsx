@@ -24,10 +24,24 @@ import type { RecordRow } from '@/lib/types';
 export const BOQ_KEY = 'boq_register';
 export const IND_KEY = 'boq_indents';
 
-/** An indent's item line as it is stored: the boq_register ref + quantity. */
+/**
+ * An indent's item line as it is stored: the boq_register ref + quantity,
+ * with the free-text description and UoM of an indent item that is NOT on
+ * the BOQ — the shape the equipment-requirement graduation writes.
+ *
+ * Equipment reqs raised from the Equipment Req screen are indents for goods
+ * the BOQ never carried, so when their approval chain clears they graduate
+ * into this register as lines whose `boqRef` is the source PR ref, not a
+ * BOQ row. The desk re-joins the live BOQ register at render time, so those
+ * lines print their own description and unit instead of a BOQ lookup.
+ */
 export interface IndentLine {
   boqRef: string;
   qty: number;
+  /** Free-text item description; absent on lines raised from the BOQ. */
+  item?: string;
+  /** Free-text unit of measure; absent on lines raised from the BOQ. */
+  uom?: string;
 }
 
 /**
@@ -142,8 +156,17 @@ export function linesOf(row: RecordRow): IndentLine[] {
   for (const r of raw) {
     if (!r || typeof r !== 'object') continue;
     const ref = String((r as { boqRef?: unknown }).boqRef ?? '').trim();
-    if (!ref) continue;
-    out.push({ boqRef: ref, qty: Number((r as { qty?: unknown }).qty) || 0 });
+    // A graduated equipment line carries no BOQ ref — its description is
+    // the line's identity; drop empty rows without either.
+    if (ref === '' && String((r as { item?: unknown }).item ?? '').trim() === '') continue;
+    const qty = Number((r as { qty?: unknown }).qty) || 0;
+    const item = String((r as { item?: unknown }).item ?? '').trim();
+    const uom = String((r as { uom?: unknown }).uom ?? '').trim();
+    out.push(
+      item !== ''
+        ? { boqRef: ref, qty, item, ...(uom !== '' ? { uom } : {}) }
+        : { boqRef: ref, qty },
+    );
   }
   return out;
 }
@@ -386,17 +409,18 @@ export function IndentDialog({
           ? `Item ${b.ref}: this is a lump-sum line (amount only, no BOQ qty), so it can be indented once at qty 1.`
           : `Item ${b.ref}: indent qty ${qtyf(n)} is above the balance of ${qtyf(bal)}.`;
       }
-      // Objection 4: a line with no price would save an indent worth ₹0 and
-      // leave the desk's Indented total where it was. Say so instead of
-      // writing a silently worthless document. A lump-sum line is priced from
-      // its amount, so only a line with neither a rate nor an amount lands
-      // here.
-      if (rateOf(b.ref) <= 0 && !firstErr) {
-        firstErr = money
-          ? `Item ${b.ref}: no rate and no amount, so this line would indent at ₹0. Price it on the BOQ tab first.`
-          : `Item ${b.ref}: the BOQ line has no price yet. Price it on the BOQ tab first.`;
-      }
+      // Unpriced lines are indentable: the indent saves and commercial prices
+      // the item from here — the line's est. amount reads ₹0 until a rate or
+      // amount is set on the BOQ tab. Nothing blocks the save on a price.
       lines.push({ boqRef: b.ref, qty: n });
+    }
+    // Item lines on the row being edited — graduated equipment lines, a
+    // free-text description without a BOQ join — carry over unchanged:
+    // this dialog edits BOQ lines only, so saving must not drop them.
+    if (existing) {
+      for (const l of linesOf(existing)) {
+        if (l.item !== undefined) lines.push(l);
+      }
     }
     if (lines.length === 0) firstErr = firstErr || 'Enter an indent quantity for at least one item.';
     if (!prNo.trim()) firstErr = firstErr || 'PR number is required.';
@@ -583,7 +607,7 @@ export function IndentDialog({
               <thead style={{ background: 'var(--panel-2)' }}>
                 <tr>
                   {(money
-                    ? ['Item no', 'Description', 'Unit', 'BOQ qty', 'Balance', 'Rate', 'Indent qty', 'Amount']
+                    ? ['Item no', 'Description', 'Unit', 'BOQ qty', 'Balance', 'Indent qty', 'Amount']
                     : ['Item no', 'Description', 'Unit', 'BOQ qty', 'Balance', 'Indent qty']
                   ).map((h, i) => (
                     <th
@@ -605,7 +629,7 @@ export function IndentDialog({
               <tbody>
                 {shown.length === 0 ? (
                   <tr>
-                    <td colSpan={money ? 8 : 6} className="px-3 py-6 text-center" style={{ color: 'var(--muted)' }}>
+                    <td colSpan={money ? 7 : 6} className="px-3 py-6 text-center" style={{ color: 'var(--muted)' }}>
                       {boq.length === 0 ? 'Add BOQ items first.' : 'No items match the filter.'}
                     </td>
                   </tr>
@@ -633,31 +657,6 @@ export function IndentDialog({
                         <td className="num px-2 py-1.5 text-right" style={{ border: '1px solid var(--line)', color: isCap && bal < 0 ? 'var(--danger)' : undefined }} title="Balance">
                           {isCap ? qtyf(bal) : '—'}
                         </td>
-                        {money ? (
-                        <td
-                          className="num px-2 py-1.5 text-right"
-                          style={{
-                            border: '1px solid var(--line)',
-                            color:
-                              rateOf(b.ref) <= 0
-                                ? 'var(--danger)'
-                                : lump || !hasQ
-                                  ? 'var(--warn)'
-                                  : undefined,
-                          }}
-                          title={
-                            Number(b.data.rate) > 0
-                              ? 'BOQ rate'
-                              : lump
-                                ? 'Lump sum: the indent is priced at this line’s whole amount, once. Add the BOQ qty on the BOQ tab to price it per unit.'
-                                : hasQ
-                                  ? 'No BOQ rate set; using the rate derived from the item amount (amount ÷ qty).'
-                                  : 'No rate and no amount on this BOQ line, so it cannot be priced. Add one on the BOQ tab.'
-                          }
-                        >
-                          {rateOf(b.ref) > 0 ? `₹${inr(rateOf(b.ref))}` : 'no rate'}
-                        </td>
-                        ) : null}
                         <td className="px-2 py-1.5" style={{ border: '1px solid var(--line)' }}>
                           <input
                             inputMode="decimal"
