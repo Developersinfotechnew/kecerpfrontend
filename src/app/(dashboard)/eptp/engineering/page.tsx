@@ -1,22 +1,95 @@
 'use client';
 
-import { Button, Chip, DataTable, PageHead, Panel } from '@/components/ui';
+import { useCallback, useEffect, useState } from 'react';
+import { useRouter } from 'next/navigation';
+
+import { Button, Chip, DataTable, Notice, PageHead, Panel } from '@/components/ui';
+import { useProjectData } from '@/lib/project-data';
+import { records } from '@/lib/services';
+import type { RecordRow } from '@/lib/types';
 
 const CODE = ({ children }: { children: React.ReactNode }) => (
   <span className="num text-[12px]" style={{ color: 'var(--muted)' }}>{children}</span>
 );
 
-/** Technology and engineering — technology transfer and the deliverable register. */
+// Status → chip tone for the registers' stored status values.
+const statusTone = (s: string): 'ok' | 'warn' | 'bad' | 'mute' =>
+  s === 'Approved' || s === 'Issued' ? 'ok' : s === 'Rejected' ? 'bad' : s === 'In progress' ? 'mute' : 'warn';
+
+/** Technology and engineering — both registers read live from the project. */
 export default function EptpEngineeringPage() {
+  const router = useRouter();
+  const { current: p } = useProjectData();
+
+  const [ttRows, setTtRows] = useState<RecordRow[]>([]);
+  const [mdrRows, setMdrRows] = useState<RecordRow[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const pid = p?.id;
+      const [tt, mdr] = await Promise.all([
+        records.list('technology_transfer', { projectId: pid, limit: 200 }),
+        records.list('engineering_deliverables', { projectId: pid, limit: 200 }),
+      ]);
+      setTtRows(tt.items);
+      setMdrRows(mdr.items);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not load the registers');
+    } finally {
+      setLoading(false);
+    }
+  }, [p?.id]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const ttTable = ttRows.length === 0
+    ? [['No technology transfer items yet', 'Add items to the Technology transfer register and they build here', '', '']]
+    : ttRows.map((r) => [
+        String(r.data.item ?? ''),
+        String(r.data.owner ?? ''),
+        <Chip key="s" tone={statusTone(String(r.data.status ?? ''))}>{String(r.data.status ?? '')}</Chip>,
+        String(r.data.evidence ?? ''),
+      ]);
+
+  const mdrTable = mdrRows.length === 0
+    ? [['No deliverables yet', 'Issue documents under the Engineering deliverables register', '', '', '', '']]
+    : mdrRows.map((r) => [
+        <CODE key="c">{String(r.data.documentNo ?? r.ref ?? '')}</CODE>,
+        String(r.data.documentTitle ?? ''),
+        String(r.data.discipline ?? '').trim(),
+        String(r.data.rev0Date ?? r.data.revADate ?? r.data.revPDate ?? '—'),
+        <Chip key="s" tone={statusTone(String(r.data.status ?? ''))}>{String(r.data.status ?? '')}</Chip>,
+        String(r.data.owner ?? ''),
+      ]);
+
   return (
     <>
       <PageHead
         title="Technology & engineering"
         description="Technology transfer package, design basis and the Master Document Register (MDR/DCI) for every engineering deliverable."
-        actions={<Button variant="primary">Issue deliverable</Button>}
+        actions={
+          <>
+            <Button onClick={() => void load()}>Refresh</Button>
+            <Button variant="primary" onClick={() => router.push('/registers/engineering_deliverables?new=1')}>
+              Issue deliverable
+            </Button>
+          </>
+        }
       />
 
-      <Panel title="Technology transfer register" bodyless>
+      {error ? <Notice>{error}</Notice> : null}
+
+      <Panel
+        title="Technology transfer register"
+        sub={loading ? 'Loading' : `${ttRows.length} item${ttRows.length === 1 ? '' : 's'}`}
+        bodyless
+      >
         <DataTable
           columns={[
             { key: 'i', label: 'Item' },
@@ -24,32 +97,25 @@ export default function EptpEngineeringPage() {
             { key: 's', label: 'Status' },
             { key: 'e', label: 'Evidence' },
           ]}
-          rows={[
-            ['Process know-how & design basis', 'Technology Lead', <Chip key="s" tone="ok">Approved</Chip>, 'Design basis Rev-B'],
-            ['Mass & energy balance', 'Technology Lead', <Chip key="s" tone="ok">Approved</Chip>, 'Balance sheet Rev-A'],
-            ['CSTR configuration', 'Technology Lead', <Chip key="s" tone="ok">Approved</Chip>, 'Process philosophy note'],
-            ['Upgradation & gas-handling philosophy', 'Technology Lead', <Chip key="s" tone="warn">Under review</Chip>, 'Draft circulated'],
-          ]}
+          rows={ttTable}
         />
       </Panel>
 
-      <Panel title="Engineering deliverable register (MDR)" sub="Draft → Review → Approved → Issued for RFQ/EPC" bodyless>
+      <Panel
+        title="Engineering deliverable register (MDR)"
+        sub={`Draft → Review → Approved → Issued for RFQ/EPC · ${loading ? 'Loading' : `${mdrRows.length} document${mdrRows.length === 1 ? '' : 's'}`}`}
+        bodyless
+      >
         <DataTable
           columns={[
             { key: 'no', label: 'Doc no.' },
             { key: 't', label: 'Title' },
             { key: 'd', label: 'Discipline' },
-            { key: 'r', label: 'Rev' },
+            { key: 'rev', label: 'Rev date' },
             { key: 's', label: 'Status' },
-            { key: 'p', label: 'Prepared / approved' },
+            { key: 'o', label: 'Owner' },
           ]}
-          rows={[
-            [<CODE key="c">EPTP-PRO-PFD-001</CODE>, 'Process flow diagram', 'Process', <CODE key="r">B</CODE>, <Chip key="s" tone="ok">Approved</Chip>, 'Process Lead / Eng. Mgr'],
-            [<CODE key="c">EPTP-MEC-DTS-014</CODE>, 'Digester agitator datasheet', 'Mechanical', <CODE key="r">A</CODE>, <Chip key="s" tone="warn">Review</Chip>, 'Mech. Engineer / —'],
-            [<CODE key="c">EPTP-CIV-GA-002</CODE>, 'Digester foundation GA', 'Civil', <CODE key="r">C</CODE>, <Chip key="s" tone="ok">Issued for RFQ</Chip>, 'Civil Engineer / Eng. Mgr'],
-            [<CODE key="c">EPTP-ELE-SLD-005</CODE>, 'LT single line diagram', 'Electrical', <CODE key="r">A</CODE>, <Chip key="s" tone="mute">Draft</Chip>, 'Elec. Engineer / —'],
-            [<CODE key="c">EPTP-INS-IDX-003</CODE>, 'Instrument index', 'Instrumentation', <CODE key="r">A</CODE>, <Chip key="s" tone="mute">Draft</Chip>, 'Inst. Engineer / —'],
-          ]}
+          rows={mdrTable}
         />
       </Panel>
     </>

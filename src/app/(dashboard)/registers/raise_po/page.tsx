@@ -18,6 +18,35 @@ const STATUS_TONE: Record<string, 'ok' | 'info' | 'warn' | 'bad' | 'mute'> = {
   Closed: 'mute',
 };
 
+/**
+ * The vendor's side of a raised order: did the vendor receive it, review it,
+ * accept it or reject it. Tracked on the acknowledgement tab — a word, a day
+ * and a note on the PO row, not a new register.
+ */
+const VENDOR_ACK_WORDS = ['Not notified', 'Received', 'Reviewed', 'Accepted', 'Rejected'] as const;
+const VENDOR_ACK_TONE: Record<string, 'ok' | 'info' | 'warn' | 'bad' | 'mute'> = {
+  'Not notified': 'mute',
+  Received: 'info',
+  Reviewed: 'warn',
+  Accepted: 'ok',
+  Rejected: 'bad',
+};
+
+/**
+ * Expediting log words: the delivery's live state against the promise. The
+ * register's own status field owns the options — this tone map just colours
+ * the chip.
+ */
+const EXP_WORDS = ['On track', 'Dispatched', 'Delayed', 'Escalated', 'Delivered', 'Closed'];
+const EXP_TONE: Record<string, 'ok' | 'info' | 'warn' | 'bad' | 'mute'> = {
+  'On track': 'ok',
+  Dispatched: 'info',
+  Delayed: 'warn',
+  Escalated: 'bad',
+  Delivered: 'ok',
+  Closed: 'mute',
+};
+
 const SERVICE_LINES = ['EPC', 'PMC', 'EPTP', 'O&M'];
 const DISCIPLINES = ['Process', 'Civil', 'Mechanical', 'Electrical', 'Instrumentation', 'Commissioning'];
 
@@ -42,12 +71,57 @@ export default function RaisePoPage() {
   const [vendors, setVendors] = useState<string[]>([]);
   const [creatingManual, setCreatingManual] = useState(false);
 
+  // The delivery tail that follows an accepted PO: the expediting rows this
+  // screen's acknowledgements open. Loaded alongside the POs so the ack tab
+  // can show a PO's delivery state next to its vendor's word.
+  const [exps, setExps] = useState<RecordRow[]>([]);
+  const [expBusy, setExpBusy] = useState<string | null>(null);
+  const saveExp = useCallback(async (row: RecordRow, status: string) => {
+    setExpBusy(row.id);
+    try {
+      await records.update('expediting_logs', row.id, { data: { status } });
+      toast(`Expediting ${row.ref} marked ${status}.`, 'ok');
+      setExps((prev) => prev.map((e) => (e.id === row.id ? { ...e, data: { ...e.data, status } } : e)));
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Could not update expediting status', 'warn');
+    } finally {
+      setExpBusy(null);
+    }
+  }, []);
+
+  // The acknowledgement tab: a per-row editor that saves the vendor's side of
+  // the order back onto the PO itself.
+  const [poTab, setPoTab] = useState<'orders' | 'ack'>('orders');
+  const [ackBusy, setAckBusy] = useState<string | null>(null);
+  const saveAck = useCallback(
+    async (row: RecordRow, patch: { vendorAck: string; vendorAckOn: string; vendorAckNote: string }) => {
+      setAckBusy(row.id);
+      try {
+        await records.update('purchase_orders', row.id, { data: patch });
+        toast('Vendor acknowledgement updated.', 'ok');
+        setPos((prev) => prev.map((p) => (p.id === row.id ? { ...p, data: { ...p.data, ...patch } } : p)));
+        // An 'Accepted' save may have opened (and stamped) this PO's
+        // expediting row server-side, so pull the delivery register fresh.
+        records.list('expediting_logs', { limit: 500 }).then((r) => setExps(r.items)).catch(() => {});
+      } catch (err) {
+        toast(err instanceof Error ? err.message : 'Could not save acknowledgement', 'warn');
+      } finally {
+        setAckBusy(null);
+      }
+    },
+    [],
+  );
+
   const load = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      const r = await records.list('purchase_orders', { limit: 500 });
+      const [r, e] = await Promise.all([
+        records.list('purchase_orders', { limit: 500 }),
+        records.list('expediting_logs', { limit: 500 }),
+      ]);
       setPos(r.items);
+      setExps(e.items);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not load purchase orders');
     } finally {
@@ -312,24 +386,206 @@ export default function RaisePoPage() {
               </div>
             </div>
           ) : null}
-          <DataTable
-            columns={[
-              { key: 'ref', label: 'PO' },
-              { key: 'item', label: 'Item' },
-              { key: 'vendor', label: 'Vendor' },
-              { key: 'line', label: 'Service line' },
-              { key: 'disc', label: 'Discipline' },
-              { key: 'val', label: 'Value (₹L)', align: 'right' },
-              { key: 'pr', label: 'PR ref' },
-              { key: 'aw', label: 'Award ref' },
-              { key: 'status', label: 'Status' },
-              { key: 'a', label: '' },
-            ]}
-            rows={rows}
-            empty="No purchase orders yet."
-          />
+          {/* Tab bar: the orders register and the vendor-acknowledgement desk.
+              Same underlined-tab pattern the RFQ desk uses. */}
+          <div
+            className="mt-[10px] flex gap-1 px-4"
+            style={{ borderBottom: '1px solid var(--line)' }}
+            role="tablist"
+          >
+            {(
+              [
+                ['orders', 'Purchase orders'],
+                ['ack', 'Vendor acknowledgement'],
+              ] as const
+            ).map(([k, label]) => (
+              <button
+                key={k}
+                role="tab"
+                aria-selected={poTab === k}
+                onClick={() => setPoTab(k)}
+                className="whitespace-nowrap px-3.5 py-2 text-[13px] font-medium"
+                style={{
+                  border: 'none',
+                  background: 'transparent',
+                  color: poTab === k ? 'var(--accent)' : 'var(--muted)',
+                  borderBottom: poTab === k ? '2px solid var(--accent)' : '2px solid transparent',
+                  marginBottom: '-1px',
+                  cursor: 'pointer',
+                }}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+
+          {poTab === 'ack' ? (
+          <>
+            <DataTable
+              columns={[
+                { key: 'ref', label: 'PO' },
+                { key: 'item', label: 'Item' },
+                { key: 'vendor', label: 'Vendor' },
+                { key: 'val', label: 'Value (₹L)', align: 'right' },
+                { key: 'ack', label: 'Acknowledgement' },
+                { key: 'save', label: 'Vendor ack', align: 'right' },
+              ]}
+              rows={
+                pos.length === 0
+                  ? [[loading ? 'Loading…' : 'No purchase orders yet.']]
+                  : pos.map((p): React.ReactNode[] => [
+                      <span key="ref" className="text-[12px]" style={{ color: 'var(--muted)' }}>{p.ref}</span>,
+                      String(p.data.item ?? ''),
+                      String(p.data.vendor ?? ''),
+                      <span key="val">₹{Number(p.data.value ?? 0).toLocaleString('en-IN', { maximumFractionDigits: 2 })}</span>,
+                      <AckEditor
+                        key={`ack-${p.data.vendorAck ?? 'Not notified'}-${p.data.vendorAckOn ?? ''}-${p.data.vendorAckNote ?? ''}`}
+                        value={String(p.data.vendorAck ?? 'Not notified')}
+                        on={String(p.data.vendorAckOn ?? '')}
+                        note={String(p.data.vendorAckNote ?? '')}
+                        busy={ackBusy === p.id}
+                        onSave={(patch) => void saveAck(p, patch)}
+                      />,
+                      <Chip key="acktone" tone={VENDOR_ACK_TONE[String(p.data.vendorAck ?? 'Not notified')] ?? 'mute'}>
+                        {String(p.data.vendorAck ?? 'Not notified')}
+                      </Chip>,
+                    ])
+              }
+              empty="No purchase orders yet."
+            />
+
+            {/* The accepted deliveries: one expediting row per PO, opened the
+                moment its acknowledgement saved 'Accepted'. The full tracker
+                lives in the Expediting log register; this is the desk view. */}
+            {exps.length > 0 ? (
+              <div style={{ borderTop: '1px solid var(--line)' }}>
+                <div
+                  className="px-4 py-2 text-[12px] font-semibold"
+                  style={{ color: 'var(--muted)', borderBottom: '1px solid var(--line)' }}
+                >
+                  Accepted deliveries · expediting
+                </div>
+                <DataTable
+                  columns={[
+                    { key: 'po', label: 'PO' },
+                    { key: 'item', label: 'Item' },
+                    { key: 'promised', label: 'Promised' },
+                    { key: 'expd', label: 'Expected' },
+                    { key: 'stat', label: 'Status', align: 'right' },
+                  ]}
+                  rows={exps.map((e): React.ReactNode[] => {
+                    const st = String(e.data.status ?? 'On track');
+                    return [
+                      <span key="po" className="text-[12px]" style={{ color: 'var(--muted)' }}>{String(e.data.poRef ?? e.ref)}</span>,
+                      String(e.data.item ?? ''),
+                      String(e.data.promisedDate ?? '') || '—',
+                      String(e.data.expectedDate ?? '') || '—',
+                      <span key="stat" className="flex items-center justify-end gap-2">
+                        <select
+                          value={st}
+                          onChange={(ev) => void saveExp(e, ev.target.value)}
+                          disabled={expBusy === e.id}
+                          className="rounded px-1.5 py-1 text-[12px]"
+                          style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }}
+                        >
+                          {EXP_WORDS.map((w) => (
+                            <option key={w} value={w}>{w}</option>
+                          ))}
+                        </select>
+                        <Chip tone={EXP_TONE[st] ?? 'mute'}>{st}</Chip>
+                      </span>,
+                    ];
+                  })}
+                  empty="No deliveries in expediting yet — save a PO's acknowledgement as Accepted to open its row."
+                />
+              </div>
+            ) : null}
+          </>
+          ) : (
+            <DataTable
+              columns={[
+                { key: 'ref', label: 'PO' },
+                { key: 'item', label: 'Item' },
+                { key: 'vendor', label: 'Vendor' },
+                { key: 'line', label: 'Service line' },
+                { key: 'disc', label: 'Discipline' },
+                { key: 'val', label: 'Value (₹L)', align: 'right' },
+                { key: 'pr', label: 'PR ref' },
+                { key: 'aw', label: 'Award ref' },
+                { key: 'status', label: 'Status' },
+                { key: 'a', label: '' },
+              ]}
+              rows={rows}
+              empty="No purchase orders yet."
+            />
+          )}
         </Panel>
       )}
     </>
+  );
+}
+
+/**
+ * The acknowledgement editor on a PO row: the status word, the day it was
+ * reached and a free-text note, saved back onto the PO. Drafts are local to
+ * the row; Save is the only thing that touches the record.
+ */
+function AckEditor({
+  value,
+  on,
+  note,
+  busy,
+  onSave,
+}: {
+  value: string;
+  on: string;
+  note: string;
+  busy: boolean;
+  onSave: (patch: { vendorAck: string; vendorAckOn: string; vendorAckNote: string }) => void;
+}) {
+  const [ack, setAck] = useState(value);
+  const [ackOn, setAckOn] = useState(on);
+  const [ackNote, setAckNote] = useState(note);
+  const dirty = ack !== value || ackOn !== on || ackNote !== note;
+  const inputStyle: React.CSSProperties = {
+    border: '1px solid var(--line)',
+    background: 'var(--panel)',
+    color: 'var(--text)',
+    borderRadius: 6,
+    fontSize: 12,
+    padding: '4px 8px',
+    outline: 'none',
+  };
+  return (
+    <div className="flex flex-wrap items-center gap-2">
+      <select
+        value={ack}
+        aria-label="Vendor acknowledgement status"
+        onChange={(e) => setAck(e.target.value)}
+        style={inputStyle}
+      >
+        {VENDOR_ACK_WORDS.map((w) => (
+          <option key={w} value={w}>{w}</option>
+        ))}
+      </select>
+      <input
+        type="date"
+        value={ackOn}
+        aria-label="Acknowledgement date"
+        onChange={(e) => setAckOn(e.target.value)}
+        style={inputStyle}
+      />
+      <input
+        type="text"
+        value={ackNote}
+        placeholder="Note (optional)"
+        aria-label="Acknowledgement note"
+        onChange={(e) => setAckNote(e.target.value)}
+        style={{ ...inputStyle, width: 160 }}
+      />
+      <Button variant="small" disabled={busy || !dirty} onClick={() => onSave({ vendorAck: ack, vendorAckOn: ackOn, vendorAckNote: ackNote })}>
+        {busy ? 'Saving…' : 'Save'}
+      </Button>
+    </div>
   );
 }

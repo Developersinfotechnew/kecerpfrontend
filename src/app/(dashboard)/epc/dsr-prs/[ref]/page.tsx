@@ -31,6 +31,9 @@ const PR_STAGE_TONE: Record<string, 'ok' | 'info' | 'warn' | 'bad' | 'mute'> = {
   'Commercial approval': 'warn',
   'PM approval': 'warn',
   'Mgmt approval': 'warn',
+  // A DSR requirement that cleared its sign-off chain and graduated into the
+  // BOQ register: terminal word, green, like every approved register row.
+  Approved: 'ok',
   'RFQ sent': 'info',
   'Quotes received': 'info',
   'PO raised': 'ok',
@@ -48,6 +51,13 @@ function taskChain(row: Record<string, unknown>): string[] {
           .map((s) => String(s ?? '').trim())
           .filter((s) => s !== '');
   return [main, ...subs].filter((s) => s !== '');
+}
+
+// The requirement's value (₹ lakhs, the register's own unit). Unset reads
+// as a quiet dash, not ₹ 0.
+function fmtValue(v: unknown): string {
+  const n = Number(v ?? 0);
+  return n > 0 ? `₹ ${n.toLocaleString('en-IN', { maximumFractionDigits: 2 })}` : '—';
 }
 
 function fmtDay(v: unknown): string {
@@ -161,21 +171,24 @@ export default function DsrPrsDetailPage() {
     return out;
   }, [dsr]);
 
-  // One row per task; each task's already-raised PRs sit under it as
-  // indented sub-rows (PR ref, item, expandable line items, stage chip).
-  const { taskRows, unfiledRows, unfiledCount } = useMemo(() => {
+  // A flat register: one row per raised requirement — a new DSR requirement
+  // adds a new record row (like BQ-0024 / BQ-0025 of the same BQ number),
+  // not a nested entry under the task row. The requirement's task is shown
+  // on its own row; a requirement raised off the DSR itself reads
+  // "not tied to a task".
+  const taskRows = useMemo(() => {
     const rows: React.ReactNode[][] = [];
-    // The screen's unfiled PRs: their own panel below, not sub-rows under
-    // the task table's two columns (that reuse is what read as "bad UI").
-    const unRows: React.ReactNode[][] = [];
-    const placed = new Set<RecordRow>();
-    // One stage + action builder for task sub-rows and the unfiled panel:
-    // the register's own rule (Edit while draft / rework, Details once the
-    // chain is live or settled). Task sub-rows keep the button beside the
-    // chip; the unfiled panel gives the button its own column.
+    // The record's stage + action: the register's own rule (Edit while
+    // draft / rework, Details once the chain is live or settled), the
+    // button beside the chip.
     const prAction = (pr: RecordRow) =>
       inApproval(pr.ref) || isApproved(pr.ref) ? (
-        <Button variant="small" disabled={detailBusy} onClick={() => void openDetail(pr.ref)}>
+        <Button
+          variant="primary"
+          className="px-[9px] py-1 text-[12px]"
+          disabled={detailBusy}
+          onClick={() => void openDetail(pr.ref)}
+        >
           Details
         </Button>
       ) : (
@@ -190,123 +203,77 @@ export default function DsrPrsDetailPage() {
           Edit DSR requirement
         </Button>
       );
+    // The pre-chain stage word reads "Pending" on this screen — the client's
+    // label for a requirement just raised. The stored stage and every other
+    // module still call it "Site requirement".
     const stageCell = (pr: RecordRow, stage: string) => (
       <div className="flex flex-wrap items-center gap-2">
-        <Chip tone={PR_STAGE_TONE[stage] ?? 'mute'}>{stage || '—'}</Chip>
+        <Chip tone={PR_STAGE_TONE[stage] ?? 'mute'}>{stage === 'Site requirement' ? 'Pending' : stage || '—'}</Chip>
         {prAction(pr)}
       </div>
     );
-    for (const label of taskLabels) {
-      const all = prs;
-      const prsOfTask = all.filter(
-        (pr) => placed.has(pr) || String(pr.data.dsrTask ?? '').trim() === label,
-      );
-      prsOfTask.forEach((pr) => placed.add(pr));
-      const chain = label.split(' › ');
-      rows.push([
-        // The level chain: the main task in ink, each sub task under it.
-        <div key="task" style={{ minWidth: 220, maxWidth: 420 }}>
-          <span className="font-medium">{chain[0]}</span>
-          {chain.slice(1).map((seg, i) => (
-            <div key={i} className="flex items-center gap-1.5" style={{ paddingLeft: 10 + i * 12 }}>
-              <span style={{ color: 'var(--faint)' }}>└</span>
-              <span style={{ color: 'var(--text)' }}>{seg}</span>
-            </div>
-          ))}
-          <div className="text-[10.5px]" style={{ color: 'var(--faint)' }}>
-            {chain.length} level{chain.length > 1 ? 's' : ''} deep
-          </div>
-        </div>,
-        // The raise action is the header's "New DSR requirement" button
-        // only — per-row buttons read as one too many in the table.
-        prsOfTask.length > 0 ? (
-          <Chip key="prs" tone="ok">{prsOfTask.length} requirement{prsOfTask.length > 1 ? 's' : ''} raised</Chip>
-        ) : (
-          <Chip key="prs" tone="mute">none yet</Chip>
-        ),
-      ]);
-      // Sub-rows: each PR raised off this DSR for this task.
-      for (const pr of prsOfTask) {
-        const stage = String(pr.data.stage ?? '');
-        const lines = Array.isArray(pr.data.lines)
-          ? ((pr.data.lines as unknown[]) as Record<string, unknown>[])
-          : [];
-        // Drop legacy/empty rows so "show N items" never lists blanks.
-        const items = lines.filter(
-          (l) => String(l.item ?? '').trim() !== '' || Number(l.qty ?? 0) > 0,
-        );
-        const open = openPrs.has(pr.ref);
-        rows.push([
-          <div key="sub" style={{ paddingLeft: 10 }}>
-            <span className="num text-[11px]" style={{ color: 'var(--faint)' }}>└ {pr.ref}</span>
-            <div className="text-[12px]" style={{ color: 'var(--muted)' }}>
-              {String(pr.data.item ?? '') || '—'}
-              {items.length > 0 ? (
-                <button
-                  type="button"
-                  onClick={() => togglePrItems(pr.ref)}
-                  className="ml-2 text-[11px] underline underline-offset-2"
-                  style={{ color: 'var(--faint)' }}
-                >
-                  {open ? 'hide' : 'show'} {items.length} line item{items.length > 1 ? 's' : ''}
-                </button>
-              ) : null}
-            </div>
-          </div>,
-          stageCell(pr, stage),
-        ]);
-        if (open && items.length > 0) {
-          for (const [i, it] of items.entries()) {
-            rows.push([
-              <div key={`di${i}`} style={{ paddingLeft: 30, color: 'var(--muted)' }}>
-                <span style={{ color: 'var(--faint)' }}>·</span> {String(it.item ?? '')}
-                <span style={{ color: 'var(--faint)' }}>
-                  {' '}· {String(it.qty ?? '')}
-                  {String(it.uom ?? '').trim() ? ` ${String(it.uom).trim()}` : ''}
-                </span>
-              </div>,
-              <span key={`ds${i}`} />,
-            ]);
-          }
-        }
-      }
-    }
-    // Catch-all: this DSR's PRs that name no task (raised off {ref}
-    // itself) would vanish from the table otherwise — they get their own
-    // panel with its own columns, below the task table.
-    const unfiled = prs.filter((pr) => !placed.has(pr));
-    for (const pr of unfiled) {
+    // prs is already filtered to this DSR on load.
+    for (const pr of prs) {
       const stage = String(pr.data.stage ?? '');
+      const srcTask = String(pr.data.dsrTask ?? '').trim();
       const lines = Array.isArray(pr.data.lines)
         ? ((pr.data.lines as unknown[]) as Record<string, unknown>[])
         : [];
+      // Drop legacy/empty rows so "show N items" never lists blanks.
       const items = lines.filter(
         (l) => String(l.item ?? '').trim() !== '' || Number(l.qty ?? 0) > 0,
       );
       const open = openPrs.has(pr.ref);
-      unRows.push([
-        <span key="r" className="num font-medium">{pr.ref}</span>,
-        <div key="i" style={{ color: 'var(--muted)' }}>
-          {String(pr.data.item ?? '') || '—'}
-          {items.length > 0 ? (
-            <button
-              type="button"
-              onClick={() => togglePrItems(pr.ref)}
-              className="ml-2 text-[11px] underline underline-offset-2"
-              style={{ color: 'var(--faint)' }}
-            >
-              {open ? 'hide' : 'show'} {items.length} line item{items.length > 1 ? 's' : ''}
-            </button>
-          ) : null}
+      const boqRef = String(pr.data.boqRef ?? '').trim();
+      // A cleared DSR requirement shows the BQ lines it graduated into —
+      // the backend stamps graduatedToBoq on the PR when its chain clears.
+      const graduated = Array.isArray(pr.data.graduatedToBoq)
+        ? (pr.data.graduatedToBoq as unknown[]).map((g) => String(g)).filter(Boolean).join(', ')
+        : '';
+      const boqShown = graduated || boqRef;
+      const value = fmtValue(pr.data.value);
+      rows.push([
+        // Requirement cell: the item (the register's title field) on top,
+        // its PR ref small underneath, the line-item toggle.
+        <div key="req" style={{ minWidth: 130 }}>
+          <div>{String(pr.data.item ?? '') || '—'}</div>
+          <div className="num text-[12px]" style={{ color: 'var(--muted)' }}>
+            {pr.ref}
+            {items.length > 0 ? (
+              <button
+                type="button"
+                onClick={() => togglePrItems(pr.ref)}
+                className="ml-1 underline underline-offset-2"
+                style={{ color: 'var(--faint)' }}
+              >
+                {open ? 'hide' : 'show'} {items.length} line item{items.length > 1 ? 's' : ''}
+              </button>
+            ) : null}
+          </div>
         </div>,
-        <Chip key="s" tone={PR_STAGE_TONE[stage] ?? 'mute'}>{stage || '—'}</Chip>,
-        prAction(pr),
+        // BOQ cell: the BQ lines it graduated into, else the source BOQ ref
+        // it buys against, else —.
+        <div key="boq" className="num text-[12px]" style={{ minWidth: 80, color: boqShown ? 'var(--text)' : 'var(--faint)' }}>
+          {boqShown || '—'}
+        </div>,
+        // Value cell: the requirement's estimated value (₹ lakhs).
+        <div key="value" className="num" style={{ minWidth: 80, color: value === '—' ? 'var(--faint)' : 'var(--text)' }}>
+          {value}
+        </div>,
+        // Task cell: the task it was raised for (or that it isn't).
+        <div key="task" style={{ minWidth: 220, maxWidth: 420, color: srcTask ? 'var(--text)' : 'var(--faint)' }}>
+          {srcTask ? srcTask : 'not tied to a task'}
+        </div>,
+        stageCell(pr, stage),
       ]);
+      // Detail row: each line item (description · qty · UoM) fanned out.
       if (open && items.length > 0) {
         for (const [i, it] of items.entries()) {
-          unRows.push([
+          rows.push([
             <span key={`d${i}`} />,
-            <div key={`di${i}`} style={{ paddingLeft: 10, color: 'var(--muted)' }}>
+            <span key={`db${i}`} />,
+            <span key={`dv${i}`} />,
+            <div key={`di${i}`} style={{ paddingLeft: 14, color: 'var(--muted)' }}>
               <span style={{ color: 'var(--faint)' }}>·</span> {String(it.item ?? '')}
               <span style={{ color: 'var(--faint)' }}>
                 {' '}· {String(it.qty ?? '')}
@@ -314,28 +281,21 @@ export default function DsrPrsDetailPage() {
               </span>
             </div>,
             <span key={`ds${i}`} />,
-            <span key={`da${i}`} />,
           ]);
         }
       }
     }
-    return { taskRows: rows, unfiledRows: unRows, unfiledCount: unfiled.length };
-  }, [taskLabels, prs, prType, openPrs, ref, dsr, loadBoqRefs, inApproval, isApproved, openDetail, detailBusy, togglePrItems]);
+    return rows;
+  }, [prs, prType, openPrs, loadBoqRefs, inApproval, isApproved, openDetail, detailBusy, togglePrItems]);
 
-  const unfiledCols = useMemo(
-    () => [
-      { key: 'ref', label: 'Ref', align: 'left' as const },
-      { key: 'item', label: 'Item', align: 'left' as const },
-      { key: 'stage', label: 'Stage', align: 'left' as const },
-      { key: 'act', label: '', align: 'left' as const },
-    ],
-    [],
-  );
 
   const taskCols = useMemo(
     () => [
+      { key: 'req', label: 'Requirement', align: 'left' as const },
+      { key: 'boq', label: 'BOQ ref', align: 'left' as const },
+      { key: 'value', label: 'Value (₹L)', align: 'right' as const },
       { key: 'task', label: 'Task / sub task', align: 'left' as const },
-      { key: 'prs', label: 'Raised so far', align: 'left' as const },
+      { key: 'prs', label: 'Status', align: 'left' as const },
     ],
     [],
   );
@@ -385,26 +345,16 @@ export default function DsrPrsDetailPage() {
       ) : (
         <>
           <Panel
-            title={`Raise against a task of ${ref}`}
+            title={`Requirements raised off ${ref}`}
             sub={
               dsrStatus
-                ? `DSR status: ${dsrStatus}. Pick the task — the main task, a sub task, or any deeper level from the chain — and the requirement opens pre-filled with it.`
-                : 'Pick the task — the main task, a sub task, or any deeper level from the chain — and the requirement opens pre-filled with it. PRs already raised sit under their task.'
+                ? `DSR status: ${dsrStatus}. Each raised requirement is its own row below — a new one adds a new record, not a row under the DSR.`
+                : 'Each raised requirement is its own row below — a new one adds a new record, not a row under the DSR.'
             }
           >
-            <DataTable columns={taskCols} rows={taskRows} empty="This DSR has no raisable tasks yet — use “New DSR requirement” to raise one off the DSR itself." />
+            <DataTable columns={taskCols} rows={taskRows} empty="No requirements raised off this DSR yet — use “New DSR requirement” to add the first one." />
           </Panel>
 
-          {unfiledCount > 0 ? (
-            <div style={{ marginTop: 14 }}>
-              <Panel
-                title={`Requirements not filed under a task (${unfiledCount})`}
-                sub={`Raised off ${ref} itself — edit one and set its DSR task to file it under a row above.`}
-              >
-                <DataTable columns={unfiledCols} rows={unfiledRows} />
-              </Panel>
-            </div>
-          ) : null}
         </>
       )}
 
@@ -420,6 +370,26 @@ export default function DsrPrsDetailPage() {
           }}
           initialProjectId={prPrefill.project ?? undefined}
           fieldOverrides={{
+            // The task is a live picker off this DSR's task chain, not free
+            // text — a saved requirement always matches a row (or is marked
+            // not-tied, which the register still lists).
+            dsrTask: ({ value, onChange }) => (
+              <select
+                value={value}
+                onChange={(e) => onChange(e.target.value)}
+                className="w-full rounded px-2.5 py-1.5 text-[13px]"
+                style={{ border: '1px solid var(--line)', background: '#fff' }}
+              >
+                <option value="">
+                  {taskLabels.length === 0
+                    ? 'No tasks on this DSR — raise off the DSR itself'
+                    : 'Not tied to a task (raise off the DSR itself)'}
+                </option>
+                {taskLabels.map((label) => (
+                  <option key={label} value={label}>{label}</option>
+                ))}
+              </select>
+            ),
             // Select-only: the BOQ ref must point at a real line on this
             // project's approved BOQ, so the field stores the BQ ref code
             // that the RFQ / PO screens later join on. Not free text.

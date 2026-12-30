@@ -34,6 +34,29 @@ export default function EpcCostingPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [form, setForm] = useState<{ type: RecordType; row: RecordRow | null } | null>(null);
+  // Per-panel filters. They cut the table only — the vitals rail above keeps
+  // reading the whole register, so a filtered view never reshapes the totals.
+  const [costStatus, setCostStatus] = useState('');
+  const [costOverOnly, setCostOverOnly] = useState(false);
+  const [bkCategory, setBkCategory] = useState('');
+  const [bkStatus, setBkStatus] = useState('');
+  const [bkAmountMin, setBkAmountMin] = useState('');
+  const [bkFrom, setBkFrom] = useState('');
+  const [bkTo, setBkTo] = useState('');
+  const [clmDir, setClmDir] = useState('');
+  const [clmSt, setClmSt] = useState('');
+  const [clmOwner, setClmOwner] = useState('');
+  const [clmAmountMin, setClmAmountMin] = useState('');
+
+  const distinct = (rows: RecordRow[], fieldKey: string): string[] =>
+    [...new Set(rows.map((r) => String(r.data[fieldKey] ?? '').trim()).filter(Boolean))].sort();
+  const costStatuses = useMemo(() => distinct(budgets, 'status'), [budgets]);
+  const bkCategories = useMemo(() => distinct(bookings, 'category'), [bookings]);
+  const bkStatuses = useMemo(() => distinct(bookings, 'status'), [bookings]);
+  const clmDirections = useMemo(() => distinct(claims, 'direction'), [claims]);
+  const clmStatuses = useMemo(() => distinct(claims, 'status'), [claims]);
+  const clmOwners = useMemo(() => distinct(claims, 'owner'), [claims]);
+
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -143,6 +166,39 @@ export default function EpcCostingPage() {
     };
   }, [budgets, bookings, claims]);
 
+  // "Over budget" reads the live balance, not just the stored status word —
+  // a category whose bookings blew past its budget shows even if the word is
+  // still 'On track'.
+  const visibleCostRows = totals.rows.filter((r) => {
+    if (costStatus && r.status !== costStatus) return false;
+    if (costOverOnly && r.balance >= 0) return false;
+    return true;
+  });
+  const floorOf = (raw: string): number | null => {
+    const t = raw.trim();
+    if (t === '') return null;
+    const n = Number(t);
+    return Number.isNaN(n) ? null : n;
+  };
+  const bkFloor = floorOf(bkAmountMin);
+  const visibleBookings = bookings.filter((b) => {
+    if (bkCategory && String(b.data.category ?? '').trim() !== bkCategory) return false;
+    if (bkStatus && String(b.data.status ?? '').trim() !== bkStatus) return false;
+    if (bkFloor !== null && num(b.data.amount) < bkFloor) return false;
+    const day = String(b.data.date ?? '').slice(0, 10);
+    if (bkFrom && (!day || day < bkFrom)) return false;
+    if (bkTo && (!day || day > bkTo)) return false;
+    return true;
+  });
+  const clmFloor = floorOf(clmAmountMin);
+  const visibleClaims = claims.filter((c) => {
+    if (clmDir && String(c.data.direction ?? '').trim() !== clmDir) return false;
+    if (clmSt && String(c.data.status ?? '').trim() !== clmSt) return false;
+    if (clmOwner && String(c.data.owner ?? '').trim() !== clmOwner) return false;
+    if (clmFloor !== null && num(c.data.amount) < clmFloor) return false;
+    return true;
+  });
+
   return (
     <>
       <PageHead
@@ -202,9 +258,33 @@ export default function EpcCostingPage() {
 
       <Panel
         title="Cost by category"
-        sub={loading ? 'Loading' : `₹ in lakh · ${budgets.length} categories`}
+        sub={loading ? 'Loading' : `₹ in lakh · ${visibleCostRows.length} categor${visibleCostRows.length === 1 ? 'y' : 'ies'}`}
         bodyless
       >
+        <div className="mb-3 flex flex-wrap gap-2">
+          <select
+            value={costStatus}
+            onChange={(e) => setCostStatus(e.target.value)}
+            className="rounded px-2.5 py-2 text-[13px] outline-none"
+            style={{ background: 'var(--panel-2)', border: '1px solid var(--line)', color: 'var(--ink)' }}
+          >
+            <option value="">All statuses</option>
+            {costStatuses.map((s) => (
+              <option key={s} value={s}>{s}</option>
+            ))}
+          </select>
+          <label
+            className="flex items-center gap-2 rounded px-2.5 py-2 text-[13px]"
+            style={{ background: 'var(--panel-2)', border: '1px solid var(--line)', color: 'var(--ink)' }}
+          >
+            <input
+              type="checkbox"
+              checked={costOverOnly}
+              onChange={(e) => setCostOverOnly(e.target.checked)}
+            />
+            Over budget only
+          </label>
+        </div>
         <DataTable
           columns={[
             { key: 'c', label: 'Category' },
@@ -219,9 +299,9 @@ export default function EpcCostingPage() {
             { key: 'edit', label: '' },
           ]}
           rows={
-            totals.rows.length === 0
-              ? [[loading ? 'Loading budgets…' : 'No cost categories yet. Use Add cost category.']]
-              : totals.rows.map((r): React.ReactNode[] => {
+            visibleCostRows.length === 0
+              ? [[(costStatus || costOverOnly) ? 'No categories match this filter.' : loading ? 'Loading budgets…' : 'No cost categories yet. Use Add cost category.']]
+              : visibleCostRows.map((r): React.ReactNode[] => {
                   const over = r.balance < 0;
                   return [
                     r.category,
@@ -256,9 +336,58 @@ export default function EpcCostingPage() {
 
       <Panel
         title="Cost bookings"
-        sub={loading ? 'Loading' : `${totals.bookings} booked · ${L(totals.bookedTotal)}`}
+        sub={loading ? 'Loading' : `${visibleBookings.length} booked · ${L(visibleBookings.reduce((s, b) => s + num(b.data.amount), 0))}`}
         bodyless
       >
+        <div className="mb-3 flex flex-wrap gap-2">
+          <select
+            value={bkCategory}
+            onChange={(e) => setBkCategory(e.target.value)}
+            className="rounded px-2.5 py-2 text-[13px] outline-none"
+            style={{ background: 'var(--panel-2)', border: '1px solid var(--line)', color: 'var(--ink)' }}
+          >
+            <option value="">All categories</option>
+            {bkCategories.map((c) => (
+              <option key={c} value={c}>{c}</option>
+            ))}
+          </select>
+          <select
+            value={bkStatus}
+            onChange={(e) => setBkStatus(e.target.value)}
+            className="rounded px-2.5 py-2 text-[13px] outline-none"
+            style={{ background: 'var(--panel-2)', border: '1px solid var(--line)', color: 'var(--ink)' }}
+          >
+            <option value="">All statuses</option>
+            {bkStatuses.map((s) => (
+              <option key={s} value={s}>{s}</option>
+            ))}
+          </select>
+          <input
+            type="number"
+            min="0"
+            value={bkAmountMin}
+            onChange={(e) => setBkAmountMin(e.target.value)}
+            placeholder="Amount ₹L (at least)"
+            className="rounded px-2.5 py-2 text-[13px] outline-none"
+            style={{ background: 'var(--panel-2)', border: '1px solid var(--line)', color: 'var(--ink)' }}
+          />
+          <input
+            type="date"
+            value={bkFrom}
+            onChange={(e) => setBkFrom(e.target.value)}
+            aria-label="Booked on (from)"
+            className="rounded px-2.5 py-2 text-[13px] outline-none"
+            style={{ background: 'var(--panel-2)', border: '1px solid var(--line)', color: 'var(--ink)' }}
+          />
+          <input
+            type="date"
+            value={bkTo}
+            onChange={(e) => setBkTo(e.target.value)}
+            aria-label="Booked on (to)"
+            className="rounded px-2.5 py-2 text-[13px] outline-none"
+            style={{ background: 'var(--panel-2)', border: '1px solid var(--line)', color: 'var(--ink)' }}
+          />
+        </div>
         <DataTable
           columns={[
             { key: 'd', label: 'Date' },
@@ -270,9 +399,9 @@ export default function EpcCostingPage() {
             { key: 'edit', label: '' },
           ]}
           rows={
-            bookings.length === 0
-              ? [[loading ? 'Loading bookings…' : 'No cost bookings yet. Use Book cost.']]
-              : bookings.map((b): React.ReactNode[] => {
+            visibleBookings.length === 0
+              ? [[(bkCategory || bkStatus || bkAmountMin.trim() || bkFrom || bkTo) ? 'No bookings match this filter.' : loading ? 'Loading bookings…' : 'No cost bookings yet. Use Book cost.']]
+              : visibleBookings.map((b): React.ReactNode[] => {
                   const status = String(b.data.status ?? '');
                   return [
                     <Code key="d">{formatDay(b.data.date)}</Code>,
@@ -294,9 +423,53 @@ export default function EpcCostingPage() {
 
       <Panel
         title="Claims"
-        sub={loading ? 'Loading' : `${claims.length} claims · open ${L(totals.openClaims)}`}
+        sub={loading ? 'Loading' : `${visibleClaims.length} claims · open ${L(totals.openClaims)}`}
         bodyless
       >
+        <div className="mb-3 flex flex-wrap gap-2">
+          <select
+            value={clmDir}
+            onChange={(e) => setClmDir(e.target.value)}
+            className="rounded px-2.5 py-2 text-[13px] outline-none"
+            style={{ background: 'var(--panel-2)', border: '1px solid var(--line)', color: 'var(--ink)' }}
+          >
+            <option value="">All directions</option>
+            {clmDirections.map((d) => (
+              <option key={d} value={d}>{d}</option>
+            ))}
+          </select>
+          <select
+            value={clmSt}
+            onChange={(e) => setClmSt(e.target.value)}
+            className="rounded px-2.5 py-2 text-[13px] outline-none"
+            style={{ background: 'var(--panel-2)', border: '1px solid var(--line)', color: 'var(--ink)' }}
+          >
+            <option value="">All statuses</option>
+            {clmStatuses.map((s) => (
+              <option key={s} value={s}>{s}</option>
+            ))}
+          </select>
+          <select
+            value={clmOwner}
+            onChange={(e) => setClmOwner(e.target.value)}
+            className="rounded px-2.5 py-2 text-[13px] outline-none"
+            style={{ background: 'var(--panel-2)', border: '1px solid var(--line)', color: 'var(--ink)' }}
+          >
+            <option value="">All owners</option>
+            {clmOwners.map((o) => (
+              <option key={o} value={o}>{o}</option>
+            ))}
+          </select>
+          <input
+            type="number"
+            min="0"
+            value={clmAmountMin}
+            onChange={(e) => setClmAmountMin(e.target.value)}
+            placeholder="Amount ₹L (at least)"
+            className="rounded px-2.5 py-2 text-[13px] outline-none"
+            style={{ background: 'var(--panel-2)', border: '1px solid var(--line)', color: 'var(--ink)' }}
+          />
+        </div>
         <DataTable
           columns={[
             { key: 'ref', label: 'Reference' },
@@ -309,9 +482,9 @@ export default function EpcCostingPage() {
             { key: 'status', label: 'Status', align: 'right' },
           ]}
           rows={
-            claims.length === 0
-              ? [[loading ? 'Loading claims…' : 'No claims recorded. Open the Claims register under Commercial.']]
-              : claims.map((c): React.ReactNode[] => {
+            visibleClaims.length === 0
+              ? [[(clmDir || clmSt || clmOwner || clmAmountMin.trim()) ? 'No claims match this filter.' : loading ? 'Loading claims…' : 'No claims recorded. Open the Claims register under Commercial.']]
+              : visibleClaims.map((c): React.ReactNode[] => {
                   const status = String(c.data.status ?? '');
                   const open = !['Closed', 'Rejected'].includes(status);
                   return [

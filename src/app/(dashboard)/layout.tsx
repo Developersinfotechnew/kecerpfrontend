@@ -188,11 +188,6 @@ export default function DashboardLayout({
     for (const p of projects) for (const stage of p.enabledStages ?? []) live.add(stage);
     const out = new Set<string>();
     for (const s of SERVICE_SUITES) if (!live.has(s)) out.add(s);
-    // O&M is disabled for now, regardless of the project's enabled phases:
-    // the suite stays fully intact (nav rows, registers, code), only the
-    // sidebar pill is greyed so the client focuses on EPC + PMC + EPTP.
-    // Remove this line to switch O&M back on.
-    out.add('om');
     // PMC is the one suite that never greys: a project onboarded without the
     // pmc stage still runs the PMC dashboards (contract, handover,
     // financials read the shared registers), so the pill stays clickable

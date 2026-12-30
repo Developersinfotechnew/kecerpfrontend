@@ -142,7 +142,17 @@ export default function OmDashboardPage() {
       ) : null}
       {error ? <Panel title="Load failed">{error}</Panel> : null}
 
-      {!loading && (
+      {!loading && shifts.length === 0 && wos.length === 0 && labs.length === 0 && stock.length === 0 ? (
+        <Panel title="No O&M records in your scope">
+          <p className="m-0 max-w-[72ch] text-[12.5px]" style={{ color: 'var(--muted)' }}>
+            This user's scope does not include any O&M rows on {p.name}. Log a shift on the Operations
+            screen, or log out and back in — the project scope is read from the login token, so a user
+            bound to {p.name} after their last login sees nothing until they re-login.
+          </p>
+        </Panel>
+      ) : null}
+
+      {!loading && (shifts.length > 0 || wos.length > 0 || labs.length > 0 || stock.length > 0) && (
         <>
           <VitalsRail items={vitals} />
 
