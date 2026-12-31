@@ -13,6 +13,7 @@ import {
   type HoTaskStatus,
   type HoTaskSummary,
   type HoTaskTracker,
+  type HoTaskTrackerEmployee,
   type HoTaskTrackerRow,
   type HoTaskUserOption,
   type ProjectOption,
@@ -186,8 +187,8 @@ export default function HeadOfficeTasksPage() {
     void loadTracker();
   }, [loadSummary, loadTracker]);
 
-  const load = useCallback(async () => {
-    setLoading(true);
+  const load = useCallback(async (silent = false) => {
+    if (!silent) setLoading(true);
     setError(null);
     try {
       const [list, picker] = await Promise.all([
@@ -215,6 +216,19 @@ export default function HeadOfficeTasksPage() {
     void load();
   }, [load]);
 
+  // The board is shared live with the KEC CRM: the same rows are written by
+  // both apps, so this screen re-polls the list, the assigner summary and the
+  // completion tracker every 15s. Silent (no spinner) — only the initial and
+  // post-mutation loads set loading.
+  useEffect(() => {
+    const id = setInterval(() => {
+      void load(true);
+      void loadSummary();
+      void loadTracker();
+    }, 15_000);
+    return () => clearInterval(id);
+  }, [load, loadSummary, loadTracker]);
+
   // The plant picker needs the project master list; it loads once, and only
   // for users who get the assign panel at all.
   useEffect(() => {
@@ -231,9 +245,15 @@ export default function HeadOfficeTasksPage() {
     };
   }, [canAssign]);
 
+  // Ownership is by email: the shared task board is written by both apps,
+  // so "my task" / "I assigned it" means my email matches the row's
+  // assigneeEmail / assignedByEmail, not a local user id.
   const canEditTask = useCallback(
     (t: HoTask) =>
-      canUpdate && (String(t.assignee.id) === user?.id || String(t.assignedBy.id) === user?.id),
+      canUpdate &&
+      !!user?.email &&
+      (t.assignee.email.toLowerCase() === user.email.toLowerCase() ||
+        t.assignedBy.email.toLowerCase() === user.email.toLowerCase()),
     [canUpdate, user],
   );
 
@@ -361,11 +381,16 @@ export default function HeadOfficeTasksPage() {
   // tracker fetch has not landed, the roster alone still gives each
   // employee a "0 of 0" row.
   const empRows = useMemo(() => {
-    const live = new Map((tracker?.employees ?? []).map((e) => [e.id, e]));
+    // Both the live tracker rows and the roster are keyed by email — the
+    // cross-app join key — so a person's tasks written from either app land
+    // in the same row.
+    const live = new Map<string, HoTaskTrackerEmployee>(
+      (tracker?.employees ?? []).map((e) => [e.email, e]),
+    );
     for (const u of users) {
-      if (!live.has(u.id)) {
-        live.set(u.id, {
-          id: u.id,
+      if (!live.has(u.email)) {
+        live.set(u.email, {
+          email: u.email,
           name: u.name,
           department: 'General',
           total: 0,

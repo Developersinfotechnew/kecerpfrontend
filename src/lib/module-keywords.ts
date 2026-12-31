@@ -46,7 +46,9 @@ export const SUB_SECTIONS: SubSection[] = [
   {
     title: 'Site indents & PRs',
     module: 'BOQ Indent Desk · Indents / PR',
-    path: '/epc/boq-indent?tab=pr',
+    // Execution-only register: land it in the execution lens, where the tab
+    // exists; the commercial lens falls back to the Overview.
+    path: '/epc/boq-indent?lens=execution&tab=pr',
     keywords: ['purchase requirement', 'indent', 'raised by', 'priority'],
   },
   {

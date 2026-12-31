@@ -1,6 +1,7 @@
 'use client';
 
 import {
+  Suspense,
   useCallback,
   useEffect,
   useMemo,
@@ -9,6 +10,7 @@ import {
   type CSSProperties,
   type ReactNode,
 } from 'react';
+import { useSearchParams } from 'next/navigation';
 
 import { RecordForm } from '@/components/RecordForm';
 import { TermsEditor } from '@/components/TermsEditor';
@@ -20,9 +22,9 @@ import {
 import { toast } from '@/components/toast';
 import {
   AWD_KEY, CST_KEY, awardedTotal, awardsOf, clearChecks, commStats, criteriaOf,
-  defaultCriteria, decisionsOf, isCleared, lowestOf, marksOf, qrate, remarksOf,
-  supplierContact, suppliersOf, termsOf, techResult, techState, viewOf,
-  type ClearCheck, type CstCriterion, type RfqView, type SupplierStats,
+  defaultCriteria, decisionsOf, isCleared, isSkipped, lowestOf, marksOf, qrate,
+  remarksOf, supplierContact, suppliersOf, termsOf, techResult, techState, viewOf,
+  type ClearCheck, type CstCriterion, type MarkValue, type RfqView, type SupplierStats,
 } from '@/lib/comparative';
 import { lineRate } from '@/lib/boq-price';
 import { buildL1PoDraft, poDraftData, type L1PoDraft } from '@/lib/po-draft';
@@ -72,6 +74,7 @@ const RFQ_STATUS_TONE: Record<string, ChipTone> = {
 
 const TECH_TONE: Record<string, ChipTone> = {
   Cleared: 'ok',
+  Skipped: 'info',
   'In evaluation': 'warn',
   'Not started': 'mute',
 };
@@ -82,6 +85,32 @@ const CELL_BORDER: CSSProperties = { border: '1px solid var(--line)' };
 const TH: CSSProperties = { border: '1px solid var(--line)', color: 'var(--muted)', textTransform: 'uppercase', letterSpacing: '.04em', fontSize: 11, fontWeight: 600 };
 const TH_STYLE: CSSProperties = { ...TH, background: 'var(--panel-2)' };
 const TERM_INPUT: CSSProperties = { ...INP_STYLE, width: 92, marginTop: 0, padding: '3px 6px' };
+
+/** The RFQ page's Vendor quotations buttons deep-link here (?rfq= the
+ *  register's ref, ?view= tech|comm). Once the registers are in, open that
+ *  RFQ on the requested view; a plain visit (?-less) leaves the module's
+ *  own selection alone. The applied ref keeps later reloads (post-save)
+ *  from overwriting a manual choice. Suspense-wrapped: useSearchParams is
+ *  not safe during static pre-render. */
+function RfqUrlSync({ rfqs, loading, onOpen }: {
+  rfqs: RecordRow[];
+  loading: boolean;
+  onOpen: (id: string, comm: boolean) => void;
+}) {
+  const searchParams = useSearchParams();
+  const applied = useRef(false);
+  useEffect(() => {
+    if (applied.current || loading || rfqs.length === 0) return;
+    const f = searchParams.get('rfq');
+    const v = searchParams.get('view');
+    if (!f && !v) return;
+    const target = (f ? rfqs.find((r) => r.ref === f) : undefined) ?? rfqs[0];
+    if (!target) return;
+    applied.current = true;
+    onOpen(target.id, v === 'comm');
+  }, [loading, rfqs, searchParams, onOpen]);
+  return null;
+}
 
 /** Today as YYYY-MM-DD from LOCAL date pieces. toISOString() is UTC: at
  *  UTC+5:30 the first 5:30 of the morning would report yesterday. */
@@ -194,7 +223,7 @@ function asRows(v: unknown): CstTable {
   return v.filter((r): r is Record<string, unknown> => r !== null && typeof r === 'object' && !Array.isArray(r));
 }
 
-function mergeMark(rows: unknown, s: string, c: string, v: number | null): unknown {
+function mergeMark(rows: unknown, s: string, c: string, v: MarkValue | null): unknown {
   const list = asRows(rows);
   const i = list.findIndex((r) => String(r.s ?? '') === s && String(r.c ?? '') === c);
   if (v === null) {
@@ -426,12 +455,61 @@ export default function EpcComparativePage() {
     [view, boqByRef],
   );
   const cleared = view ? isCleared(view.cst) : false;
+  const skipped = view ? isSkipped(view.cst) : false;
+  /** Commercial is open when the technical stage was cleared OR skipped. */
+  const commOpen = cleared || skipped;
+
+  /** Auto-skip the technical stage: the requester asked for commercial
+   *  explicitly and no technical marks/decisions exist yet. */
+  async function skipStatementFor(r: RecordRow, c?: RecordRow): Promise<void> {
+    try {
+      if (c) {
+        // Patch the loaded data (the engine merges anyway) so a half-written
+        // row can't drop fields a concurrent edit just added.
+        await records.update(CST_KEY, c.id, { data: { ...c.data, skipTech: true, status: 'Commercial only' } });
+      } else {
+        await records.create(CST_KEY, {
+          data: {
+            rfqRef: r.ref,
+            rfqNo: String(r.data.item ?? r.ref),
+            subject: String(r.data.subject ?? r.data.remarks ?? ''),
+            cutoff: 60,
+            criteria: defaultCriteria().map((x) => ({ ...x })),
+            skipTech: true,
+            status: 'Commercial only',
+          },
+        });
+      }
+      await records.update(RFQ_KEY, r.id, { data: { status: 'Commercial evaluation' } }).catch(() => undefined);
+      await load();
+      toast('Technical stage skipped — commercial comparison is open for all invited suppliers.', 'ok');
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Could not skip the technical stage', 'warn');
+    }
+  }
+
+  /** Explicit "Commercial comparison" request (module button or deep link).
+   *  Cleared or skipped statements just open; a statement with no technical
+   *  marks yet is auto-skipped; a started evaluation keeps the locked panel
+   *  with its skip/reopen choices. */
+  async function requestComm(): Promise<void> {
+    if (!rfq || !view) return;
+    setCstView('comm');
+    if (isCleared(view.cst) || isSkipped(view.cst)) return;
+    if (marksOf(view.cst).size > 0 || decisionsOf(view.cst).size > 0) return;
+    void skipStatementFor(rfq, view.cst);
+  }
 
   function selectRfq(id: string, forceComm?: boolean) {
     setSelId(id);
     const r = rfqs.find((x) => x.id === id);
     const c = r ? csts.find((x) => String(x.data.rfqRef ?? '') === r.ref) : undefined;
-    setCstView(forceComm === true || isCleared(c) ? 'comm' : 'tech');
+    setCstView(forceComm === true || isCleared(c) || isSkipped(c) ? 'comm' : 'tech');
+    // An explicit commercial request on a statement whose technical stage has
+    // not started skips it; the comparison opens for all invited suppliers.
+    if (forceComm === true && r && !isCleared(c) && !isSkipped(c)) {
+      if (marksOf(c).size === 0 && decisionsOf(c).size === 0) void skipStatementFor(r, c);
+    }
   }
 
   /* ------------------------------------------------------------------ */
@@ -472,39 +550,7 @@ export default function EpcComparativePage() {
 
   function onCstField(key: string, value: string | boolean): void {
     void saveCst((d) => {
-      const prefix = ['criterionName:', 'criterionMax:', 'criterionMin:', 'criterionMust:']
-        .find((pfx) => key.startsWith(pfx));
-      if (prefix) {
-        const cid = key.slice(prefix.length);
-        const list = asRows(d.criteria);
-        const i = list.findIndex((c) => String(c.id ?? '') === cid);
-        if (i < 0) return;
-        if (prefix === 'criterionName:') list[i] = { ...list[i], name: String(value) };
-        else if (prefix === 'criterionMax:') list[i] = { ...list[i], max: Number(value) || 0 };
-        else if (prefix === 'criterionMin:') list[i] = { ...list[i], min: Number(value) || 0 };
-        else list[i] = { ...list[i], must: value === true };
-        d.criteria = list;
-        return;
-      }
-      if (key === 'cutoff') d.cutoff = Number(value) || 0;
-      else d[key] = value; // clearedBy, clearanceRemark, …
-    });
-  }
-
-  async function addCriterion(): Promise<void> {
-    if (!view) return;
-    await saveCst((d) => {
-      const list = asRows(d.criteria);
-      list.push({ id: `x${Date.now()}`, name: 'New criterion', max: 10, min: 0, must: false });
-      d.criteria = list;
-    });
-  }
-
-  async function removeCriterion(id: string): Promise<void> {
-    if (!view) return;
-    await saveCst((d) => {
-      d.criteria = asRows(d.criteria).filter((c) => String(c.id ?? '') !== id);
-      d.marks = asRows(d.marks).filter((m) => String(m.c ?? '') !== id);
+      d[key] = value; // clearedBy, clearanceRemark, …
     });
   }
 
@@ -520,7 +566,7 @@ export default function EpcComparativePage() {
         const cur = i >= 0 ? list[i] : undefined;
         const remark =
           res.fails.length > 0 && rec === 'Disqualified'
-            ? String(cur?.remark ?? '') || `Failed mandatory: ${res.fails.join(', ')}`
+            ? String(cur?.remark ?? '') || `Answered "No": ${res.fails.join(', ')}`
             : String(cur?.remark ?? '');
         const entry = { supplier: s, decision: rec, remark };
         if (i >= 0) list[i] = entry;
@@ -546,6 +592,36 @@ export default function EpcComparativePage() {
       await records.update(RFQ_KEY, rfq.id, { data: { status: 'Commercial evaluation' } }).catch(() => undefined);
       setCstView('comm');
       toast('Technical evaluation cleared. Commercial comparison is open.', 'ok');
+    }
+  }
+
+  /** Some RFQs need no technical evaluation: mark the stage skipped and open
+   *  the commercial comparison — every invited supplier is compared on price. */
+  async function skipTech(): Promise<void> {
+    if (!view) return;
+    const okSave = await saveCst((d) => {
+      d.skipTech = true;
+      d.status = 'Commercial only';
+    });
+    if (okSave && rfq) {
+      await records.update(RFQ_KEY, rfq.id, { data: { status: 'Commercial evaluation' } }).catch(() => undefined);
+      setCstView('comm');
+      toast('Technical evaluation skipped. Commercial comparison is open for all invited suppliers.', 'ok');
+    }
+  }
+
+  /** Undo a skip: back to the technical stage, commercial re-locked. */
+  async function unskipTech(): Promise<void> {
+    if (!view || !rfq) return;
+    const okSave = await saveCst((d) => {
+      d.skipTech = false;
+      if (!d.cleared) d.status = 'In progress';
+    });
+    if (okSave) {
+      await records.update(RFQ_KEY, rfq.id, { data: { status: 'Offers received' } }).catch(() => undefined);
+      setCstView('tech');
+      toast('Technical evaluation reopened. Commercial comparison is locked again.', 'ok');
+      await load();
     }
   }
 
@@ -588,6 +664,10 @@ export default function EpcComparativePage() {
       item: String(boqByRef.get(boqRef)?.data.description ?? boqRef),
       qty: line.qty,
       vendor: supplier,
+      // award_lines.status is required and the engine does NOT apply field
+      // defaults on create (only on update), so a missing status 400s with
+      // "Record failed validation" — every first award pick used to fail here.
+      status: 'Awarded',
     };
     if (supplier && rate > 0) {
       payload.awardedRate = rate;
@@ -609,8 +689,8 @@ export default function EpcComparativePage() {
 
   async function awardAll(mode: 'lowest' | 'l1'): Promise<void> {
     if (!view || !rfq) return;
-    if (!cleared) {
-      toast('Technical clearance is pending. Clear it in the technical tab first.', 'warn');
+    if (!commOpen) {
+      toast('Technical stage is pending. Clear it on the technical tab — or skip it — first.', 'warn');
       return;
     }
     const chosen = new Map<string, string>();
@@ -688,8 +768,15 @@ export default function EpcComparativePage() {
           data: {
             vendor,
             item: String(a.data.item ?? '').trim() || String(a.data.boqRef ?? ''),
+            qty,
+            rate,
             value: Math.round((rate * qty) / 100000 * 100) / 100, // ₹L
             prRef: String(rfq.data.prRef ?? rfq.ref),
+            rfqRef: rfq.ref,
+            // purchase_orders requires status + serviceLine and the engine
+            // does not auto-fill defaults on create — send them explicitly.
+            serviceLine: 'EPC',
+            status: 'Draft',
           },
         });
         await records.update(AWD_KEY, a.id, { data: { poRef: created.ref } });
@@ -820,7 +907,7 @@ export default function EpcComparativePage() {
     const ss = suppliersOf(row);
     setSupList(ss.map((s) => {
       const c = supplierContact(row, s);
-      return { name: s, contact: c.contact, phone: c.phone, email: c.email };
+      return { name: s, contact: c.contact, phone: c.phone, email: c.email, gst: c.gst };
     }));
     const tt = termsOf(row);
     const initTerms: Record<string, RfqTermRow> = {};
@@ -864,7 +951,7 @@ export default function EpcComparativePage() {
       setFormErr(capErr);
       return;
     }
-    const supOut = supList.map((s) => ({ s: s.name.trim(), contact: s.contact, phone: s.phone, email: s.email })).filter((x) => x.s);
+    const supOut = supList.map((s) => ({ s: s.name.trim(), contact: s.contact, phone: s.phone, email: s.email, gst: s.gst })).filter((x) => x.s);
     const termsOut = Object.entries(termRows)
       .map(([s, t]) => ({ s, pay: t.pay, days: t.days, valid: t.valid, gst: t.gst, freight: t.freight }))
       .filter((x) => x.s);
@@ -1189,51 +1276,43 @@ export default function EpcComparativePage() {
     openPrintReport({
       title: 'Technical Comparative Statement',
       sub: `${String(rfq.data.item ?? rfq.ref)} — ${String(rfq.data.remarks ?? '')}`,
-      meta: [...rfqMeta(), `Qualifying score: ${String(r?.data.cutoff ?? 60)}%`],
+      meta: [...rfqMeta()],
       tables: [
         {
           title: 'Evaluation',
-          head: ['Sl', 'Criterion', 'Max', 'Mandatory (min)', ...view.sups],
-          aligns: ['left', 'left', 'right', 'left', ...view.sups.map(() => 'right' as const)],
+          head: ['Sl', 'Criterion', ...view.sups],
+          aligns: ['left', 'left', ...view.sups.map(() => 'right' as const)],
           rows: [
             ...crits.map((c, i) => {
-              const row: string[] = [
-                String(i + 1),
-                c.name,
-                String(c.max),
-                c.must ? `Yes (${c.min})` : 'No',
-              ];
+              const row: string[] = [String(i + 1), c.name];
               for (const s of view.sups) {
                 const v = marks.get(s)?.get(c.id);
-                row.push(v === undefined ? '-' : String(v));
+                row.push(v ?? '-');
               }
               return row;
             }),
-            ['', 'Total marks', '', '', ...view.sups.map((s) => {
+            ['', 'Disqualifying "No"s', '', ...view.sups.map((s) => {
               const x = techResult(view, s);
-              return `${x.total} / ${x.max}`;
+              return x.fails.length > 0 ? x.fails.join('; ') : '—';
             })],
-            ['', 'Score %', '', '', ...view.sups.map((s) => `${techResult(view, s).pct.toFixed(1)}%`)],
-            ['', 'Mandatory criteria', '', '', ...view.sups.map((s) => {
-              const x = techResult(view, s);
-              return x.fails.length > 0 ? 'Fail' : x.all ? 'Pass' : '-';
-            })],
-            ['', 'Recommended result', '', '', ...view.sups.map((s) => techResult(view, s).auto)],
-            ['', 'Decision', '', '', ...view.sups.map((s) => decs.get(s) ?? 'Pending')],
+            ['', 'Recommended result', '', ...view.sups.map((s) => techResult(view, s).auto)],
+            ['', 'Decision', '', ...view.sups.map((s) => decs.get(s) ?? 'Pending')],
           ],
         },
       ],
-      notes: cleared
-        ? `Technical evaluation cleared by ${String(r?.data.clearedBy ?? '')} on ${String(r?.data.clearedOn ?? '')}.${String(r?.data.clearanceRemark ?? '')}`
-        : 'Technical clearance pending. Commercial comparison is not released.',
+      notes: skipped
+        ? 'Technical evaluation skipped — commercial comparison runs on all invited suppliers.'
+        : cleared
+          ? `Technical evaluation cleared by ${String(r?.data.clearedBy ?? '')} on ${String(r?.data.clearedOn ?? '')}.${String(r?.data.clearanceRemark ?? '')}`
+          : 'Technical clearance pending. Commercial comparison is not released.',
       signatures: ['Prepared by', 'Technical member', 'Approved by'],
     });
   }
 
   function printCcs(): void {
     if (!view || !rfq) return;
-    if (!cleared) {
-      toast('Commercial comparison is released only after technical clearance.', 'warn');
+    if (!commOpen) {
+      toast('Commercial comparison is released only after technical clearance — or a skip.', 'warn');
       return;
     }
     const Q = [...stats.keys()];
@@ -1276,7 +1355,9 @@ export default function EpcComparativePage() {
     openPrintReport({
       title: 'Commercial Comparative Statement',
       sub: `${String(rfq.data.item ?? rfq.ref)} — ${String(rfq.data.remarks ?? '')}`,
-      meta: [...rfqMeta(), `Technical clearance: ${String(view.cst?.data.clearedBy ?? '')}, ${String(view.cst?.data.clearedOn ?? '')}`],
+      meta: [...rfqMeta(), skipped
+        ? 'Technical evaluation skipped — all invited suppliers compared on price.'
+        : `Technical clearance: ${String(view.cst?.data.clearedBy ?? '')}, ${String(view.cst?.data.clearedOn ?? '')}`],
       tables: [
         {
           title: 'Landed comparison',
@@ -1302,35 +1383,35 @@ export default function EpcComparativePage() {
     const crits = criteriaOf(view.cst);
     const marks = marksOf(view.cst);
     const decs = decisionsOf(view.cst);
-    const head = ['Sl', 'Criterion', 'Max', 'Mandatory', 'Min', ...view.sups];
+    const head = ['Sl', 'Criterion', ...view.sups];
     const rows: (string | number)[][] = [head];
     crits.forEach((c, i) => {
       rows.push([
-        i + 1, c.name, c.max, c.must ? 'Yes' : 'No', c.must ? c.min : '',
+        i + 1, c.name,
         ...view.sups.map((s) => {
           const v = marks.get(s)?.get(c.id);
-          return v === undefined ? '' : v;
+          return v ?? '';
         }),
       ]);
     });
-    rows.push(['', 'Total marks', '', '', '', ...view.sups.map((s) => techResult(view, s).total)]);
-    rows.push(['', 'Score %', '', '', '', ...view.sups.map((s) => Math.round(techResult(view, s).pct * 10) / 10)]);
-    rows.push(['', 'Mandatory', '', '', '', ...view.sups.map((s) => {
+    rows.push(['', 'Disqualifying No(s)', ...view.sups.map((s) => {
       const x = techResult(view, s);
-      return x.fails.length > 0 ? 'Fail' : x.all ? 'Pass' : '';
+      return x.fails.length > 0 ? x.fails.join('; ') : '';
     })]);
-    rows.push(['', 'Recommended', '', '', '', ...view.sups.map((s) => techResult(view, s).auto)]);
+    rows.push(['', 'Recommended', ...view.sups.map((s) => techResult(view, s).auto)]);
     rows.push(['', 'Decision', '', '', '', ...view.sups.map((s) => decs.get(s) ?? 'Pending')]);
     rows.push([], [
-      cleared ? `Cleared by ${String(view.cst?.data.clearedBy ?? '')} on ${String(view.cst?.data.clearedOn ?? '')}` : 'Technical clearance pending',
+      skipped
+        ? 'Technical evaluation skipped — commercial comparison runs on all invited suppliers.'
+        : cleared ? `Cleared by ${String(view.cst?.data.clearedBy ?? '')} on ${String(view.cst?.data.clearedOn ?? '')}` : 'Technical clearance pending',
     ]);
     downloadCsv(`Technical-${String(view.rfq.data.item ?? view.rfq.ref)}.csv`, rows);
   }
 
   function exportCcsCsv(): void {
     if (!view || !rfq) return;
-    if (!cleared) {
-      toast('Commercial comparison is released only after technical clearance.', 'warn');
+    if (!commOpen) {
+      toast('Commercial comparison is released only after technical clearance — or a skip.', 'warn');
       return;
     }
     const Q = [...stats.keys()];
@@ -1411,10 +1492,14 @@ export default function EpcComparativePage() {
     cstView,
     setCstView,
     cleared,
+    skipped,
+    onSkip: () => void skipTech(),
+    onUnskip: () => void unskipTech(),
+    onRequestComm: () => void requestComm(),
     stats,
     viewAwards,
     boqByRef,
-    onMark: (s: string, c: string, v: number | null) => {
+    onMark: (s: string, c: string, v: MarkValue | null) => {
       void saveCst((d) => {
         d.marks = mergeMark(d.marks, s, c, v);
       });
@@ -1426,8 +1511,6 @@ export default function EpcComparativePage() {
       });
     },
     onApplyRecommended: () => void applyRecommended(),
-    onAddCriterion: () => void addCriterion(),
-    onRemoveCriterion: (id: string) => void removeCriterion(id),
     onClear: () => void clearTech(),
     onReopen: () => void reopenTech(),
     onAward: (b: string, s: string) => void applyAward(b, s),
@@ -1452,6 +1535,12 @@ export default function EpcComparativePage() {
       />
 
       {error ? <Notice>{error}</Notice> : null}
+      {/* Mounted outside the loading branch so a data reload (every save calls
+          load()) can't unmount it: that reset of `applied` is what re-fired the
+          deep-link and yanked the view to commercial mid-edit. */}
+      <Suspense fallback={null}>
+        <RfqUrlSync rfqs={rfqs} loading={loading} onOpen={selectRfq} />
+      </Suspense>
       {loading ? (
         <div className="py-10 text-center text-[13px]" style={{ color: 'var(--muted)' }}>Loading…</div>
       ) : (
@@ -1604,14 +1693,18 @@ interface CstTabProps {
   stats: Map<string, SupplierStats>;
   viewAwards: Map<string, string>;
   boqByRef: Map<string, RecordRow>;
-  onMark: (s: string, c: string, v: number | null) => void;
+  onMark: (s: string, c: string, v: MarkValue | null) => void;
   onCstField: (key: string, value: string | boolean) => void;
   onDecision: (s: string, v: string, rm: string) => void;
   onApplyRecommended: () => void;
-  onAddCriterion: () => void;
-  onRemoveCriterion: (id: string) => void;
   onClear: () => void;
   onReopen: () => void;
+  /** Technical stage skipped (no evaluation needed) — commercial is open. */
+  skipped: boolean;
+  onSkip: () => void;
+  onUnskip: () => void;
+  /** "Commercial comparison" button: auto-skips an unstarted stage. */
+  onRequestComm: () => void;
   onAward: (b: string, s: string) => void;
   onAwardAll: (m: 'lowest') => void;
   onAwardL1: () => void;
@@ -1654,7 +1747,8 @@ function CstTab(p: CstTabProps) {
           >
             {p.rfqs.map((r) => (
               <option key={r.id} value={r.id}>
-                {String(r.data.item ?? r.ref)} — {String(r.data.dueDate ?? '').trim() ? `due ${fmtDay(r.data.dueDate)}` : String(r.data.remarks ?? '')}
+                {String(r.ref)}{String(r.data.item ?? '').trim() !== String(r.ref) ? ` (${String(r.data.item)})` : ''}
+                {' — '}{String(r.data.dueDate ?? '').trim() ? `due ${fmtDay(r.data.dueDate)}` : String(r.data.remarks ?? '')}
               </option>
             ))}
           </select>
@@ -1669,9 +1763,9 @@ function CstTab(p: CstTabProps) {
           <Panel bodyless>
             <div className="flex flex-wrap gap-2 p-3">
               {[
-                ['1. Technical evaluation', p.cleared ? 'Done' : marksOf(view.cst ?? undefined).size > 0 ? 'In progress' : 'Not started', p.cleared ? 'ok' : 'warn'],
-                ['2. Technical clearance', p.cleared ? 'Cleared' : 'Pending', p.cleared ? 'ok' : 'warn'],
-                ['3. Commercial comparison', p.cleared ? 'Open' : 'Locked', p.cleared ? 'ok' : 'bad'],
+                ['1. Technical evaluation', p.skipped ? 'Skipped' : p.cleared ? 'Done' : marksOf(view.cst ?? undefined).size > 0 ? 'In progress' : 'Not started', p.skipped ? 'ok' : p.cleared ? 'ok' : 'warn'],
+                ['2. Technical clearance', p.skipped ? 'Skipped' : p.cleared ? 'Cleared' : 'Pending', p.skipped ? 'ok' : p.cleared ? 'ok' : 'warn'],
+                ['3. Commercial comparison', p.cleared || p.skipped ? 'Open' : 'Locked', p.cleared || p.skipped ? 'ok' : 'bad'],
               ].map(([label, state, tone]) => (
                 <div
                   key={String(label)}
@@ -1689,27 +1783,32 @@ function CstTab(p: CstTabProps) {
             <Button variant={p.cstView === 'tech' ? 'primary' : 'small'} onClick={() => p.setCstView('tech')}>
               Technical comparison
             </Button>
-            <Button variant={p.cstView === 'comm' ? 'primary' : 'small'} onClick={() => p.setCstView('comm')}>
-              Commercial comparison{p.cleared ? '' : ' (locked)'}
+            <Button variant={p.cstView === 'comm' ? 'primary' : 'small'} onClick={() => p.onRequestComm()}>
+              Commercial comparison{p.cleared || p.skipped ? '' : ' (locked)'}
             </Button>
             <span className="flex-1" />
             <Button variant="small" onClick={p.onPrintTcs}>Print technical</Button>
             <Button variant="small" onClick={p.onCsvTcs}>Technical CSV</Button>
-            <Button variant="small" disabled={!p.cleared} onClick={p.onPrintCcs}>Print commercial</Button>
-            <Button variant="small" disabled={!p.cleared} onClick={p.onCsvCcs}>Commercial CSV</Button>
+            <Button variant="small" disabled={!p.cleared && !p.skipped} onClick={p.onPrintCcs}>Print commercial</Button>
+            <Button variant="small" disabled={!p.cleared && !p.skipped} onClick={p.onCsvCcs}>Commercial CSV</Button>
           </div>
 
           {p.cstView === 'tech' ? (
             <TechView p={p} checks={checks} checksOpen={checksOpen} />
-          ) : p.cleared ? (
+          ) : p.cleared || p.skipped ? (
             <CommView p={p} />
           ) : (
             <Panel title="Commercial comparison is locked">
               <p className="m-0 text-[13px]" style={{ color: 'var(--muted)' }}>
-                Complete and clear the technical evaluation first. Only the qualified suppliers are compared on price.
+                Clear the technical evaluation to compare the qualified suppliers on price.
+                For an RFQ that needs no technical evaluation, skip the stage — every invited
+                supplier is compared instead.
               </p>
               <div className="mt-3 flex gap-2">
                 <Button variant="primary" onClick={() => p.setCstView('tech')}>Go to technical evaluation</Button>
+                <Button variant="small" onClick={() => { if (window.confirm('Skip the technical evaluation? The commercial comparison opens for all invited suppliers.')) p.onSkip(); }}>
+                  Skip technical evaluation
+                </Button>
               </div>
             </Panel>
           )}
@@ -1730,24 +1829,29 @@ function TechView({ p, checks, checksOpen }: { p: CstTabProps; checks: ClearChec
 
   const markInput = (s: string, c: CstCriterion) => {
     const v = marks.get(s)?.get(c.id);
-    const bad = v !== undefined && c.must && v < c.min;
     return (
-      <input
-        inputMode="decimal"
-        className="num px-1.5 py-1 text-right text-[12.5px]"
+      <select
+        className="rounded px-1 py-1 text-[12px] outline-none"
         style={{
-          width: 64,
-          border: `1px solid ${bad ? 'var(--danger)' : 'var(--line)'}`,
+          width: 84,
+          border: `1px solid ${v === 'No' ? 'var(--danger)' : 'var(--line)'}`,
           background: 'var(--panel)',
-          color: bad ? 'var(--danger)' : undefined,
+          color: v === 'No' ? 'var(--danger)' : undefined,
+          textAlignLast: 'center',
         }}
-        value={v === undefined ? '' : String(v)}
+        value={v ?? ''}
         disabled={locked}
-        onBlur={(e) => {
-          const raw = e.target.value.trim();
-          void p.onMark(s, c.id, raw === '' ? null : Math.max(0, Math.min(Number(raw) || 0, c.max)));
+        onChange={(e) => {
+          const val = e.target.value;
+          // An empty choice clears the answer so the supplier shows as pending again.
+          void p.onMark(s, c.id, val === '' ? null : (val as MarkValue));
         }}
-      />
+      >
+        <option value="">—</option>
+        <option value="Yes">Yes</option>
+        <option value="No">No</option>
+        <option value="Ok">Ok</option>
+      </select>
     );
   };
 
@@ -1759,114 +1863,24 @@ function TechView({ p, checks, checksOpen }: { p: CstTabProps; checks: ClearChec
         </Notice>
       ) : null}
 
-      {/* criteria */}
-      <Panel title="Evaluation criteria" bodyless>
-        <div className="overflow-x-auto p-3">
-          <table className="w-full min-w-[620px] border-collapse text-[12.5px]">
-            <thead style={{ background: 'var(--panel-2)' }}>
-              <tr>
-                {['Criterion', 'Max marks', 'Mandatory', 'Minimum marks', ''].map((h, i) => (
-                  <th key={i} className="px-2 py-1 text-left" style={TH_STYLE}>{h}</th>
-                ))}
-              </tr>
-            </thead>
-            <tbody>
-              {crits.map((c) => (
-                <tr key={c.id}>
-                  <td className="px-2 py-1" style={CELL_BORDER}>
-                    <input
-                      className="w-full bg-transparent outline-none"
-                      style={{ minWidth: 220 }}
-                      value={c.name}
-                      disabled={locked}
-                      onBlur={(e) => void p.onCstField('criterionName:' + c.id, e.target.value)}
-                    />
-                  </td>
-                  <td className="num px-2 py-1 text-right" style={CELL_BORDER}>
-                    <input
-                      inputMode="decimal"
-                      className="num w-[70px] bg-transparent text-right outline-none"
-                      value={String(c.max)}
-                      disabled={locked}
-                      onBlur={(e) => void p.onCstField('criterionMax:' + c.id, e.target.value)}
-                    />
-                  </td>
-                  <td className="px-2 py-1" style={CELL_BORDER}>
-                    <input
-                      type="checkbox"
-                      checked={c.must}
-                      disabled={locked}
-                      onChange={(e) => void p.onCstField('criterionMust:' + c.id, e.target.checked)}
-                    />
-                  </td>
-                  <td className="num px-2 py-1 text-right" style={CELL_BORDER}>
-                    <input
-                      inputMode="decimal"
-                      className="num w-[70px] bg-transparent text-right outline-none"
-                      value={String(c.min)}
-                      disabled={locked}
-                      onBlur={(e) => void p.onCstField('criterionMin:' + c.id, e.target.value)}
-                    />
-                  </td>
-                  <td className="px-2 py-1 text-right" style={CELL_BORDER}>
-                    {!locked ? (
-                      <button
-                        type="button"
-                        className="text-[12px]"
-                        style={{ background: 'none', border: 'none', color: 'var(--danger)', cursor: 'pointer' }}
-                        onClick={() => p.onRemoveCriterion(c.id)}
-                      >
-                        Remove
-                      </button>
-                    ) : null}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-          <div className="mt-2 flex flex-wrap items-center gap-3">
-            <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
-              Qualifying score (%)
-              <input
-                inputMode="decimal"
-                className={INP}
-                style={{ ...INP_STYLE, width: 120, marginTop: 2 }}
-                value={String(view.cst?.data.cutoff ?? 60)}
-                disabled={locked}
-                onBlur={(e) => void p.onCstField('cutoff', e.target.value)}
-              />
-            </label>
-            {!locked ? <Button variant="small" onClick={p.onAddCriterion}>Add criterion</Button> : null}
-            <span className="text-[12px]" style={{ color: 'var(--muted)' }}>
-              A supplier qualifies when every mandatory criterion reaches its minimum marks and the total score reaches the qualifying score.
-            </span>
-          </div>
-        </div>
-      </Panel>
-
       {/* marks grid */}
       <Panel title="Technical comparison" bodyless>
         <div className="overflow-x-auto p-3">
-          <table className="w-full border-collapse text-[12.5px]" style={{ minWidth: 420 + view.sups.length * 130 }}>
+          <table className="w-full border-collapse text-[12.5px]" style={{ minWidth: 300 + view.sups.length * 140 }}>
             <thead style={{ background: 'var(--panel-2)' }}>
               <tr>
                 <th className="px-2 py-1 text-left" style={TH}>Criterion</th>
-                <th className="px-2 py-1 text-right" style={TH}>Max</th>
                 {view.sups.map((s) => (
-                  <th key={s} className="num px-2 py-1 text-right" style={TH}>{s}</th>
+                  <th key={s} className="px-2 py-1 text-center" style={TH}>{s}</th>
                 ))}
               </tr>
             </thead>
             <tbody>
               {crits.map((c) => (
                 <tr key={c.id}>
-                  <td className="px-2 py-1" style={CELL_BORDER}>
-                    {c.name}
-                    {c.must ? <Chip tone="warn">Mandatory, min {c.min}</Chip> : null}
-                  </td>
-                  <td className="num px-2 py-1 text-right" style={CELL_BORDER}>{c.max}</td>
+                  <td className="px-2 py-1" style={CELL_BORDER}>{c.name}</td>
                   {view.sups.map((s) => (
-                    <td key={s} className="px-1 py-1 text-right" style={CELL_BORDER}>
+                    <td key={s} className="px-1 py-1 text-center" style={CELL_BORDER}>
                       {markInput(s, c)}
                     </td>
                   ))}
@@ -1874,14 +1888,9 @@ function TechView({ p, checks, checksOpen }: { p: CstTabProps; checks: ClearChec
               ))}
             </tbody>
             <tfoot style={{ background: 'var(--panel-2)' }}>
-              <FootRow label="Total marks" view={view} cells={(s) => {
+              <FootRow label={'Disqualifying "No" answers'} view={view} cells={(s) => {
                 const x = techResult(view, s);
-                return `${x.total} / ${x.max}`;
-              }} />
-              <FootRow label="Score" view={view} cells={(s) => `${techResult(view, s).pct.toFixed(1)}%`} />
-              <FootRow label="Mandatory criteria" view={view} cells={(s) => {
-                const x = techResult(view, s);
-                return x.fails.length > 0 ? 'Fail' : x.all ? 'Pass' : '-';
+                return x.fails.length > 0 ? x.fails.join(', ') : (x.all ? 'None' : '—');
               }} />
               <FootRow label="Recommended result" view={view} cells={(s) => techResult(view, s).auto} chip={(s) => {
                 // A plain object literal widens its values to `string`, which the
@@ -1922,7 +1931,22 @@ function TechView({ p, checks, checksOpen }: { p: CstTabProps; checks: ClearChec
       </Panel>
 
       {/* clearance */}
-      {p.cleared ? (
+      {p.skipped ? (
+        <Panel title="Technical evaluation skipped">
+          <p className="m-0 text-[13px]">
+            This RFQ compares <b>all invited suppliers</b> on price — no technical evaluation.
+          </p>
+          <div className="mt-3 flex gap-2">
+            <Button variant="primary" onClick={() => p.setCstView('comm')}>Go to commercial comparison</Button>
+            <Button
+              variant="small"
+              onClick={() => { if (window.confirm('Reopen the technical evaluation? The commercial comparison locks again until it is cleared.')) p.onUnskip(); }}
+            >
+              Reopen technical evaluation
+            </Button>
+          </div>
+        </Panel>
+      ) : p.cleared ? (
         <Panel title="Technical evaluation cleared">
           <div className="text-[13px]">
             <p className="m-0">
@@ -2053,7 +2077,9 @@ function CommView({ p }: { p: CstTabProps }) {
         <Button variant="small" onClick={p.onCreateL1Po}>Create PO to L1</Button>
         <Button variant="small" onClick={p.onUpdateBoq}>Update BOQ rates from awards</Button>
         <span className="text-[12px]" style={{ color: 'var(--muted)' }}>
-          Compared on {Q.length} qualified supplier{Q.length === 1 ? '' : 's'}.
+          {p.skipped
+            ? <>Compared on all {Q.length} invited supplier{Q.length === 1 ? '' : 's'} (technical stage skipped).</>
+            : <>Compared on {Q.length} qualified supplier{Q.length === 1 ? '' : 's'}.</>}
           {outside.length > 0 ? ` Not compared (disqualified): ${outside.join(', ')}.` : ''}
           {l1 ? ` L1: ${l1}.` : ''} Total of awarded items: {inr(Math.round(awardedTotal(view, p.viewAwards) * 100) / 100)}.
         </span>
@@ -2332,7 +2358,8 @@ function RfqTab(p: RfqTabProps) {
                 {p.rfqs.length === 0 ? <option value="">No RFQs</option> : null}
                 {p.rfqs.map((r) => (
                   <option key={r.id} value={r.id}>
-                    {String(r.data.item ?? r.ref)} ({fmtDay(r.data.dueDate)})
+                    {String(r.ref)}{String(r.data.item ?? '').trim() !== String(r.ref) ? ` (${String(r.data.item)})` : ''}
+                    {` (${fmtDay(r.data.dueDate)})`}
                   </option>
                 ))}
               </select>

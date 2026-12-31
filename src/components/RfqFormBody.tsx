@@ -22,6 +22,8 @@ export interface RfqSupplierRow {
   phone: string;
   /** The supplier's email id: typed per row, printed on the RFQ sheet. */
   email: string;
+  /** The supplier's GST number: recorded per invited supplier on the RFQ. */
+  gst: string;
 }
 
 export interface RfqTermRow {
@@ -376,6 +378,7 @@ export function RfqFormBody({
         contact: String(vm?.data?.contact ?? ''),
         phone: String(vm?.data?.phone ?? ''),
         email: String(vm?.data?.email ?? ''),
+        gst: String(vm?.data?.gst ?? ''),
       });
     }
     setSuppliers(next);
@@ -558,7 +561,7 @@ export function RfqFormBody({
             <span className="text-[12px] font-medium" style={{ color: 'var(--muted)' }}>
               Suppliers invited
             </span>
-            <Button variant="small" onClick={() => setSuppliers([...suppliers, { name: '', contact: '', phone: '', email: '' }])}>
+            <Button variant="small" onClick={() => setSuppliers([...suppliers, { name: '', contact: '', phone: '', email: '', gst: '' }])}>
               Add supplier
             </Button>
           </div>
@@ -567,7 +570,7 @@ export function RfqFormBody({
               <table className="w-full border-collapse text-[12.5px]">
                 <thead style={{ background: 'var(--panel-2)' }}>
                   <tr>
-                    {['Supplier name', 'Contact person', 'Phone', 'Email'].map((h) => (
+                    {['Supplier name', 'Contact person', 'Phone', 'Email', 'GST no.'].map((h) => (
                       <th key={h} className="px-2 py-1 text-left text-[11px] font-semibold uppercase" style={{ border: '1px solid var(--line)', color: 'var(--muted)', letterSpacing: '.04em' }}>{h}</th>
                     ))}
                     <th className="w-10 px-1 py-1" style={{ border: '1px solid var(--line)' }} />
@@ -604,6 +607,14 @@ export function RfqFormBody({
                           value={s.email ?? ''}
                           placeholder="email id"
                           onChange={(e) => setSuppliers(suppliers.map((x, j) => (j === i ? { ...x, email: e.target.value } : x)))}
+                        />
+                      </td>
+                      <td className="px-1.5 py-1" style={{ border: '1px solid var(--line)' }}>
+                        <input
+                          className="w-full min-w-[130px] bg-transparent outline-none"
+                          value={s.gst ?? ''}
+                          placeholder="GST no."
+                          onChange={(e) => setSuppliers(suppliers.map((x, j) => (j === i ? { ...x, gst: e.target.value } : x)))}
                         />
                       </td>
                       <td className="px-1 py-1 text-center" style={{ border: '1px solid var(--line)' }}>

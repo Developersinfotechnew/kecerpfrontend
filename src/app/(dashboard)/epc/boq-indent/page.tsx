@@ -99,10 +99,11 @@ export default function EpcBoqIndentPage() {
       : 'commercial',
   );
   const money = mode === 'commercial';
-  // Procurement only: the Indents / PR register is a commercial desk's tab.
-  // The Execution lens drops it and a restored ?tab=pr falls back to the
-  // Overview instead of the hidden tab.
-  const deskTab: DeskTabKey = !money && (tab === 'pr' || tab === 'prap') ? 'ov' : tab;
+  // Indents / PR register: execution-only — it tracks the purchase
+  // requirements of the project team, so Commercial (money view) hides it.
+  // A restored ?tab=pr or ?tab=prap under the Commercial lens falls back to
+  // the Overview instead of the hidden tab.
+  const deskTab: DeskTabKey = money && (tab === 'pr' || tab === 'prap') ? 'ov' : tab;
   const router = useRouter();
 
   /** The two sidebar rows share this one route. The switcher writes the
@@ -638,10 +639,11 @@ export default function EpcBoqIndentPage() {
             ['prap', 'Approved Indents / PR'],
             ['pt', 'Print and export'],
           ] as const;
-          // Execution lens: no Indents / PR tabs (procurement-only register).
+          // Execution-only: the Indents / PR register belongs to the project
+          // team's working view; the Commercial lens drops it.
           const list = money
-            ? all
-            : (all.filter(([k]) => k !== 'pr' && k !== 'prap') as unknown as typeof all);
+            ? (all.filter(([k]) => k !== 'pr' && k !== 'prap') as unknown as typeof all)
+            : all;
           return list.map(([k, label]) => (
             <button
             key={k}
@@ -1410,7 +1412,8 @@ function PrintTab({
   onNew: () => void;
   mayNew: boolean;
   onGoPr: () => void;
-  /** Execution lens: hides the Indent / PR print document type. */
+  /** Commercial lens: hides the Indent / PR print document type — the
+     register is execution-only, so its print format goes with it. */
   money: boolean;
   /* 4.1: "Our company GSTIN is entered once under Company and project in the
      Print and export tab and appears on every PO." */
@@ -1427,7 +1430,7 @@ function PrintTab({
       style={{ border: '1px solid var(--line)', background: 'var(--panel)' }}
     >
       <option value="boq">BOQ schedule</option>
-      {money ? <option value="pr">Indent / PR</option> : null}
+      {!money ? <option value="pr">Indent / PR</option> : null}
     </select>
   );
   const prSel = (
@@ -1443,10 +1446,10 @@ function PrintTab({
       ))}
     </select>
   );
-  // Procurement-only print: the Indent / PR document type belongs to the
-  // commercial desk, so the Execution lens falls back to the BOQ schedule.
+  // Execution-only print: the Indent / PR document type belongs to the
+  // execution desk, so the Commercial lens falls back to the BOQ schedule.
   useEffect(() => {
-    if (!money && doc === 'pr') onDoc('boq');
+    if (money && doc === 'pr') onDoc('boq');
   }, [money, doc, onDoc]);
 
   return (

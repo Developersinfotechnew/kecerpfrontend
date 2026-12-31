@@ -33,9 +33,6 @@ export function rfqActive(status: unknown): boolean {
 export interface CstCriterion {
   id: string;
   name: string;
-  max: number;
-  min: number;
-  must: boolean;
 }
 
 export function criteriaOf(row: RecordRow | undefined): CstCriterion[] {
@@ -46,29 +43,31 @@ export function criteriaOf(row: RecordRow | undefined): CstCriterion[] {
     .map((c) => ({
       id: String(c.id ?? ''),
       name: String(c.name ?? ''),
-      max: Number(c.max) || 0,
-      min: Number(c.min) || 0,
-      must: c.must === true || c.must === 'true' || c.must === 1,
     }))
     .filter((c) => c.id !== '');
 }
 
-export function marksOf(row: RecordRow | undefined): Map<string, Map<string, number>> {
-  const out = new Map<string, Map<string, number>>();
+/* The technical marks are now per-criterion Yes / No / Ok answers. A "No" on
+ * any criterion disqualifies the supplier for the technical stage; "Yes" and
+ * "Ok" both count as accepted. */
+export type MarkValue = 'Yes' | 'No' | 'Ok';
+
+export function marksOf(row: RecordRow | undefined): Map<string, Map<string, MarkValue>> {
+  const out = new Map<string, Map<string, MarkValue>>();
   const t = row?.data?.marks;
   if (Array.isArray(t)) {
     for (const m of t) {
       if (!m || typeof m !== 'object' || Array.isArray(m)) continue;
       const s = String(m.s ?? '');
       const c = String(m.c ?? '');
-      const v = Number(m.v);
-      if (!s || !c || Number.isNaN(v)) continue;
+      const v = String(m.v ?? '');
+      if (!s || !c || !['Yes', 'No', 'Ok'].includes(v)) continue;
       let per = out.get(s);
       if (!per) {
         per = new Map();
         out.set(s, per);
       }
-      per.set(c, v);
+      per.set(c, v as MarkValue);
     }
   }
   return out;
@@ -104,14 +103,14 @@ export function remarksOf(row: RecordRow | undefined): Map<string, string> {
 /** The seven default criteria of the client's desk, one per row of the table. */
 export function defaultCriteria(): CstCriterion[] {
   return [
-    { id: 'c0', name: 'Conformity to specification and approved make', max: 25, min: 15, must: true },
-    { id: 'c1', name: 'Test certificates and BIS / ISI marking', max: 15, min: 8, must: true },
-    { id: 'c2', name: 'Past supply experience in similar projects', max: 15, min: 0, must: false },
-    { id: 'c3', name: 'Delivery capacity and stock availability', max: 15, min: 0, must: false },
-    { id: 'c4', name: 'Sample approval and quality assurance', max: 10, min: 0, must: false },
-    { id: 'c5', name: 'Warranty and after-sales support', max: 10, min: 0, must: false },
-    { id: 'c6', name: 'Statutory documents (GST, PAN, registrations)', max: 10, min: 5, must: true },
-  ].map((c, i) => ({ ...c, id: `c${i}` }));
+    { id: 'c0', name: 'Conformity to specification and approved make' },
+    { id: 'c1', name: 'Test certificates and BIS / ISI marking' },
+    { id: 'c2', name: 'Past supply experience in similar projects' },
+    { id: 'c3', name: 'Delivery capacity and stock availability' },
+    { id: 'c4', name: 'Sample approval and quality assurance' },
+    { id: 'c5', name: 'Warranty and after-sales support' },
+    { id: 'c6', name: 'Statutory documents (GST, PAN, registrations)' },
+  ];
 }
 
 /* ------------------------------------------------------------------ */
@@ -142,20 +141,20 @@ export function suppliersOf(rfq: RecordRow | undefined, quotes: RecordRow[] = []
 }
 
 /**
- * The invited-supplier row's contact fields. `email` was added after the
- * register shipped: rows saved before it simply carry no email key, so the
- * read back is '' rather than a crash.
+ * The invited-supplier row's contact fields. `email` and `gst` were added
+ * after the register shipped: rows saved before them simply carry no key,
+ * so the read back is '' rather than a crash.
  */
-export function supplierContact(rfq: RecordRow | undefined, s: string): { contact: string; phone: string; email: string } {
+export function supplierContact(rfq: RecordRow | undefined, s: string): { contact: string; phone: string; email: string; gst: string } {
   const t = rfq?.data?.suppliers;
   if (Array.isArray(t)) {
     for (const r of t) {
       if (r && typeof r === 'object' && !Array.isArray(r) && String(r.s ?? '').trim() === s) {
-        return { contact: String(r.contact ?? ''), phone: String(r.phone ?? ''), email: String(r.email ?? '') };
+        return { contact: String(r.contact ?? ''), phone: String(r.phone ?? ''), email: String(r.email ?? ''), gst: String(r.gst ?? '') };
       }
     }
   }
-  return { contact: '', phone: '', email: '' };
+  return { contact: '', phone: '', email: '', gst: '' };
 }
 
 /** Quote terms { s, pay, days, valid, gst, freight } keyed by supplier. */
@@ -231,11 +230,6 @@ export function linesOfRfq(rfq: RecordRow | undefined): { boqRef: string; qty: n
   return out;
 }
 
-function num(v: unknown): number {
-  const n = Number(v);
-  return Number.isFinite(n) ? n : 0;
-}
-
 /**
  * Build the comparison view for one RFQ. Quotes carry boqRef + vendor; the
  * grid fills rate[supplier][boqRef] from every quote row of this RFQ. A
@@ -293,49 +287,48 @@ export function lowestOf(v: RfqView, boqRef: string, onlyQualified = true): { ra
 export function eligible(v: RfqView, supplier: string): boolean {
   const cst = v.cst;
   if (!cst) return true;
+  // A skipped technical stage compares every invited supplier.
+  if (String(cst.data.skipTech ?? '') === 'true' || String(cst.data.skipTech ?? '') === '1') return true;
   const t = String(cst.data.cleared ?? '');
   if (t !== 'true' && t !== '1') return true;
   const d = decisionsOf(cst).get(supplier);
   return d === 'Qualified' || d === undefined;
 }
 
-/** The RFQ list's Technical column: Cleared / In evaluation / Not started. */
+/** The RFQ list's Technical column: Skipped / Cleared / In evaluation / Not started. */
 export function techState(v: RfqView): string {
+  if (String(v.cst?.data.skipTech ?? '') === 'true' || String(v.cst?.data.skipTech ?? '') === '1') return 'Skipped';
   if (String(v.cst?.data.cleared ?? '') === 'true' || String(v.cst?.data.cleared ?? '') === '1') return 'Cleared';
   return marksOf(v.cst ?? undefined).size > 0 ? 'In evaluation' : 'Not started';
 }
 
 export interface TechResult {
-  total: number;
-  max: number;
-  pct: number;
-  /** Marks entered on every criterion. */
+  /** Every criterion carries a Yes/No/Ok answer. */
   all: boolean;
-  /** Mandatory criteria below their minimum. */
+  /** Criteria answered "No" — the supplier is disqualified. */
   fails: string[];
+  /** Criteria answered "Ok" — accepted, noted. */
+  oks: string[];
   auto: 'Incomplete' | 'Not qualified' | 'Qualified';
 }
 
 export function techResult(v: RfqView, supplier: string): TechResult {
   const crits = criteriaOf(v.cst);
   const marks = marksOf(v.cst).get(supplier);
-  let total = 0;
-  let max = 0;
-  let n = 0;
+  let answered = 0;
   const fails: string[] = [];
+  const oks: string[] = [];
   for (const c of crits) {
-    max += c.max;
     const val = marks?.get(c.id);
-    if (val !== undefined) {
-      n += 1;
-      total += val;
-      if (c.must && val < c.min) fails.push(c.name);
-    }
+    if (val === undefined) continue;
+    answered += 1;
+    if (val === 'No') fails.push(c.name);
+    else if (val === 'Ok') oks.push(c.name);
   }
-  const pct = max > 0 ? (total / max) * 100 : 0;
-  const all = crits.length > 0 && n === crits.length;
-  const auto: TechResult['auto'] = !all ? 'Incomplete' : fails.length > 0 || pct < num(v.cst?.data.cutoff ?? 60) ? 'Not qualified' : 'Qualified';
-  return { total, max, pct, all, fails, auto };
+  const all = crits.length > 0 && answered === crits.length;
+  // Any "No" disqualifies; "Yes"/"Ok" both count as accepted.
+  const auto: TechResult['auto'] = !all ? 'Incomplete' : fails.length > 0 ? 'Not qualified' : 'Qualified';
+  return { all, fails, oks, auto };
 }
 
 export interface ClearCheck {
@@ -347,10 +340,8 @@ export interface ClearCheck {
 /** The six clearance gates of the client's desk, in order. */
 export function clearChecks(v: RfqView): ClearCheck[] {
   const cst = v.cst;
-  const marks = marksOf(cst);
   const decs = decisionsOf(cst);
   const remarks = remarksOf(cst);
-  const crits = criteriaOf(cst);
   const miss: string[] = [];
   const undecided: string[] = [];
   const deviated: string[] = [];
@@ -369,7 +360,7 @@ export function clearChecks(v: RfqView): ClearCheck[] {
   const L = (a: string[]) => a.join(', ');
   return [
     { label: 'At least one supplier invited', ok: v.sups.length > 0, detail: '' },
-    { label: 'Marks entered for every criterion', ok: v.sups.length > 0 && miss.length === 0, detail: L(miss) },
+    { label: 'Yes/No/Ok answered for every criterion', ok: v.sups.length > 0 && miss.length === 0, detail: L(miss) },
     { label: 'Decision recorded for every supplier', ok: v.sups.length > 0 && undecided.length === 0, detail: L(undecided) },
     { label: 'Remark given where the decision differs from the recommendation', ok: deviated.length === 0, detail: L(deviated) },
     { label: 'At least one supplier qualified', ok: qualified > 0, detail: '' },
@@ -382,11 +373,19 @@ export function isCleared(cst: RecordRow | undefined): boolean {
   return t === 'true' || t === '1';
 }
 
+/** The RFQ's technical stage was skipped: commercial compares all suppliers. */
+export function isSkipped(cst: RecordRow | undefined): boolean {
+  const t = String(cst?.data.skipTech ?? '');
+  return t === 'true' || t === '1';
+}
+
 /* ------------------------------------------------------------------ */
 /*  Commercial stage                                                  */
 /* ------------------------------------------------------------------ */
 
 export function qualified(v: RfqView): string[] {
+  // A skipped technical stage compares every invited supplier on price.
+  if (String(v.cst?.data.skipTech ?? '') === 'true' || String(v.cst?.data.skipTech ?? '') === '1') return [...v.sups];
   if (!isCleared(v.cst)) return [];
   const decs = decisionsOf(v.cst);
   return v.sups.filter((s) => decs.get(s) === 'Qualified');

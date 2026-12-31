@@ -51,6 +51,24 @@ export const auth = {
     const data = await api<{ user: ClientUser }>('/auth/me');
     return data.user;
   },
+
+  /**
+   * Requests a password-reset OTP. The same 6-digit code is delivered to the
+   * account's email AND phone, so the caller reads it on whichever channel
+   * reaches them.
+   *
+   * `devOtp` is present only when the backend has no transport configured
+   * (local development): the code is echoed back so the flow can be tested
+   * end-to-end. A real deployment returns no such field.
+   */
+  async resetRequest(email: string): Promise<{ sent: boolean; devOtp?: string }> {
+    return api('/auth/reset/request', { method: 'POST', body: { email } });
+  },
+
+  /** Verifies the code and sets the new password; all other sessions die. */
+  async resetVerify(email: string, code: string, newPassword: string): Promise<{ reset: boolean }> {
+    return api('/auth/reset/verify', { method: 'POST', body: { email, code, newPassword } });
+  },
 };
 
 export const nav = {
@@ -1329,7 +1347,9 @@ export interface HoTaskUserOption {
 }
 
 export interface HoTaskAssigneeSummary {
-  id: string;
+  /** The assignee's email — the cross-app join key (the shared row is
+   *  written by either app; the local user id differs between them). */
+  email: string;
   name: string;
   total: number;
   completed: number;
@@ -1354,7 +1374,8 @@ export interface HoTaskTrackerRow {
   avgProgress: number;
 }
 export interface HoTaskTrackerEmployee extends HoTaskTrackerRow {
-  id: string;
+  /** The employee's email — the cross-app join key. */
+  email: string;
   name: string;
 }
 export interface HoTaskTracker {
@@ -1370,7 +1391,9 @@ export interface HoTask {
   title: string;
   description: string;
   assignee: HoTaskUserOption;
-  assignedBy: { id: string; name: string };
+  /** The assigner. `email` is the cross-app join key; `id` is the local
+   *  user id of the app that last wrote the row. */
+  assignedBy: { id: string; name: string; email: string };
   category: HoTaskCategory;
   department: string;
   project: { id: string; name: string } | null;

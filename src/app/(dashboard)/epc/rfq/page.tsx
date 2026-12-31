@@ -1,6 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useRouter } from 'next/navigation';
 
 import { RFQ_DEFAULT_TERMS, RfqFormBody, blankRfqItem, checkRfqIndentQty, computeIndentQty, type RfqItemRow, type RfqSupplierRow, type RfqTermRow } from '@/components/RfqFormBody';
 import {
@@ -99,6 +100,7 @@ interface QuoteGroup {
 /* ------------------------------------------------------------------ */
 
 export default function EpcRfqPage() {
+  const router = useRouter();
   const [tab, setTab] = useState<'create' | 'quote' | 'compare' | 'coverage'>('create');
   const [rfqType, setRfqType] = useState<RecordType | null>(null);
   const [quoteType, setQuoteType] = useState<RecordType | null>(null);
@@ -562,7 +564,7 @@ export default function EpcRfqPage() {
     }
     // Invited suppliers and their quote terms — the comparative statement
     // builds its grids from these rows.
-    const supOut = rfqSupList.map((s) => ({ s: s.name.trim(), contact: s.contact, phone: s.phone, email: s.email })).filter((x) => x.s);
+    const supOut = rfqSupList.map((s) => ({ s: s.name.trim(), contact: s.contact, phone: s.phone, email: s.email, gst: s.gst })).filter((x) => x.s);
     const termsOut = Object.entries(rfqTermRows)
       .map(([s, t]) => ({ s, pay: t.pay, days: t.days, valid: t.valid, gst: t.gst, freight: t.freight }))
       .filter((x) => x.s);
@@ -671,7 +673,7 @@ export default function EpcRfqPage() {
     const ss = suppliersOf(r);
     setRfqSupList(ss.map((s) => {
       const c = supplierContact(r, s);
-      return { name: s, contact: c.contact, phone: c.phone, email: c.email };
+      return { name: s, contact: c.contact, phone: c.phone, email: c.email, gst: c.gst };
     }));
     const tt = termsOf(r);
     const initTerms: Record<string, RfqTermRow> = {};
@@ -771,6 +773,19 @@ export default function EpcRfqPage() {
     if (!win) {
       toast('Could not open the vendor sheets — allow pop-ups for this site and click Print again.', 'warn');
     }
+  }
+
+  /** The comparison buttons deep-link into the Comparative statement module
+   *  (?rfq= + ?view=) on the selected RFQ's technical or commercial view.
+   *  The value follows this panel's RFQ filter (the quote lines' rfqRef —
+   *  the register's ref); with "All" selected and one RFQ in view that one
+   *  is used; otherwise the module's own RFQ picker takes over. The per-quote
+   *  row buttons pass the quote's own rfqRef instead. */
+  function openComparison(view: 'tech' | 'comm', refOverride?: string) {
+    const ref = refOverride !== undefined
+      ? refOverride
+      : qRegRfq || (qRfqOptions.length === 1 ? qRfqOptions[0] : '');
+    router.push(ref ? `/epc/comparative?rfq=${encodeURIComponent(ref)}&view=${view}` : '/epc/comparative');
   }
 
   function openNewQuote() {
@@ -1467,6 +1482,8 @@ export default function EpcRfqPage() {
                         <option key={v} value={v}>Vendor: {v}</option>
                       ))}
                     </select>
+                    <Button variant="small" onClick={() => openComparison('tech')}>Technical comparison</Button>
+                    <Button variant="small" onClick={() => openComparison('comm')}>Commercial comparison</Button>
                     <Button variant="primary" onClick={openNewQuote}>Add quote</Button>
                   </div>
                 }
@@ -1485,6 +1502,7 @@ export default function EpcRfqPage() {
                       { key: 'deliv', label: 'Delivery (d)', align: 'right' },
                       { key: 'pay', label: 'Payment terms' },
                       { key: 'status', label: 'Status', align: 'right' },
+                      { key: 'compare', label: 'Compare', align: 'right' },
                     ]}
                     rows={
                       qFiltered.map((q) => {
@@ -1501,6 +1519,24 @@ export default function EpcRfqPage() {
                               <span key="deliv" className="num">{String(q.data.deliveryDays ?? '—')}</span>,
                               String(q.data.paymentTerms ?? ''),
                               <Chip key="s" tone={QUOTE_STATUS_TONE[s] ?? 'mute'}>{s || '—'}</Chip>,
+                              <span key="compare" className="flex justify-end gap-1">
+                                <button
+                                  type="button"
+                                  className="text-[11px] underline"
+                                  style={{ background: 'none', border: 'none', color: 'var(--accent)', cursor: 'pointer' }}
+                                  onClick={() => openComparison('tech', String(q.data.rfqRef ?? ''))}
+                                >
+                                  Technical
+                                </button>
+                                <button
+                                  type="button"
+                                  className="text-[11px] underline"
+                                  style={{ background: 'none', border: 'none', color: 'var(--accent)', cursor: 'pointer' }}
+                                  onClick={() => openComparison('comm', String(q.data.rfqRef ?? ''))}
+                                >
+                                  Commercial
+                                </button>
+                              </span>,
                             ];
                           })
                       }

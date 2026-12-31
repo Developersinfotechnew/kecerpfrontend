@@ -1,7 +1,7 @@
 'use client';
 
-import { useRouter } from 'next/navigation';
-import { useState } from 'react';
+import { useRouter, useSearchParams } from 'next/navigation';
+import { Suspense, useState } from 'react';
 
 import { PasswordField } from '@/components/PasswordField';
 import { auth } from '@/lib/services';
@@ -9,8 +9,18 @@ import { useSession } from '../session';
 import Image from 'next/image';
 
 export default function LoginPage() {
+  return (
+    <Suspense fallback={null}>
+      <LoginPageInner />
+    </Suspense>
+  );
+}
+
+function LoginPageInner() {
   const router = useRouter();
   const { reload } = useSession();
+  const searchParams = useSearchParams();
+  const justReset = searchParams.get('reset') === '1';
 
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -60,6 +70,12 @@ export default function LoginPage() {
           </div>
         </div>
 
+        {justReset ? (
+          <p role="status" className="mb-4 rounded-md px-3 py-2 text-[13px]" style={{ background: 'var(--ok-soft)', color: 'var(--ok)' }}>
+            Password updated. Sign in with your new password.
+          </p>
+        ) : null}
+
         <form onSubmit={onSubmit} className="space-y-4" noValidate>
           <div>
             <label htmlFor="email" className="mb-1.5 block text-[13px] font-medium" style={{ color: 'var(--ink-3)' }}>
@@ -99,6 +115,15 @@ export default function LoginPage() {
             style={{ background: 'var(--accent)' }}
           >
             {busy ? 'Signing in…' : 'Sign in'}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => router.replace('/reset-password')}
+            className="w-full text-center text-[13px] transition-colors"
+            style={{ color: 'var(--accent)', background: 'none', border: 'none', cursor: 'pointer', padding: 0 }}
+          >
+            Forgot your password?
           </button>
         </form>
 

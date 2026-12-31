@@ -132,6 +132,10 @@ export function poDraftData(d: L1PoDraft): Record<string, unknown> {
     remarks: d.remarks,
     issuedBy: d.issuedBy,
     lines: d.lines,
+    // purchase_orders requires status + serviceLine on create (field
+    // defaults are NOT applied at create time) — send them explicitly.
+    serviceLine: 'EPC',
+    status: 'Draft',
   };
 }
 
