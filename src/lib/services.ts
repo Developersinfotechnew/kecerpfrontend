@@ -1344,6 +1344,27 @@ export interface HoTaskSummary {
   pending: number;
   overallPct: number;
 }
+/** One roll-up row of the completion tracker — by department or by employee. */
+export interface HoTaskTrackerRow {
+  department: string;
+  total: number;
+  completed: number;
+  pending: number;
+  completionPct: number;
+  avgProgress: number;
+}
+export interface HoTaskTrackerEmployee extends HoTaskTrackerRow {
+  id: string;
+  name: string;
+}
+export interface HoTaskTracker {
+  departments: HoTaskTrackerRow[];
+  employees: HoTaskTrackerEmployee[];
+  total: number;
+  completed: number;
+  pending: number;
+  overallPct: number;
+}
 export interface HoTask {
   id: string;
   title: string;
@@ -1351,6 +1372,7 @@ export interface HoTask {
   assignee: HoTaskUserOption;
   assignedBy: { id: string; name: string };
   category: HoTaskCategory;
+  department: string;
   project: { id: string; name: string } | null;
   linkedRef: string;
   progress: number;
@@ -1389,6 +1411,11 @@ export const hoTasks = {
     return api<HoTaskSummary>('/admin/ho-tasks/summary');
   },
 
+  /** The completion tracker: roll-up by department and by employee. */
+  async tracker(): Promise<HoTaskTracker> {
+    return api<HoTaskTracker>('/admin/ho-tasks/tracker');
+  },
+
   async users(): Promise<HoTaskUserOption[]> {
     return api<HoTaskUserOption[]>('/admin/ho-tasks/users');
   },
@@ -1400,6 +1427,7 @@ export const hoTasks = {
     projectId?: string | null;
     linkedRef?: string;
     category?: HoTaskCategory;
+    department?: string;
     dueDate?: string | null;
     priority?: 'low' | 'medium' | 'high';
   }): Promise<HoTask> {
@@ -1408,7 +1436,13 @@ export const hoTasks = {
 
   async update(
     id: string,
-    body: { status?: HoTaskStatus; updateNote?: string; progress?: number; assigneeId?: string },
+    body: {
+      status?: HoTaskStatus;
+      updateNote?: string;
+      progress?: number;
+      assigneeId?: string;
+      department?: string;
+    },
   ): Promise<HoTask> {
     return api<HoTask>(`/admin/ho-tasks/${id}`, { method: 'PATCH', body });
   },

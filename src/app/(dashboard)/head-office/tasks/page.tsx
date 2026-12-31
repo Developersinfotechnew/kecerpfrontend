@@ -12,9 +12,26 @@ import {
   type HoTaskCategory,
   type HoTaskStatus,
   type HoTaskSummary,
+  type HoTaskTracker,
+  type HoTaskTrackerRow,
   type HoTaskUserOption,
   type ProjectOption,
 } from '@/lib/services';
+
+/**
+ * KEC's head-office departments, shown on the completion tracker even when a
+ * department still has no tasks. Free-text on assign, so new names that
+ * appear in the data are picked up from the tracker's live list.
+ */
+const KEC_DEPARTMENTS = [
+  'Commercial - Sales',
+  'Procurement',
+  'Ceoooffice',
+  'Business intelligence',
+  'Marketing',
+  'LMC & Pipeline',
+  'General',
+];
 
 /**
  * Head Office — Task Assign.
@@ -111,6 +128,7 @@ export default function HeadOfficeTasksPage() {
   const [projectId, setProjectId] = useState('');
   const [linkedRef, setLinkedRef] = useState('');
   const [category, setCategory] = useState<HoTaskCategory>('operations');
+  const [department, setDepartment] = useState(KEC_DEPARTMENTS[0]);
   const [dueDate, setDueDate] = useState('');
   const [priority, setPriority] = useState<'low' | 'medium' | 'high'>('medium');
   const [assignBusy, setAssignBusy] = useState(false);
@@ -143,9 +161,30 @@ export default function HeadOfficeTasksPage() {
     }
   }, [canAssign]);
 
+  // The completion tracker (by department + by employee) is the admin's
+  // roll-up view. It loads with the summary and re-fetches after every
+  // assign. On a fetch failure it stays null and the panels fall back to
+  // zero-filled cards rather than disappearing.
+  const [tracker, setTracker] = useState<HoTaskTracker | null>(null);
+  const [trackerLoading, setTrackerLoading] = useState(false);
+
+  const loadTracker = useCallback(async () => {
+    if (!canAssign) return;
+    setTrackerLoading(true);
+    try {
+      const t = await hoTasks.tracker();
+      setTracker(t);
+    } catch {
+      // Best-effort: the panels below render zero-filled cards on null.
+    } finally {
+      setTrackerLoading(false);
+    }
+  }, [canAssign]);
+
   useEffect(() => {
     void loadSummary();
-  }, [loadSummary]);
+    void loadTracker();
+  }, [loadSummary, loadTracker]);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -159,7 +198,9 @@ export default function HeadOfficeTasksPage() {
           search: search || undefined,
           mine: canAssign ? mineOnly : true,
         }),
-        canUpdate ? hoTasks.users() : Promise.resolve([] as HoTaskUserOption[]),
+        canAssign || canUpdate
+          ? hoTasks.users()
+          : Promise.resolve([] as HoTaskUserOption[]),
       ]);
       setTasks(list);
       setUsers(picker);
@@ -235,6 +276,7 @@ export default function HeadOfficeTasksPage() {
         projectId: projectId || null,
         linkedRef: linkedRef.trim(),
         category,
+        department,
         dueDate: dueDate || null,
         priority,
       });
@@ -244,10 +286,12 @@ export default function HeadOfficeTasksPage() {
       setProjectId('');
       setLinkedRef('');
       setCategory('operations');
+      setDepartment(KEC_DEPARTMENTS[0]);
       setDueDate('');
       setPriority('medium');
       toast('Task assigned', 'ok');
       await load();
+      void loadTracker();
     } catch (err) {
       toast(err instanceof Error ? err.message : 'Could not assign the task', 'warn');
     } finally {
@@ -292,6 +336,50 @@ export default function HeadOfficeTasksPage() {
       ),
     [tasks],
   );
+
+  // The department cards: every known KEC department is always shown (an
+  // empty one still reads "0 of 0"), plus any new name the data has picked
+  // up on a free-text assign.
+  const deptRows = useMemo<HoTaskTrackerRow[]>(() => {
+    const live = new Map((tracker?.departments ?? []).map((d) => [d.department, d]));
+    const names = new Set<string>(KEC_DEPARTMENTS);
+    for (const d of live.keys()) names.add(d);
+    return Array.from(names).map((name) =>
+      live.get(name) ?? {
+        department: name,
+        total: 0,
+        completed: 0,
+        pending: 0,
+        completionPct: 0,
+        avgProgress: 0,
+      },
+    );
+  }, [tracker]);
+
+  // Every active employee gets a row, not just the ones with tasks: the
+  // tracker's live rows merged with the roster, zero-filled. When the
+  // tracker fetch has not landed, the roster alone still gives each
+  // employee a "0 of 0" row.
+  const empRows = useMemo(() => {
+    const live = new Map((tracker?.employees ?? []).map((e) => [e.id, e]));
+    for (const u of users) {
+      if (!live.has(u.id)) {
+        live.set(u.id, {
+          id: u.id,
+          name: u.name,
+          department: 'General',
+          total: 0,
+          completed: 0,
+          pending: 0,
+          completionPct: 0,
+          avgProgress: 0,
+        });
+      }
+    }
+    return Array.from(live.values()).sort(
+      (a, b) => b.total - a.total || a.name.localeCompare(b.name),
+    );
+  }, [tracker, users]);
 
   return (
     <>
@@ -365,6 +453,73 @@ export default function HeadOfficeTasksPage() {
       ) : null}
 
       {canAssign ? (
+        <Panel
+          title="Completion by department"
+          sub={`${(tracker?.overallPct ?? 0)}% overall · ${tracker?.total ?? 0} task(s) tracked`}
+          bodyless
+        >
+          <div className="grid gap-3 p-4 md:grid-cols-2 xl:grid-cols-3">
+            {deptRows.map((r) => (
+              <div
+                key={r.department}
+                className="rounded-lg p-3"
+                style={{ background: 'var(--panel-2)', border: '1px solid var(--line-2)' }}
+              >
+                <div className="text-[13px] font-medium">{r.department}</div>
+                <div className="mt-1 text-[22px] font-semibold leading-none">
+                  {r.completionPct}%
+                </div>
+                <div className="mt-1 text-[12px]" style={{ color: 'var(--muted)' }}>
+                  {r.completed} of {r.total} done
+                </div>
+                <div className="mt-2">
+                  <Bar pct={r.completionPct} tone={r.completionPct >= 60 ? 'ok' : 'warn'} />
+                </div>
+              </div>
+            ))}
+          </div>
+        </Panel>
+      ) : null}
+
+      {canAssign ? (
+        <Panel
+          title="Completion by employee"
+          sub={`${empRows.length} employee(s)${tracker ? '' : ' · loading…'}`}
+          bodyless
+        >
+          <DataTable
+            columns={[
+              { key: 'name', label: 'Employee' },
+              { key: 'department', label: 'Department' },
+              { key: 'total', label: 'Total', align: 'right' },
+              { key: 'completed', label: 'Completed', align: 'right' },
+              { key: 'pending', label: 'Pending', align: 'right' },
+              { key: 'pct', label: 'Completion' },
+              { key: 'avg', label: 'Avg progress' },
+            ]}
+            rows={empRows.map((r) => [
+              <span key="n" className="font-medium">{r.name}</span>,
+              <span key="d" className="text-[12px]" style={{ color: 'var(--muted)' }}>
+                {r.department}
+              </span>,
+              <span key="t" className="text-right">{r.total}</span>,
+              <Chip key="c" tone="ok">{r.completed}</Chip>,
+              <span key="p" className="text-right">{r.pending}</span>,
+              <div key="pct" className="flex items-center gap-2">
+                <Bar pct={r.completionPct} tone={r.completionPct >= 60 ? 'ok' : 'warn'} />
+                <span className="text-[11.5px]" style={{ color: 'var(--muted)' }}>{r.completionPct}%</span>
+              </div>,
+              <div key="avg" className="flex items-center gap-2">
+                <Bar pct={r.avgProgress} tone={r.avgProgress >= 60 ? 'ok' : 'warn'} />
+                <span className="text-[11.5px]" style={{ color: 'var(--muted)' }}>{r.avgProgress}%</span>
+              </div>,
+            ])}
+            empty="No tasks assigned yet."
+          />
+        </Panel>
+      ) : null}
+
+      {canAssign ? (
         <Panel title="Assign a task" sub="Super admin or director only">
           <div className="grid gap-3 md:grid-cols-2 lg:grid-cols-3">
             <label className="block text-[11.5px]" style={{ color: 'var(--muted)' }}>
@@ -405,6 +560,21 @@ export default function HeadOfficeTasksPage() {
                 {CATEGORY_OPTIONS.map((o) => (
                   <option key={o.value} value={o.value}>
                     {o.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="block text-[11.5px]" style={{ color: 'var(--muted)' }}>
+              Department
+              <select
+                value={department}
+                onChange={(e) => setDepartment(e.target.value)}
+                className={`${inputCls} mt-1`}
+                style={inputStyle}
+              >
+                {KEC_DEPARTMENTS.map((d) => (
+                  <option key={d} value={d}>
+                    {d}
                   </option>
                 ))}
               </select>
@@ -542,6 +712,7 @@ export default function HeadOfficeTasksPage() {
           columns={[
             { key: 'title', label: 'Task' },
             { key: 'assignee', label: 'Assignee' },
+            { key: 'dept', label: 'Department' },
             { key: 'by', label: 'Assigned by' },
             { key: 'category', label: 'Category' },
             { key: 'project', label: 'Plant / ref' },
@@ -569,6 +740,9 @@ export default function HeadOfficeTasksPage() {
                 {t.assignee.role}
               </div>
             </div>,
+            <span key="dept" className="text-[12px]" style={{ color: 'var(--muted)' }}>
+              {t.department || 'General'}
+            </span>,
             <span key="by">{t.assignedBy.name}</span>,
             <span key="category" className="text-[12px]" style={{ color: 'var(--muted)' }}>
               {CATEGORY_OPTIONS.find((o) => o.value === t.category)?.label ?? t.category}
@@ -757,6 +931,10 @@ export default function HeadOfficeTasksPage() {
                   <div>
                     <span className="block text-[11px] uppercase tracking-wide mb-0.5" style={{ color: 'var(--muted)' }}>Category</span>
                     {CATEGORY_OPTIONS.find((o) => o.value === t.category)?.label ?? t.category}
+                  </div>
+                  <div>
+                    <span className="block text-[11px] uppercase tracking-wide mb-0.5" style={{ color: 'var(--muted)' }}>Department</span>
+                    {t.department || 'General'}
                   </div>
                   <div>
                     <span className="block text-[11px] uppercase tracking-wide mb-0.5" style={{ color: 'var(--muted)' }}>Plant</span>

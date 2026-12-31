@@ -14,6 +14,18 @@ import type { RecordRow } from '@/lib/types';
 export const CST_KEY = 'comparative_statements';
 export const AWD_KEY = 'award_lines';
 
+/**
+ * An RFQ's quantity claims on its indents are live while the row is in
+ * flight: `Closed` (settled) and `Cancelled` (the issuance ladder's cancel
+ * word, and the legacy cancel word) release the quantity back to the indent
+ * pool. Mirrors the backend cap's release set, so the coverage tab and the
+ * save guard never disagree with `assertRfqIndentQty`.
+ */
+export function rfqActive(status: unknown): boolean {
+  const s = String(status ?? '');
+  return s !== 'Closed' && s !== 'Cancelled';
+}
+
 /* ------------------------------------------------------------------ */
 /*  Row shapes                                                        */
 /* ------------------------------------------------------------------ */
@@ -186,15 +198,37 @@ export interface RfqView {
 
 export function linesOfRfq(rfq: RecordRow | undefined): { boqRef: string; qty: number }[] {
   if (!rfq) return [];
+  const out: { boqRef: string; qty: number }[] = [];
+  const seen = new Map<string, number>();
+  const push = (boqRef: unknown, qty: unknown) => {
+    const ref = String(boqRef ?? '').trim();
+    const q = Number(qty) || 0;
+    if (ref === '' || q <= 0) return;
+    seen.set(ref, (seen.get(ref) ?? 0) + q);
+  };
   const t = rfq.data.lines;
-  if (!Array.isArray(t)) {
-    const single = String(rfq.data.boqRef ?? '').trim();
-    return single ? [{ boqRef: single, qty: Number(rfq.data.quantity ?? 0) || 0 }] : [];
+  if (Array.isArray(t)) {
+    for (const l of t) {
+      if (l && typeof l === 'object' && !Array.isArray(l)) push((l as Record<string, unknown>).boqRef, (l as Record<string, unknown>).qty);
+    }
+  } else {
+    // Old rows: the head reference with its single quantity.
+    push(rfq.data.boqRef, rfq.data.quantity);
   }
-  return t
-    .filter((l): l is Record<string, unknown> => l !== null && typeof l === 'object' && !Array.isArray(l))
-    .map((l) => ({ boqRef: String(l.boqRef ?? ''), qty: Number(l.qty) || 0 }))
-    .filter((l) => l.boqRef !== '' && l.qty > 0);
+  // The redesigned per-item table adds its own BOQ and indent-sourced lines;
+  // the same item asked from two sources totals up, like the indent cap does.
+  const items = rfq.data.rfqItems;
+  if (Array.isArray(items)) {
+    for (const it of items) {
+      if (it && typeof it === 'object' && !Array.isArray(it)) {
+        const row = it as Record<string, unknown>;
+        if (String(row.source ?? '').trim() === 'manual') continue; // no register ref behind it
+        push(row.itemCode, row.qty);
+      }
+    }
+  }
+  for (const [boqRef, qty] of seen) out.push({ boqRef, qty });
+  return out;
 }
 
 function num(v: unknown): number {

@@ -2,15 +2,17 @@
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
 
-import { RFQ_DEFAULT_TERMS, RfqFormBody, checkRfqIndentQty, computeIndentQty, type RfqSupplierRow, type RfqTermRow } from '@/components/RfqFormBody';
+import { RFQ_DEFAULT_TERMS, RfqFormBody, blankRfqItem, checkRfqIndentQty, computeIndentQty, type RfqItemRow, type RfqSupplierRow, type RfqTermRow } from '@/components/RfqFormBody';
 import {
   Button, Chip, DataTable, Grid, KpiGrid, Notice, PageHead, Panel,
 } from '@/components/ui';
 import { counts, isoDay, linesOf } from '@/components/IndentDialog';
-import { lineRate } from '@/lib/boq-price';
-import { supplierContact, suppliersOf, termsOf } from '@/lib/comparative';
+import { ApiRequestError } from '@/lib/api';
+import { linesOfRfq, rfqActive, supplierContact, suppliersOf, termsOf } from '@/lib/comparative';
+import { toast } from '@/components/toast';
+import { openPrintReportBatch, type ReportSpec } from '@/lib/print-report';
 import { projects, records } from '@/lib/services';
-import type { RecordRow, RecordType } from '@/lib/types';
+import type { FileValue, RecordRow, RecordType } from '@/lib/types';
 
 /* ------------------------------------------------------------------ */
 /*  Keys                                                               */
@@ -21,10 +23,17 @@ const QUOTE_KEY = 'rfq_quotes';
 const BOQ_KEY = 'boq_register';
 const IND_KEY = 'boq_indents';
 
-const RFQ_STATUSES = [
-  'Not yet issued', 'RFQ issued', 'Awaiting offers', 'Offers received',
-  'Technical evaluation', 'Commercial evaluation', 'PO placed', 'Closed',
-];
+/* The register's status words — the plain issuance ladder the operator drives
+   with the row's own dropdown: Draft → Ready to issue → Issued, or withdraw
+   with Cancelled. No approval chain behind any of them. */
+const RFQ_STATUSES = ['Draft', 'Ready to issue', 'Issued', 'Cancelled'];
+/** Colour per status word — the dot swatch next to the row's dropdown. */
+const RFQ_STATUS_COLOR: Record<string, string> = {
+  Draft: 'var(--muted)',
+  'Ready to issue': 'var(--accent)',
+  Issued: 'var(--success, #16a34a)',
+  Cancelled: 'var(--danger)',
+};
 const QUOTE_STATUS_TONE: Record<string, 'ok' | 'info' | 'warn' | 'bad' | 'mute'> = {
   Received: 'info',
   'Under evaluation': 'warn',
@@ -108,7 +117,6 @@ export default function EpcRfqPage() {
   const [rfqRemarks, setRfqRemarks] = useState('');
   const [rfqStatus, setRfqStatus] = useState('Not yet issued');
   const [rfqLines, setRfqLines] = useState<Record<string, string>>({});
-  const [rfqFilter, setRfqFilter] = useState('');
   const [rfqErr, setRfqErr] = useState('');
   /* The desk's New RFQ dialog head fields: date, delivery site, subject and
      the terms printed on the RFQ. */
@@ -116,6 +124,19 @@ export default function EpcRfqPage() {
   const [rfqDeliverySite, setRfqDeliverySite] = useState('');
   const [rfqSubject, setRfqSubject] = useState('');
   const [rfqTerms, setRfqTerms] = useState(RFQ_DEFAULT_TERMS);
+  /* RFQ attachments (the register's `files` field) and the upload section's
+     last error, cleared on the next successful batch. */
+  const [rfqFiles, setRfqFiles] = useState<FileValue[]>([]);
+  const [rfqFilesErr, setRfqFilesErr] = useState('');
+  /* The redesigned item table: one RFQ mixing BOQ, indent and manual items.
+     Reset per editor open; saved alongside the legacy `lines`. */
+  const [rfqItems, setRfqItems] = useState<RfqItemRow[]>([]);
+  /* The RFQ's own project scoping field (a row the operator picks). The
+     register keeps the row's `projectId`; this editor only adds items. */
+  const [rfqProject, setRfqProject] = useState('');
+  /** The row id whose inline status dropdown save is in flight — one save at
+      a time; while it runs the dropdown shows "…" and is inert. */
+  const [rfqStatusBusy, setRfqStatusBusy] = useState('');
 
   /* BOQ + indents feed the shared form's item table and its balance column. */
   const [boq, setBoq] = useState<RecordRow[]>([]);
@@ -132,6 +153,11 @@ export default function EpcRfqPage() {
   const [rfRegBoq, setRfRegBoq] = useState('');
   const [rfRegProject, setRfRegProject] = useState('');
   const [rfRegPr, setRfRegPr] = useState('');
+  /* The redesigned register's three extra filters: the source mix, an
+     invited vendor, and a due-on-or-after date. */
+  const [rfRegSource, setRfRegSource] = useState('');
+  const [rfRegVendor, setRfRegVendor] = useState('');
+  const [rfRegDueFrom, setRfRegDueFrom] = useState('');
 
   /* Quotation-table filters: BOQ, RFQ and vendor. Options derive from the
      quote lines on this screen, so a value appears only while some line
@@ -146,6 +172,20 @@ export default function EpcRfqPage() {
       .then((list) => setRfProjectNames(Object.fromEntries(list.map((p) => [p.id, p.name]))))
       .catch(() => setRfProjectNames({}));
   }, []);
+
+  /** The row's inline status dropdown: save one of the four ladder words
+      and the register re-reads. No approval chain sits behind it. */
+  async function setRfqRowStatus(r: RecordRow, status: string): Promise<void> {
+    setRfqStatusBusy(r.id);
+    try {
+      await records.update(RFQ_KEY, r.id, { data: { status } });
+      await load();
+    } catch (e) {
+      toast(e instanceof Error ? e.message : 'Could not update the RFQ status.', 'warn');
+    } finally {
+      setRfqStatusBusy('');
+    }
+  }
 
   /** BOQ item ref → the document number that groups it. */
   const boqNoMap = useMemo(
@@ -195,13 +235,51 @@ export default function EpcRfqPage() {
     return null;
   }, [rfRegPr, indents]);
 
-  /** The register table after all four filters: BOQ matches a row's own
+  /** The procurement source(s) an RFQ row carries: the redesigned rows name
+   *  them on their `rfqItems` rows; a legacy row infers them from its own
+   *  fields (head prRef → indent, own BOQ lines → BOQ, else manual). One
+   *  RFQ mixing three sources reads `BOQ + Indent + Manual`. */
+  const rfqSourceOf = useCallback((r: RecordRow): string => {
+    const rawItems = Array.isArray(r.data.rfqItems) ? r.data.rfqItems : [];
+    const set = new Set<string>();
+    for (const it of rawItems) {
+      if (it && typeof it === 'object' && !Array.isArray(it)) {
+        const s = String((it as Record<string, unknown>).source ?? '').trim();
+        if (s === 'boq' || s === 'indent' || s === 'manual') set.add(s);
+      }
+    }
+    if (set.size === 0) {
+      if (String(r.data.prRef ?? '').trim() !== '') set.add('indent');
+      else if (linesOf(r).length > 0 || String(r.data.boqRef ?? '').trim() !== '') set.add('boq');
+      else set.add('manual');
+    }
+    const label = (s: string) => (s === 'boq' ? 'BOQ' : s === 'indent' ? 'Indent' : 'Manual');
+    return ['boq', 'indent', 'manual'].filter((s) => set.has(s)).map(label).join(' + ');
+  }, []);
+
+  /** The distinct source mixes across the register — the Source filter's options. */
+  const rfSourceOptions = useMemo(() => [...new Set(rfqs.map(rfqSourceOf))], [rfqs, rfqSourceOf]);
+  /** The distinct invited vendors across the register — the Vendor filter's options. */
+  const rfVendorOptions = useMemo(() => {
+    const seen = new Set<string>();
+    for (const r of rfqs) for (const v of suppliersOf(r, quotes)) if (v !== '') seen.add(v);
+    return [...seen].sort((a, b) => a.localeCompare(b));
+  }, [rfqs, quotes]);
+
+  /** The register table after all seven filters: BOQ matches a row's own
    *  lines or head reference, PR/indent matches through the covered BOQ
-   *  items, project and status match directly. */
+   *  items, project and status match directly, and the redesigned register
+   *  adds source mix, invited vendor and due-on-or-after. */
   const rfFiltered = useMemo(() => {
     return rfqs.filter((r) => {
       if (rfRegStatus && String(r.data.status ?? '') !== rfRegStatus) return false;
       if (rfRegProject && String(r.projectId ?? '') !== rfRegProject) return false;
+      if (rfRegSource && rfqSourceOf(r) !== rfRegSource) return false;
+      if (rfRegVendor && !suppliersOf(r, quotes).includes(rfRegVendor)) return false;
+      if (rfRegDueFrom) {
+        const due = String(r.data.dueDate ?? '').trim();
+        if (due === '' || due < rfRegDueFrom) return false; // due on or after the picked day
+      }
       const ownNos = new Set(
         [...linesOf(r).map((l) => boqNoMap.get(l.boqRef) ?? ''), boqNoMap.get(String(r.data.boqRef ?? '').trim()) ?? '']
           .filter((v) => v !== ''),
@@ -215,9 +293,9 @@ export default function EpcRfqPage() {
       }
       return true;
     });
-  }, [rfqs, rfRegStatus, rfRegProject, rfRegBoq, rfRegPr, prCoveredRefs, boqNoMap]);
+  }, [rfqs, rfRegStatus, rfRegProject, rfRegBoq, rfRegPr, rfRegSource, rfRegVendor, rfRegDueFrom, prCoveredRefs, boqNoMap, rfqSourceOf, quotes]);
 
-  const rfAnyFilter = rfRegStatus !== '' || rfRegBoq !== '' || rfRegProject !== '' || rfRegPr !== '';
+  const rfAnyFilter = rfRegStatus !== '' || rfRegBoq !== '' || rfRegProject !== '' || rfRegPr !== '' || rfRegSource !== '' || rfRegVendor !== '' || rfRegDueFrom !== '';
 
   const qBoqOptions = useMemo(
     () => [...new Set(quotes.map((q) => String(q.data.boqRef ?? '').trim()).filter((v) => v !== ''))],
@@ -280,26 +358,30 @@ export default function EpcRfqPage() {
       for (const l of linesOf(r)) boqSet.add(l.boqRef);
       const head = String(r.data.boqRef ?? '').trim();
       if (boqSet.size === 0 && head) boqSet.add(head);
+      // The redesigned per-item table: its BOQ / indent-sourced items also
+      // count toward the register's BOQ and Indent columns.
+      const items = Array.isArray(r.data.rfqItems) ? r.data.rfqItems : [];
+      const indRefSet = new Set<string>();
+      for (const it of items) {
+        if (!it || typeof it !== 'object' || Array.isArray(it)) continue;
+        const row = it as Record<string, unknown>;
+        const code = String(row.itemCode ?? '').trim();
+        if (code !== '') boqSet.add(code);
+        if (String(row.source ?? '').trim() === 'indent') {
+          const sref = String(row.sourceRef ?? '').trim();
+          if (sref !== '') indRefSet.add(sref);
+        }
+      }
       const boq = Array.from(boqSet).sort((a, b) => a.localeCompare(b));
       const indSet = new Set<string>();
       for (const b of boq) for (const n of indentByBoq.get(b) ?? []) indSet.add(n);
+      for (const n of indRefSet) indSet.add(n);
       const prRef = String(r.data.prRef ?? '').trim();
       if (prRef) indSet.add(prRef);
       out.set(r.id, { boq, indents: Array.from(indSet).sort((a, b) => a.localeCompare(b)) });
     }
     return out;
   }, [rfqs, indents]);
-
-  const [rfqSelCount, rfqSelValue] = useMemo(() => {
-    let n = 0;
-    let t = 0;
-    for (const b of boq) {
-      const qn = Number(rfqLines[b.ref]) || 0;
-      if (qn > 0) n += 1;
-      t += qn * lineRate(b);
-    }
-    return [n, t];
-  }, [boq, rfqLines]);
 
   /* Quote editor */
   const [quoteForm, setQuoteForm] = useState<RecordRow | 'new' | null>(null);
@@ -410,16 +492,33 @@ export default function EpcRfqPage() {
 
   /**
    * Save the shared RFQ form (client spec 4.1): an RFQ number and at least
-   * one item with a quantity above zero. Lines ride on the register's
-   * `lines` table; the head `boqRef` keeps the first line's ref for old
-   * screens.
+   * one item with a quantity above zero — the dynamic `rfqItems` table, the
+   * legacy `lines` table, or both. The head `boqRef` keeps the first line's
+   * ref for old screens. A new row starts as `Draft` and walks the
+   * issuance ladder; edits never clobber a status the ladder already set.
    */
   async function saveRfq(): Promise<void> {
     const outLines = Object.entries(rfqLines)
       .map(([boqRef, v]) => ({ boqRef, qty: Number(v) || 0 }))
       .filter((l) => l.qty > 0);
-    if (outLines.length === 0) {
-      setRfqErr('Enter a quantity above zero for at least one item.');
+    // The redesigned rows: a line counts when it asks a quantity above
+    // zero, or is a manual entry with a description to carry.
+    const itemsOut = rfqItems
+      .filter((it) => Number(it.qty) > 0 || it.description.trim() !== '')
+      .map((it) => ({
+        source: it.source,
+        sourceRef: it.sourceRef,
+        itemCode: it.itemCode,
+        description: it.description,
+        specs: it.specs,
+        uom: it.uom,
+        qty: it.qty,
+        availableBalance: it.availableBalance,
+        deliveryDate: it.deliveryDate,
+        remarks: it.remarks,
+      }));
+    if (outLines.length === 0 && itemsOut.length === 0) {
+      setRfqErr('Add at least one item — a BOQ line, an indent line, or a direct / manual requirement.');
       return;
     }
     if (!String(rfqItem).trim()) {
@@ -429,20 +528,37 @@ export default function EpcRfqPage() {
     // Stored lines with no cell in the table carry forward untouched.
     const stored = rfqForm !== 'new' && rfqForm ? linesOf(rfqForm) : [];
     const carried = stored.filter((c) => !(c.boqRef in rfqLines));
-    // Indent cap: every line saved with the RFQ — the table cells plus the
-    // carried lines — may not exceed the linked indent's outstanding
-    // quantity (original minus the other active RFQs). The backend repeats
-    // this check on every save, so a direct API call cannot over-commit it.
+    const selfId = rfqForm !== 'new' && rfqForm ? rfqForm.id : undefined;
+    // Indent cap, legacy shape: every line saved with the RFQ — the table
+    // cells plus the carried lines — may not exceed the linked indent's
+    // outstanding quantity (original minus the other active RFQs). The
+    // backend repeats this on every save, so a direct API call cannot
+    // over-commit it.
     const capErr = checkRfqIndentQty({
       lines: [...outLines, ...carried],
       prRef: rfqPrRef,
       indents,
       rfqs,
-      selfId: rfqForm !== 'new' && rfqForm ? rfqForm.id : undefined,
+      selfId,
     });
     if (capErr) {
       setRfqErr(capErr);
       return;
+    }
+    // Indent cap, redesigned shape: each indent-sourced item row is capped
+    // to its own indent's outstanding for the item it covers — the same
+    // outstanding math, per row.
+    for (const it of itemsOut) {
+      if (it.source !== 'indent' || it.sourceRef === '') continue;
+      const iq = computeIndentQty({ indents, rfqs, prRef: it.sourceRef, selfId });
+      if (!iq) continue;
+      const cap = iq.outstanding.get(it.itemCode);
+      if (cap === undefined) continue; // item not on this indent: uncapped
+      const q = Number(it.qty) || 0;
+      if (q > cap + 1e-9) {
+        setRfqErr(`Item ${it.itemCode || it.description}: RFQ qty ${q} exceeds the outstanding indent qty of ${cap} (indent ${it.sourceRef}).`);
+        return;
+      }
     }
     // Invited suppliers and their quote terms — the comparative statement
     // builds its grids from these rows.
@@ -452,7 +568,7 @@ export default function EpcRfqPage() {
       .filter((x) => x.s);
     setRfqBusy(true);
     setRfqErr('');
-    const headRef = outLines[0].boqRef;
+    const headRef = outLines[0]?.boqRef ?? itemsOut.find((i) => i.itemCode !== '')?.itemCode ?? '';
     const data = {
       item: rfqItem.trim(),
       prRef: rfqPrRef,
@@ -461,16 +577,24 @@ export default function EpcRfqPage() {
       vendorsInvited: supOut.length > 0 ? supOut.length : Number(rfqVendorsInvited) || 0,
       remarks: rfqRemarks,
       lines: [...outLines, ...carried],
+      rfqItems: itemsOut,
       suppliers: supOut,
       supTerms: termsOut,
       rfqDate: rfqDate || undefined,
       deliverySite: rfqDeliverySite,
       subject: rfqSubject,
       rfqTerms: rfqTerms,
+      files: rfqFiles,
     };
     try {
-      if (rfqForm === 'new') await records.create(RFQ_KEY, { data: { ...data, status: 'Not yet issued' } });
-      else if (rfqForm) await records.update(RFQ_KEY, rfqForm.id, { data: { ...data, status: rfqStatus } });
+      if (rfqForm === 'new') {
+        await records.create(RFQ_KEY, { data: { ...data, status: 'Draft' }, projectId: rfqProject || undefined });
+      } else if (rfqForm) {
+        // Edits keep the ladder's word: a Draft stays Draft, an Approved row
+        // stays Approved (the issuance actions own its next words). An empty
+        // project picker drops the scope (normaliseId('') → null).
+        await records.update(RFQ_KEY, rfqForm.id, { data: { ...data, status: rfqStatus }, projectId: rfqProject || undefined });
+      }
       setRfqForm(null);
       await load();
     } catch (e) {
@@ -492,16 +616,19 @@ export default function EpcRfqPage() {
     setRfqTerms(RFQ_DEFAULT_TERMS);
     setRfqVendorsInvited('0');
     setRfqRemarks('');
-    setRfqStatus('Not yet issued');
+    setRfqStatus('Draft');
     setRfqLines({});
-    setRfqFilter('');
+    setRfqItems([]);
+    setRfqProject('');
     setRfqErr('');
     setRfqSupList([]);
     setRfqTermRows({});
+    setRfqFiles([]);
+    setRfqFilesErr('');
     setRfqForm('new');
   }
 
-  /** Open a saved RFQ in the shared form: its lines back into the table. */
+  /** Open a saved RFQ in the shared form: its lines and items back into the tables. */
   function openRfq(r: RecordRow) {
     setRfqItem(String(r.data.item ?? ''));
     setRfqPrRef(String(r.data.prRef ?? ''));
@@ -516,7 +643,29 @@ export default function EpcRfqPage() {
     const init: Record<string, string> = {};
     for (const l of linesOf(r)) init[l.boqRef] = String(l.qty);
     setRfqLines(init);
-    setRfqFilter('');
+    // The redesigned item table back into the editor. A row never saved
+    // through the redesigned form falls back to its legacy lines as boq
+    // items, so old RFQs open whole.
+    const rawItems = Array.isArray(r.data.rfqItems) ? r.data.rfqItems : [];
+    setRfqItems(
+      rawItems.length > 0
+        ? rawItems
+            .filter((x): x is Record<string, unknown> => !!x && typeof x === 'object' && !Array.isArray(x))
+            .map((x) => ({
+              source: String(x.source ?? 'boq'),
+              sourceRef: String(x.sourceRef ?? ''),
+              itemCode: String(x.itemCode ?? ''),
+              description: String(x.description ?? ''),
+              specs: String(x.specs ?? ''),
+              uom: String(x.uom ?? ''),
+              qty: String(x.qty ?? ''),
+              availableBalance: String(x.availableBalance ?? ''),
+              deliveryDate: String(x.deliveryDate ?? ''),
+              remarks: String(x.remarks ?? ''),
+            }))
+        : linesOf(r).map((l) => ({ ...blankRfqItem(), source: 'boq', itemCode: l.boqRef, description: l.item ?? '', uom: l.uom ?? '', qty: String(l.qty), availableBalance: '' })),
+    );
+    setRfqProject(r.projectId ? String(r.projectId) : '');
     setRfqErr('');
     // Invited suppliers and quote terms back into the editors.
     const ss = suppliersOf(r);
@@ -528,11 +677,100 @@ export default function EpcRfqPage() {
     const initTerms: Record<string, RfqTermRow> = {};
     for (const [s, t] of tt) initTerms[s] = { pay: t.pay ?? '', days: t.days ?? '', valid: t.valid ?? '', gst: t.gst ?? '', freight: t.freight ?? '' };
     setRfqTermRows(initTerms);
+    // Attachments back into the upload section; legacy rows have no key,
+    // so read the array defensively.
+    const fl = Array.isArray(r.data.files) ? r.data.files : [];
+    setRfqFiles(fl.filter((x): x is FileValue => !!x && typeof x === 'object' && 'url' in x && 'name' in x));
+    setRfqFilesErr('');
     setRfqForm(r);
   }
 
   function closeRfqForm() {
     setRfqForm(null);
+  }
+
+  /* Print: the RFQ register's row-level print — one KEC-lettered sheet per
+     invited vendor, all in a SINGLE paged window (4 vendors → 4 "Save as
+     PDF" saves, one per vendor, each filed under its own vendor name).
+     A burst of N auto-opened windows is what the popup blocker kills, so
+     the batch lives in one tab: a "Next vendor" bar flips through the
+     sheets, each under its own <title> so each save is a distinct file. */
+  function printRfq(r: RecordRow): void {
+    const rLines = linesOfRfq(r);
+    const boqMap = new Map(boq.map((b) => [b.ref, b]));
+    const sups = suppliersOf(r, quotes);
+    if (sups.length === 0) return;
+    const rfqNo = String(r.data.item ?? r.ref);
+    const specs: ReportSpec[] = sups.map((s, i) => {
+      const c = supplierContact(r, s);
+      const t = termsOf(r).get(s) ?? {};
+      return {
+        title: 'Request for Quotation' as const,
+        // The <title> is the "Save as PDF" default filename: one distinct
+        // name per vendor so each save is its own file, not one name ×N.
+        fileTitle: `RFQ ${rfqNo} · ${s}`,
+        sub: `RFQ ${rfqNo} · addressed to ${s}`,
+          meta: [
+            `RFQ no: ${String(r.data.item ?? r.ref)}`,
+            r.data.rfqDate ? `Date: ${String(r.data.rfqDate)}` : '',
+            `Due: ${fmtDay(r.data.dueDate)}`,
+            r.data.deliverySite ? `Delivery site: ${String(r.data.deliverySite)}` : '',
+            r.data.subject ? `Subject: ${String(r.data.subject)}` : '',
+            `Vendor (${i + 1}/${sups.length}): ${s}`,
+            c.contact ? `Contact: ${c.contact}` : '',
+            c.phone ? `Phone: ${c.phone}` : '',
+            c.email ? `Email: ${c.email}` : '',
+          ].filter((m) => m !== ''),
+          tables: [
+            {
+              title: 'Items',
+              head: ['Item no', 'Description', 'Unit', 'Qty asked'],
+              aligns: ['left', 'left', 'left', 'right'],
+              rows: rLines.map((l) => {
+                const b = boqMap.get(l.boqRef);
+                return [
+                  l.boqRef,
+                  String(b?.data.description ?? ''),
+                  String(b?.data.unit ?? ''),
+                  qtyf(l.qty),
+                ];
+              }),
+            },
+            {
+              title: 'Quotation terms',
+              head: ['Payment terms', 'Delivery (days)', 'Validity (days)', 'GST (%)', 'Freight & other (₹)'],
+              aligns: ['left', 'right', 'right', 'right', 'right'],
+              rows: [[
+                t.pay || '—',
+                t.days || '—',
+                t.valid || '—',
+                t.gst || '—',
+                t.freight ? inr(Number(t.freight) || 0) : '—',
+              ]],
+            },
+            ...(Array.isArray(r.data.files) && r.data.files.length > 0
+              ? [{
+                  title: 'Attachments',
+                  head: ['File'],
+                  rows: (r.data.files as { name?: string }[]).map((f) => [String(f?.name ?? '')]),
+                }]
+              : []),
+          ],
+          notes: [
+            String(r.data.rfqTerms ?? RFQ_DEFAULT_TERMS),
+            r.data.remarks ? `Remarks: ${String(r.data.remarks)}` : '',
+            'Quotation to be returned against this RFQ within the due date.',
+          ].filter((n) => n !== '').join('\n'),
+          signatures: ['Prepared by (Procurement)', 'Approved by (Commercial)', `For ${s} (Vendor)`],
+      };
+    });
+    // One window, paged vendor-by-vendor: the browser's "Save as PDF" is the
+    // download for each sheet, one distinct file per vendor. If the popup
+    // blocker refused even that single tab, say so instead of a silent no-op.
+    const win = openPrintReportBatch(specs);
+    if (!win) {
+      toast('Could not open the vendor sheets — allow pop-ups for this site and click Print again.', 'warn');
+    }
   }
 
   function openNewQuote() {
@@ -611,6 +849,21 @@ export default function EpcRfqPage() {
       }
       setQuoteForm(null);
       await load();
+    } catch (e) {
+      // The 422's details are the failing fields by key (the validator's
+      // `problems` map) — naming them beats the generic "Record failed
+      // validation", which is what made a required Vendor read as a mystery.
+      if (e instanceof ApiRequestError && e.code === 'VALIDATION_FAILED' && e.details) {
+        const entries = Object.entries(e.details as Record<string, unknown>);
+        const msg = entries.length
+          ? `Save failed — ${entries.map(([k, v]) => `${String(v)} (${k})`).join('; ')}`
+          : 'Save failed — check the quotation fields.';
+        toast(msg, 'warn');
+      } else if (e instanceof ApiRequestError && e.code === 'ALREADY_EXISTS') {
+        toast('A quotation already exists for this RFQ and vendor.', 'warn');
+      } else {
+        toast(e instanceof Error && e.message !== 'Record failed validation' ? e.message : 'Save failed — check the quotation fields.', 'warn');
+      }
     } finally {
       setQuoteBusy(false);
     }
@@ -690,43 +943,7 @@ export default function EpcRfqPage() {
           </select>
         </label>
         <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
-          BOQ reference
-          <select className="mt-1 w-full rounded px-2.5 py-[6px] text-[13px] outline-none" style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }} value={qBoqRef} onChange={(e) => {
-            const v = e.target.value;
-            setQBoqRef(v);
-            const row = boq.find((b) => b.ref === v);
-            if (row) {
-              setQBoqDesc(String(row.data.description ?? ''));
-              setQBoqUnit(String(row.data.unit ?? ''));
-              setQBoqQty(String(row.data.quantity ?? '0'));
-              // A vendor normally offers the full BOQ quantity: prefill Qty
-              // offered when it has not been entered yet, so the derived
-              // Total amount appears straight away (rate × qty).
-              setQQtyOffered((prev) => (prev === '' || prev === '0' ? String(row.data.quantity ?? '0') : prev));
-            }
-          }}>
-            <option value="">— select BOQ line —</option>
-            {(() => {
-              // The lines on the chosen RFQ come first — that is what the
-              // vendor is quoting against — then every other BOQ item.
-              const onRfq = new Set<string>();
-              const rfqRow = rfqs.find((r) => r.ref === qRfqRef);
-              if (rfqRow) for (const l of linesOf(rfqRow)) onRfq.add(l.boqRef);
-              const sorted = boq.slice().sort((a, b) => String(a.ref).localeCompare(String(b.ref)));
-              const first = sorted.filter((b) => onRfq.has(b.ref));
-              const rest = sorted.filter((b) => !onRfq.has(b.ref));
-              const list = [...first, ...rest];
-              const shown = list.some((b) => b.ref === qBoqRef) || !qBoqRef ? list : [{ id: `__${qBoqRef}`, ref: qBoqRef, data: {} } as RecordRow, ...list];
-              return shown.map((b) => (
-                <option key={b.id} value={b.ref}>
-                  {b.ref}{b.data.description ? ` — ${String(b.data.description)}` : ''}{onRfq.has(b.ref) ? ' · on this RFQ' : ''}
-                </option>
-              ));
-            })()}
-          </select>
-        </label>
-        <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
-          BOQ description
+          Quotation description
           <input className="mt-1 w-full rounded px-2.5 py-[6px] text-[13px] outline-none" style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }} value={qBoqDesc} onChange={(e) => setQBoqDesc(e.target.value)} />
         </label>
         <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
@@ -861,7 +1078,12 @@ export default function EpcRfqPage() {
 
   /* RFQ KPIs */
   const rfqCount = rfqs.length;
-  const awaitingCount = rfqs.filter((r) => ['Not yet issued', 'RFQ issued', 'Awaiting offers'].includes(String(r.data.status ?? ''))).length;
+  /* "Awaiting offers" = an RFQ that has not been withdrawn and whose status
+     still says it can take quotes: the register's ladder words (Draft /
+     Ready to issue / Issued) plus the legacy words old rows carry.
+     Mirrors the MIS register's own count, so both read the same. */
+  const awaitingCount = rfqs.filter((r) =>
+    ['Draft', 'Ready to issue', 'Issued', 'Not yet issued', 'RFQ issued', 'Awaiting offers', 'Partially issued'].includes(String(r.data.status ?? ''))).length;
   const offersCount = useMemo(() => {
     const refs = new Set(
       quotes.filter((q) => ['Received', 'Under evaluation', 'Accepted'].includes(String(q.data.status ?? ''))).map((q) => String(q.data.rfqRef ?? '')),
@@ -897,14 +1119,36 @@ export default function EpcRfqPage() {
       if (!counts(p)) continue; // rejected indents are withdrawn, like the balance map
       const iq = computeIndentQty({ indents, rfqs, prRef: p.ref });
       if (!iq) continue; // the indent carries no items
+      // What a row claims of this indent, both shapes the backend's cap
+      // honours: the legacy head `prRef` + lines (the reference may be the
+      // indent's register ref OR its PR no) and the redesigned per-item
+      // `rfqItems` rows that name the indent themselves.
+      const ident = new Set([p.ref, String(p.data.prNo ?? '').trim()].filter((v) => v !== ''));
+      const rfqClaims = (r: RecordRow): Array<{ boqRef: string; qty: number }> => {
+        const out: Array<{ boqRef: string; qty: number }> = [];
+        const headRef = String(r.data.prRef ?? '').trim();
+        if (headRef !== '' && ident.has(headRef)) out.push(...linesOf(r));
+        const rawItems = Array.isArray(r.data.rfqItems) ? r.data.rfqItems : [];
+        for (const it of rawItems) {
+          if (!it || typeof it !== 'object' || Array.isArray(it)) continue;
+          const row = it as Record<string, unknown>;
+          if (String(row.source ?? '').trim() !== 'indent') continue;
+          if (!ident.has(String(row.sourceRef ?? '').trim())) continue;
+          const code = String(row.itemCode ?? '').trim();
+          if (code !== '') out.push({ boqRef: code, qty: Number(row.qty) || 0 });
+        }
+        return out;
+      };
       // The live RFQs claiming this indent's quantity, per item.
       const activeRfqs = rfqs
-        .filter((r) => String(r.data.prRef ?? '').trim() === p.ref && !['Closed', 'Cancelled'].includes(String(r.data.status ?? '')))
-        .map((r) => ({ label: String(r.data.item ?? r.ref), lines: linesOf(r) }));
+        .filter((r) => rfqActive(r.data.status) && rfqClaims(r).length > 0)
+        .map((r) => ({ label: String(r.data.item ?? r.ref), claims: rfqClaims(r) }));
       const items: ItemRow[] = [];
       let totalOriginal = 0;
       let totalOutstanding = 0;
       for (const [boqRef, original] of [...iq.original.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+        // covered / outstanding come straight from the cap math (which now
+        // counts both shapes), so the tab never disagrees with the save guard.
         const covered = iq.covered.get(boqRef) ?? 0;
         const outstanding = iq.outstanding.get(boqRef) ?? 0;
         totalOriginal += original;
@@ -916,7 +1160,7 @@ export default function EpcRfqPage() {
           covered,
           outstanding,
           activeRfqs: activeRfqs
-            .map((x) => ({ label: x.label, qty: x.lines.find((l) => l.boqRef === boqRef)?.qty ?? 0 }))
+            .map((x) => ({ label: x.label, qty: x.claims.find((l) => l.boqRef === boqRef)?.qty ?? 0 }))
             .filter((x) => x.qty > 0),
         });
       }
@@ -1040,19 +1284,54 @@ export default function EpcRfqPage() {
                         <option key={no} value={no}>PR: {no}</option>
                       ))}
                     </select>
+                    <select
+                      value={rfRegSource}
+                      onChange={(e) => setRfRegSource(e.target.value)}
+                      aria-label="Filter RFQs by source"
+                      className="h-9 rounded-md border px-3 text-[13px] outline-none"
+                      style={{ border: '1px solid var(--line)', background: 'var(--panel)' }}
+                    >
+                      <option value="">Source: All</option>
+                      {rfSourceOptions.map((s) => (
+                        <option key={s} value={s}>Source: {s}</option>
+                      ))}
+                    </select>
+                    <select
+                      value={rfRegVendor}
+                      onChange={(e) => setRfRegVendor(e.target.value)}
+                      aria-label="Filter RFQs by invited vendor"
+                      className="h-9 rounded-md border px-3 text-[13px] outline-none"
+                      style={{ border: '1px solid var(--line)', background: 'var(--panel)' }}
+                    >
+                      <option value="">Vendor: All</option>
+                      {rfVendorOptions.map((v) => (
+                        <option key={v} value={v}>Vendor: {v}</option>
+                      ))}
+                    </select>
+                    <input
+                      type="date"
+                      value={rfRegDueFrom}
+                      onChange={(e) => setRfRegDueFrom(e.target.value)}
+                      aria-label="Filter RFQs due on or after this date"
+                      className="h-9 rounded-md border px-3 text-[13px] outline-none"
+                      style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }}
+                    />
                     <Button variant="primary" onClick={openNewRfq}>New RFQ</Button>
                   </div>
                 }
               >
                 <div className="p-3">
                   <DataTable
+                    dense
                     columns={[
                       { key: 'no', label: 'RFQ no' },
                       { key: 'subject', label: 'Subject' },
                       { key: 'boq', label: 'BOQ' },
+                      { key: 'source', label: 'Source' },
                       { key: 'indents', label: 'Indents' },
                       { key: 'vendors', label: 'Vendors invited' },
                       { key: 'due', label: 'Due' },
+                      { key: 'status', label: 'Status' },
                       { key: 'a', label: '' },
                     ]}
                     rows={
@@ -1062,6 +1341,8 @@ export default function EpcRfqPage() {
                             const src = rfqSources.get(r.id);
                             const boqRefs = src?.boq ?? [];
                             const indentRefs = src?.indents ?? [];
+                            const status = String(r.data.status ?? '');
+                            const source = rfqSourceOf(r);
                             return [
                               <span key="no" className="num whitespace-nowrap text-[12px]" style={{ color: 'var(--muted)' }}>{String(r.data.item ?? r.ref)}</span>,
                               <span key="subj" className="block max-w-[320px] truncate" title={subject || undefined}>
@@ -1070,14 +1351,58 @@ export default function EpcRfqPage() {
                               <span key="boq" className="block max-w-[180px] truncate" title={boqRefs.join(', ') || undefined}>
                                 {boqRefs.length > 0 ? boqRefs.join(', ') : <span style={{ color: 'var(--muted)' }}>—</span>}
                               </span>,
+                              <span key="src" className="whitespace-nowrap">
+                                <Chip tone={source === 'Manual' ? 'mute' : 'info'}>{source}</Chip>
+                              </span>,
                               <span key="ind" className="block max-w-[180px] truncate" title={indentRefs.join(', ') || undefined}>
                                 {indentRefs.length > 0 ? indentRefs.join(', ') : <span style={{ color: 'var(--muted)' }}>—</span>}
                               </span>,
                               <span key="v" className="block max-w-[260px] truncate" title={invited.join(', ') || undefined}>
                                 {invited.length > 0 ? invited.join(', ') : <span style={{ color: 'var(--muted)' }}>—</span>}
                               </span>,
-                              fmtDay(r.data.dueDate),
-                              <span key="a"><Button variant="small" onClick={() => openRfq(r)}>Open</Button></span>,
+                              <span key="due" className="whitespace-nowrap">{fmtDay(r.data.dueDate)}</span>,
+                              // The row's own status: a colour-coded dropdown
+                              // the operator drives (Draft → Ready to issue →
+                              // Issued, or Cancelled). No approval chain behind
+                              // it — a change saves the word straight to the row.
+                              <span key="st" className="inline-flex items-center gap-1.5 whitespace-nowrap">
+                                <span
+                                  className="h-[8px] w-[8px] rounded-full"
+                                  style={{ background: RFQ_STATUS_COLOR[status] ?? 'var(--muted)' }}
+                                  aria-hidden="true"
+                                />
+                                <select
+                                  aria-label={`Set status of RFQ ${String(r.data.item ?? r.ref)}`}
+                                  className="h-7 rounded-md px-2 text-[12.5px] font-medium outline-none"
+                                  style={{
+                                    border: `1px solid ${RFQ_STATUS_COLOR[status] ?? 'var(--line)'}`,
+                                    color: RFQ_STATUS_COLOR[status] ?? 'var(--text)',
+                                    background: 'var(--panel)',
+                                  }}
+                                  value={status}
+                                  disabled={rfqStatusBusy === r.id}
+                                  onChange={(e) => void setRfqRowStatus(r, e.target.value)}
+                                >
+                                  {/* The live word (even a legacy one an old row
+                                      still carries) is shown and selectable, so a
+                                      value that is not one of the four ladder words
+                                      is never silently dropped. */}
+                                  {!RFQ_STATUSES.includes(status) ? <option value={status}>{status || '—'}</option> : null}
+                                  {RFQ_STATUSES.map((s) => (
+                                    <option key={s} value={s}>{s}</option>
+                                  ))}
+                                </select>
+                              </span>,
+                              <span key="a" className="flex items-center justify-end gap-1.5 whitespace-nowrap">
+                                <Button variant="small" onClick={() => openRfq(r)}>Open</Button>
+                                {/* One print per invited vendor: the label
+                                    carries the count so a 3-vendor RFQ says so.
+                                    Issue its sheets the moment the row is marked
+                                    Issued (the dropdown above stamps the word). */}
+                                <Button variant="small" onClick={() => printRfq(r)} disabled={invited.length === 0}>
+                                  Print {invited.length > 0 ? `(${invited.length} vendor${invited.length === 1 ? '' : 's'})` : ''}
+                                </Button>
+                              </span>,
                             ];
                           })
                       }
@@ -1330,9 +1655,6 @@ export default function EpcRfqPage() {
                     item={rfqItem} setItem={setRfqItem}
                     prRef={rfqPrRef} setPrRef={setRfqPrRef}
                     remarks={rfqRemarks} setRemarks={setRfqRemarks}
-                    lines={rfqLines} setLines={setRfqLines}
-                    filter={rfqFilter} setFilter={setRfqFilter}
-                    nSel={rfqSelCount} total={rfqSelValue}
                     err={rfqErr}
                     rfqDate={rfqDate} setRfqDate={setRfqDate}
                     deliverySite={rfqDeliverySite} setDeliverySite={setRfqDeliverySite}
@@ -1344,10 +1666,12 @@ export default function EpcRfqPage() {
                     vendorMasters={vendorMasters}
                     suppliers={rfqSupList} setSuppliers={setRfqSupList}
                     terms={rfqTermRows} setTerms={setRfqTermRows}
+                    files={rfqFiles} setFiles={setRfqFiles}
+                    filesUploadError={rfqFilesErr} setFilesUploadError={setRfqFilesErr}
+                    items={rfqItems} setItems={setRfqItems}
+                    project={rfqProject} setProject={setRfqProject}
+                    projectOptions={rfProjectNames}
                   />
-                  {rfqErr ? (
-                    <p className="mt-2 mb-0 text-[12.5px]" role="alert" style={{ color: 'var(--danger)' }}>{rfqErr}</p>
-                  ) : null}
                   <div className="mt-4 flex justify-end gap-2">
                     <Button variant="small" onClick={closeRfqForm}>Cancel</Button>
                     <Button variant="primary" onClick={() => void saveRfq()} disabled={rfqBusy}>{rfqBusy ? 'Saving…' : 'Save RFQ'}</Button>

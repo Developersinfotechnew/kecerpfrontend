@@ -2,10 +2,11 @@
 
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 
-import { inr, linesOf, qtyf, useMoney } from '@/components/IndentDialog';
+import { linesOf, qtyf, useMoney } from '@/components/IndentDialog';
 import { Button } from '@/components/ui';
-import { isLumpSum, lineRate, lineUnits } from '@/lib/boq-price';
-import type { RecordRow } from '@/lib/types';
+import { isLumpSum, lineUnits } from '@/lib/boq-price';
+import { uploads } from '@/lib/services';
+import type { FileValue, RecordRow } from '@/lib/types';
 
 /**
  * The shared RFQ form's body: the head fields plus the item table with its
@@ -31,8 +32,61 @@ export interface RfqTermRow {
   freight: string;
 }
 
+/**
+ * Redesigned RFQ: one consolidated item row. Each row carries its OWN source —
+ * an approved BOQ item (`source: 'boq'`), an approved indent
+ * (`source: 'indent'`), or a direct / manual procurement requirement
+ * (`source: 'manual'`) — so a single RFQ can mix items from several BOQs,
+ * several indents and manual entries. `sourceRef` is the indent (PR) ref for
+ * indent-sourced items; `itemCode` is the BOQ register ref the item covers
+ * (blank for a pure manual entry). The quantity is capped on save only for
+ * indent-sourced items (against the linked indent's outstanding), never for BOQ
+ * balances or manual entries. No artificial cap on the number of items.
+ */
+export interface RfqItemRow {
+  /** Source type: 'boq' | 'indent' | 'manual'. */
+  source: string;
+  /** The indent / PR reference, for indent-sourced items (blank otherwise). */
+  sourceRef: string;
+  /** The BOQ register ref the item covers (blank for a pure manual entry). */
+  itemCode: string;
+  description: string;
+  specs: string;
+  uom: string;
+  qty: string;
+  /** The item's outstanding balance / indent qty, informational hint. */
+  availableBalance: string;
+  /** Required delivery date, dd-mm-yyyy as typed (no ISO conversion). */
+  deliveryDate: string;
+  remarks: string;
+}
+
+/** A blank manual procurement item. */
+export function blankRfqItem(): RfqItemRow {
+  return {
+    source: 'manual',
+    sourceRef: '',
+    itemCode: '',
+    description: '',
+    specs: '',
+    uom: '',
+    qty: '',
+    availableBalance: '',
+    deliveryDate: '',
+    remarks: '',
+  };
+}
+
 /** The desk's default "Terms printed on the RFQ" text. */
 export const RFQ_DEFAULT_TERMS = 'Rates inclusive of delivery at site. GST extra as applicable. Quotation valid for 30 days.';
+
+/** Human-readable attachment size for the file chips (0 / unknown reads '—'). */
+function fmtFileSize(n: number | undefined): string {
+  if (!n || !Number.isFinite(n) || n <= 0) return '—';
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+}
 
 /**
  * Indent-quantity vs RFQ-quantity check.
@@ -88,15 +142,33 @@ export function computeIndentQty(opts: {
   for (const l of linesOf(indent)) original.set(l.boqRef, (original.get(l.boqRef) ?? 0) + l.qty);
   if (original.size === 0) return null;
   // Coverage: everything the other active RFQs against the same indent
-  // already ask for. A Closed / Cancelled RFQ released its quantity back to
-  // the indent, so it does not count.
+  // already ask for, in both row shapes — the legacy head `prRef` + `lines`
+  // (a reference may be the indent's register ref OR its PR no, so the match
+  // accepts either) and the redesigned per-item `rfqItems` rows whose own
+  // `source === 'indent'` names the indent they draw from. A Closed /
+  // Cancelled RFQ released its quantity back to the indent, so it does not
+  // count. Mirrors the backend's assertRfqIndentQty exactly.
+  const ident = new Set([ref, String(indent.data.prNo ?? '').trim()].filter((v) => v !== ''));
+  const matches = (v: string) => v !== '' && ident.has(v);
   const covered = new Map<string, number>();
   for (const r of opts.rfqs) {
     if (opts.selfId && r.id === opts.selfId) continue;
     if (RFQ_INACTIVE_STATUSES.has(String(r.data.status ?? ''))) continue;
-    if (String(r.data.prRef ?? '').trim() !== ref) continue;
-    for (const l of linesOf(r)) {
-      if (original.has(l.boqRef)) covered.set(l.boqRef, (covered.get(l.boqRef) ?? 0) + l.qty);
+    const claims: Array<{ boqRef: string; qty: number }> = [];
+    const headRef = String(r.data.prRef ?? '').trim();
+    if (headRef !== '' && matches(headRef)) claims.push(...linesOf(r));
+    const rawItems = Array.isArray(r.data.rfqItems) ? r.data.rfqItems : [];
+    for (const it of rawItems) {
+      if (!it || typeof it !== 'object' || Array.isArray(it)) continue;
+      const row = it as Record<string, unknown>;
+      if (String(row.source ?? '').trim() !== 'indent') continue;
+      const sref = String(row.sourceRef ?? '').trim();
+      if (!matches(sref)) continue;
+      const code = String(row.itemCode ?? '').trim();
+      if (code !== '') claims.push({ boqRef: code, qty: Number(row.qty) || 0 });
+    }
+    for (const c of claims) {
+      if (original.has(c.boqRef)) covered.set(c.boqRef, (covered.get(c.boqRef) ?? 0) + c.qty);
     }
   }
   const outstanding = new Map<string, number>();
@@ -144,9 +216,6 @@ export function RfqFormBody({
   item, setItem,
   prRef, setPrRef,
   remarks, setRemarks,
-  lines, setLines,
-  filter, setFilter,
-  nSel, total,
   err,
   suppliers, setSuppliers,
   terms, setTerms,
@@ -158,6 +227,15 @@ export function RfqFormBody({
   vendorMasters,
   indents,
   rfqs,
+  files,
+  setFiles,
+  filesUploadError,
+  setFilesUploadError,
+  items,
+  setItems,
+  project,
+  setProject,
+  projectOptions,
 }: {
   existing: RecordRow | 'new';
   boq: RecordRow[];
@@ -165,11 +243,6 @@ export function RfqFormBody({
   item: string; setItem: (v: string) => void;
   prRef: string; setPrRef: (v: string) => void;
   remarks: string; setRemarks: (v: string) => void;
-  lines: Record<string, string>;
-  setLines: (v: Record<string, string>) => void;
-  filter: string; setFilter: (v: string) => void;
-  nSel: number;
-  total: number;
   err: string;
   /** Invited suppliers of the RFQ — the columns the comparative statement
    *  builds its grids from. Optional: screens that don't carry them yet
@@ -196,6 +269,29 @@ export function RfqFormBody({
    *  outstanding quantity from them (the OTHER active RFQs on the same
    *  indent are the coverage). */
   rfqs?: RecordRow[];
+  /** Attachments riding on the RFQ (the register's `files` field). Optional,
+   *  like the supplier props: a screen that doesn't pass them shows no
+   *  upload section. */
+  files?: FileValue[];
+  setFiles?: (v: FileValue[]) => void;
+  /** Upload failure text to show under the attachment section. */
+  filesUploadError?: string;
+  /** Clears / sets the section's last error — so a retry can replace it. */
+  setFilesUploadError?: (v: string) => void;
+  /**
+   * Redesigned RFQ items (one consolidated table; each row carries its own
+   * source — BOQ / indent / manual). When the section's setters are passed
+   * the dynamic "RFQ items" block renders with an Add Item button and the
+   * three-source picker; screens that don't pass them keep the legacy
+   * single-BOQ-item table unchanged.
+   */
+  items?: RfqItemRow[];
+  setItems?: (v: RfqItemRow[]) => void;
+  /** The project the RFQ is scoped to (id; names come from the screen). */
+  project?: string;
+  setProject?: (v: string) => void;
+  /** Project options for the scoping field, id → name. */
+  projectOptions?: Record<string, string>;
 }) {
   // Execution lens of the BOQ Indent Desk: rates, est. amounts and the
   // footer value are masked; the Commercial lens (and every screen without
@@ -203,30 +299,6 @@ export function RfqFormBody({
   const money = useMoney();
   const inp = 'mt-1 w-full rounded px-2.5 py-[6px] text-[13px] outline-none';
   const inpStyle: CSSProperties = { border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' };
-
-  // Same balance rule as the indent dialog: the RFQ asks quotes for what is
-  // still un-indented. Editing an existing RFQ gives its own lines back.
-  const myOwn = (() => {
-    const m = new Map<string, number>();
-    for (const l of existing !== 'new' ? linesOf(existing) : []) m.set(l.boqRef, l.qty);
-    return m;
-  })();
-  // Linked-indent view: when this RFQ is raised against an indent, the
-  // Balance column is the indent's outstanding quantity — the original
-  // indent qty minus what the other active RFQs on the same indent already
-  // ask for (the RFQ's own lines stay editable up to it). Unlinked RFQs
-  // keep the plain BOQ balance.
-  const indentCapOf = (b: RecordRow): number | null =>
-    indentOut ? indentOut.outstanding.get(b.ref) ?? null : null;
-  const balanceOf = (b: RecordRow): number => {
-    const cap = indentCapOf(b);
-    if (cap !== null) return cap + (myOwn.get(b.ref) ?? 0);
-    return lineUnits(b) - (indented.get(b.ref) ?? 0) + (myOwn.get(b.ref) ?? 0);
-  };
-  /** The indent's original quantity for the linked item, or null when the
-   *  item is not on the linked indent (the Indent qty column shows '—'). */
-  const indentOrigOf = (b: RecordRow): number | null =>
-    indentOut ? indentOut.original.get(b.ref) ?? null : null;
 
   // Indent vs RFQ quantity tracking: when this form is linked to an indent
   // (the PR / indent reference), the item table gains its original indent
@@ -254,31 +326,6 @@ export function RfqFormBody({
     };
     return { original: sum(indentOut.original), covered: sum(indentOut.covered), outstanding: sum(indentOut.outstanding) };
   }, [indentOut]);
-
-  // The hard cap per item — the number the save guard (checkRfqIndentQty)
-  // enforces, so the "Max qty" column always matches what will actually pass.
-  // When the form is linked to an indent, an item on that indent is capped at
-  // the indent's outstanding (original minus the other active RFQs); an item
-  // the indent does not carry, and every RFQ not linked to an indent, falls
-  // back to the plain BOQ remaining balance.
-  const maxOf = (b: RecordRow): number => {
-    const cap = indentOut?.outstanding.get(b.ref);
-    if (cap !== undefined) return cap;
-    return lineUnits(b) - (indented.get(b.ref) ?? 0);
-  };
-
-  // Type-ahead picking: the filter box doubles as the picker. While it is
-  // focused and has text, a dropdown lists the matching BOQ items; picking
-  // one adds it to the RFQ at its live balance (a lump sum that still has
-  // its unit adds at 1). The table below always shows the same matches, so
-  // the picked quantity stays visible and editable.
-  const [pickOpen, setPickOpen] = useState(false);
-  // The pick has to look like a pick: the select is pinned to "" otherwise,
-  // so choosing an item snapped straight back to the placeholder and read as
-  // "not working" even though the line landed in the item table below. The
-  // chosen ref now stays displayed while its line is on the RFQ.
-  const [pickedRef, setPickedRef] = useState('');
-  const pickedShown = pickedRef !== '' && pickedRef in lines ? pickedRef : '';
 
   // "Vendors invited" is the supplier rows' names — one list, two editors.
   // The dropdown writes the same supplier rows the table below edits, so a
@@ -334,28 +381,43 @@ export function RfqFormBody({
     setSuppliers(next);
   }
 
-  const f = filter.trim().toLowerCase();
-  const shown = !f ? boq : boq.filter((b) =>
-    (String(b.ref) + ' ' + String(b.data.description ?? '')).toLowerCase().includes(f),
-  );
-  const pickMatches = useMemo(() => {
-    if (!f) return [];
-    // Items not yet on the RFQ first — they are the ones the picker adds;
-    // the rest stay reachable for a quantity change.
-    const open = shown.filter((b) => !(b.ref in lines));
-    const rest = shown.filter((b) => b.ref in lines);
-    return [...open, ...rest].slice(0, 8);
-  }, [f, shown, lines]);
+  // An opened RFQ's head prRef is kept only while the indent register still
+  // holds a matching row: a reversed or deleted indent must not survive as a
+  // dead head reference on save.
+  useEffect(() => {
+    const p = prRef.trim();
+    if (p !== '' && !(indents ?? []).some((i) => i.ref === p)) setPrRef('');
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [indents]);
 
-  function pickAdd(b: RecordRow): void {
-    // Default the line to what is still outstanding (the balance column):
-    // when the form is linked to an indent that is the indent's remaining
-    // quantity, otherwise what is still un-indented from the BOQ. A line
-    // with nothing left still adds at 1 so the operator can say something
-    // explicit in the cell.
-    const bal = balanceOf(b);
-    setLines({ ...lines, [b.ref]: String(bal > 0 ? bal : 1) });
-    setPickOpen(false);
+  /* Attachments: the register's `files` field. Descriptors, not bytes —
+     each upload POSTs the file to the backend and stores its signed url;
+     the save handler rides the array onto the RFQ row. */
+  const [filesBusy, setFilesBusy] = useState(false);
+  async function addFiles(fl: FileList | null): Promise<void> {
+    if (!fl || fl.length === 0 || !setFiles) return;
+    setFilesBusy(true);
+    try {
+      const next = [...(files ?? [])];
+      for (const file of Array.from(fl)) {
+        // The upload is only allowed where the user can create a row: the
+        // register's own create permission, no separate grant to hand out.
+        const d = await uploads.upload(file, 'procurement:create');
+        next.push({ url: d.url, name: d.name, size: d.size, mimetype: d.mimetype });
+      }
+      setFiles(next);
+      setFilesUploadError?.('');
+    } catch (err) {
+      // Files attached earlier are kept — only the failed batch is dropped;
+      // the section below shows the reason.
+      setFilesUploadError?.(err instanceof Error ? err.message : 'Upload failed');
+    } finally {
+      setFilesBusy(false);
+    }
+  }
+  function dropFile(i: number): void {
+    if (!setFiles) return;
+    setFiles((files ?? []).filter((_, j) => j !== i));
   }
 
   return (
@@ -390,57 +452,6 @@ export function RfqFormBody({
             <textarea className={inp} style={inpStyle} rows={2} value={rfqTerms} onChange={(e) => setRfqTerms(e.target.value)} />
           </label>
         ) : null}
-        <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
-          Approved BOQ item
-          <select
-            className={inp}
-            style={inpStyle}
-            value={pickedShown}
-            onChange={(e) => {
-              const ref = e.target.value;
-              setPickedRef(ref);
-              if (!ref) return;
-              const b = boq.find((x) => x.ref === ref);
-              if (!b) return;
-              const bal = balanceOf(b);
-              setLines({ ...lines, [b.ref]: String(bal > 0 ? bal : 1) });
-              setFilter('');
-              setPickOpen(false);
-            }}
-          >
-            <option value="">— select an approved BOQ item —</option>
-            {(() => {
-              // The picker is never dead: approved / committed items are
-              // listed first; when the register holds none (a fresh BOQ is
-              // all Pending-approval rows) it falls back to the full list so
-              // the operator can still start the RFQ, with the status
-              // spelled out on the option.
-              const statusOf = (b: RecordRow) => String(b.data.status ?? '').trim();
-              const approved = boq.filter((b) => ['Approved', 'PR raised', 'PO raised'].includes(statusOf(b)));
-              const pool = (approved.length > 0 ? approved : boq).slice().sort((a, b) => a.ref.localeCompare(b.ref));
-              return pool.map((b) => (
-                <option key={b.id} value={b.ref}>
-                  {b.ref} · {String(b.data.description ?? '')} · bal {lineUnits(b) - (indented.get(b.ref) ?? 0) + (myOwn.get(b.ref) ?? 0)}{statusOf(b) ? ` · ${statusOf(b)}` : ''}
-                </option>
-              ));
-            })()}
-          </select>
-        </label>
-        <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
-          PR / indent reference
-          <select className={inp} style={inpStyle} value={prRef} onChange={(e) => setPrRef(e.target.value)}>
-            <option value="">— select an indent —</option>
-            {(indents ?? []).length === 0 ? (
-              <option value="" disabled>No indents yet — raise one on the Indents tab first</option>
-            ) : (
-              (indents ?? []).map((ind) => (
-                <option key={ind.id} value={ind.ref}>
-                  {ind.ref} · {String(ind.data.description ?? '').trim() || 'Indent'}
-                </option>
-              ))
-            )}
-          </select>
-        </label>
         {setSuppliers ? (
           <div className="text-[12px] sm:col-span-2" style={{ color: 'var(--muted)' }}>
             <span className="block">Vendors invited</span>
@@ -508,9 +519,7 @@ export function RfqFormBody({
                     </div>
                   ) : null}
                 </div>
-                <span className="mt-0.5 block text-[11px]" style={{ color: 'var(--muted)' }}>
-                  From the Vendor master. Tick the vendors to invite — the chosen vendors fill the Suppliers invited table below.
-                </span>
+      
               </>
             ) : (
               <span
@@ -553,11 +562,7 @@ export function RfqFormBody({
               Add supplier
             </Button>
           </div>
-          {suppliers.length === 0 ? (
-            <p className="m-0 text-[12px]" style={{ color: 'var(--muted)' }}>
-              No suppliers yet. Pick vendors above or add them here. The comparative statement builds its comparison grid from these names.
-            </p>
-          ) : (
+          {suppliers.length > 0 ? (
             <div className="overflow-x-auto rounded" style={{ border: '1px solid var(--line)' }}>
               <table className="w-full border-collapse text-[12.5px]">
                 <thead style={{ background: 'var(--panel-2)' }}>
@@ -617,12 +622,9 @@ export function RfqFormBody({
                 </tbody>
               </table>
             </div>
-          )}
+          ) : null}
           {terms && setTerms ? (
             <div className="mt-3">
-              <p className="m-0 text-[12px]" style={{ color: 'var(--muted)' }}>
-                Quote terms per supplier — GST % and freight feed the landed ranking; payment, delivery and validity print on the statements.
-              </p>
               {suppliers.length > 0 ? (
                 <div className="mt-2 overflow-x-auto rounded" style={{ border: '1px solid var(--line)' }}>
                   <table className="w-full border-collapse text-[12.5px]">
@@ -672,147 +674,299 @@ export function RfqFormBody({
         </div>
       ) : null}
 
-      <div className="mt-4 flex items-center gap-2">
-        <div style={{ flex: 1, position: 'relative' }}>
-          <input
-            type="search"
-            value={filter}
-            onChange={(e) => { setFilter(e.target.value); setPickOpen(true); }}
-            onFocus={() => setPickOpen(true)}
-            onBlur={() => setTimeout(() => setPickOpen(false), 150)}
-            placeholder="Filter or search BOQ items — pick one to add it"
-            className={inp}
-            style={{ ...inpStyle, flex: 1, marginTop: 0 }}
-          />
-          {pickOpen && pickMatches.length > 0 ? (
-            <div
-              style={{
-                position: 'absolute',
-                top: '100%',
-                left: 0,
-                right: 0,
-                zIndex: 30,
-                background: 'var(--panel)',
-                border: '1px solid var(--line)',
-                borderTop: 'none',
-                borderRadius: '0 0 6px 6px',
-                maxHeight: 220,
-                overflowY: 'auto',
-                boxShadow: '0 4px 10px rgba(0,0,0,.12)',
-              }}
+      {setFiles ? (
+        <div className="mt-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-[13px] font-semibold" style={{ color: 'var(--text)' }}>Attachments</span>
+              <span
+                className="rounded-full px-2 py-[2px] text-[10.5px] font-semibold"
+                style={{ background: 'var(--panel-2)', color: 'var(--muted)', border: '1px solid var(--line)' }}
+              >
+                {(files ?? []).length}
+              </span>
+              <span className="text-[11.5px]" style={{ color: 'var(--muted)' }}>
+                drawings, spec sheets, client letters — they print on the RFQ
+              </span>
+            </div>
+            <label
+              className="cursor-pointer rounded px-2.5 py-[6px] text-[12px] font-medium"
+              style={{ background: 'var(--panel-2)', border: '1px solid var(--line)', color: 'var(--text)' }}
             >
-              {pickMatches.map((b) => {
-                const inLines = b.ref in lines;
+              {filesBusy ? 'Uploading…' : '+ Add file'}
+              <input
+                type="file"
+                multiple
+                className="hidden"
+                disabled={filesBusy}
+                onChange={(e) => { void addFiles(e.target.files); e.target.value = ''; }}
+              />
+            </label>
+          </div>
+          {(files ?? []).length > 0 ? (
+            <ul className="mt-2 overflow-hidden rounded list-none p-0" style={{ border: '1px solid var(--line)' }}>
+              {(files ?? []).map((f, i) => {
+                const ext = (f.name.split('.').pop() ?? '').toUpperCase();
+                const kind = f.mimetype.startsWith('image/') ? 'IMG' : ext.includes('ZIP') || ext.includes('RAR') ? 'ZIP' : ext || 'FILE';
                 return (
-                  <button
-                    key={b.id}
-                    type="button"
-                    onMouseDown={(e) => e.preventDefault()}
-                    onClick={() => pickAdd(b)}
-                    className="flex w-full items-center gap-2 px-2.5 py-1.5 text-left text-[12.5px]"
-                    style={{
-                      border: 'none',
-                      borderLeft: '3px solid ' + (inLines ? 'var(--accent)' : 'transparent'),
-                      background: inLines ? 'var(--panel-2)' : 'var(--panel)',
-                      color: 'var(--text)',
-                      cursor: 'pointer',
-                      borderBottom: '1px solid var(--line)',
-                    }}
-                  >
-                    <span className="num shrink-0 text-[11.5px]" style={{ color: 'var(--muted)' }}>{b.ref}</span>
-                    <span className="truncate flex-1">{String(b.data.description ?? '')}</span>
-                    {inLines ? <span style={{ color: 'var(--accent)', fontWeight: 600 }}>on RFQ</span> : null}
-                  </button>
+                  <li key={`${f.url}-${i}`} className="flex items-center gap-2 px-2.5 py-1.5 text-[12.5px]" style={{ background: i % 2 === 0 ? 'transparent' : 'color-mix(in srgb, var(--panel-2) 40%, transparent)', borderBottom: i < (files ?? []).length - 1 ? '1px solid var(--line)' : 'none' }}>
+                    <span
+                      className="num w-[42px] shrink-0 rounded px-1 py-0.5 text-center text-[9.5px] font-bold"
+                      style={{ background: 'color-mix(in srgb, var(--accent) 14%, var(--panel))', color: 'var(--text)', letterSpacing: '.05em' }}
+                    >
+                      {kind}
+                    </span>
+                    <a href={f.url} target="_blank" rel="noreferrer" className="min-w-0 flex-1 truncate font-medium" style={{ color: 'var(--accent)' }}>
+                      {f.name}
+                    </a>
+                    <span className="num shrink-0 text-[11px]" style={{ color: 'var(--muted)' }}>{fmtFileSize(f.size)}</span>
+                    <button
+                      type="button"
+                      className="shrink-0 rounded px-1.5 py-0.5 text-[12px]"
+                      style={{ background: 'none', border: 'none', color: 'var(--danger)', cursor: 'pointer' }}
+                      onClick={() => dropFile(i)}
+                      aria-label={`Remove ${f.name}`}
+                    >
+                      ×
+                    </button>
+                  </li>
                 );
               })}
-            </div>
+            </ul>
+          ) : null}
+          {filesUploadError ? (
+            <p className="m-0 mt-1 text-[12px]" style={{ color: 'var(--danger)' }}>{filesUploadError}</p>
           ) : null}
         </div>
-        <span className="whitespace-nowrap text-[12px]" style={{ color: 'var(--muted)' }}>
-          {nSel} item{nSel === 1 ? '' : 's'}{money ? ` · value ₹${inr(total)}` : ''}
-        </span>
-      </div>
+      ) : null}
 
-      <div className="mt-2 max-h-[38vh] overflow-auto rounded" style={{ border: '1px solid var(--line)' }}>
-        <table className="w-full border-collapse text-[12.5px]">
-          <thead style={{ background: 'var(--panel-2)' }}>
-            <tr>
-              {['Item no', 'Description', 'Unit', 'BOQ qty', 'Balance', 'Max qty', 'RFQ qty'].map((h, i) => (
-                <th
-                  key={i}
-                  className="px-2 py-1 text-[11px] font-semibold"
-                  style={{
-                    border: '1px solid var(--line)',
-                    color: 'var(--muted)',
-                    textAlign: i >= 3 ? 'right' : 'left',
-                    textTransform: 'uppercase',
-                    letterSpacing: '.04em',
-                  }}
+      {/* Redesigned RFQ: the one consolidated item table. Each row owns its
+          source (BOQ / indent / manual); the three adders above it feed it.
+          No item-count cap — the table grows as many items as the RFQ needs. */}
+      {items && setItems ? (
+        <div className="mt-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <span className="text-[13px] font-semibold" style={{ color: 'var(--text)' }}>RFQ items</span>
+              <span
+                className="rounded-full px-2 py-[2px] text-[10.5px] font-semibold"
+                style={{ background: 'var(--panel-2)', color: 'var(--muted)', border: '1px solid var(--line)' }}
+              >
+                {items.length}
+              </span>
+            </div>
+            {/* Project scoping for the whole RFQ — only when the screen
+                supplies the options map. The register keeps the id. */}
+            {setProject && projectOptions ? (
+              <label className="flex items-center gap-1.5 text-[11.5px]" style={{ color: 'var(--muted)' }}>
+                <span className="font-medium">Project</span>
+                <select
+                  className="rounded px-1.5 py-0.5 text-[11.5px]"
+                  style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)', minWidth: 180 }}
+                  value={project}
+                  onChange={(e) => setProject(e.target.value)}
+                  aria-label="Project"
                 >
-                  {h}
-                </th>
-              ))}
-            </tr>
-          </thead>
-          <tbody>
-            {shown.length === 0 ? (
-              <tr>
-                <td colSpan={7} className="px-3 py-6 text-center" style={{ color: 'var(--muted)' }}>
-                  {boq.length === 0 ? 'Add BOQ items first.' : 'No items match the filter.'}
-                </td>
-              </tr>
-            ) : (
-              shown.map((b) => {
-                const units = lineUnits(b);
-                const bal = balanceOf(b);
-                const mx = maxOf(b);
-                const v = lines[b.ref] ?? '';
-                // Linked to an indent: the hard cap is the outstanding, so
-                // going past it is flagged. Not linked: the plain balance
-                // (which gives an edited RFQ's own lines back) is the guide,
-                // and an over-balance qty only warns — it still saves.
-                const over = indentOut ? Number(v) > mx + 1e-9 : units > 0 && Number(v) > bal + 1e-9;
-                return (
-                  <tr key={b.id}>
-                    <td className="num px-2 py-1.5" style={{ border: '1px solid var(--line)', color: 'var(--muted)' }}>{b.ref}</td>
-                    <td className="px-2 py-1.5" style={{ border: '1px solid var(--line)' }}>{String(b.data.description ?? '')}</td>
-                    <td className="px-2 py-1.5" style={{ border: '1px solid var(--line)' }}>{String(b.data.unit ?? '')}</td>
-                    <td className="num px-2 py-1.5 text-right" style={{ border: '1px solid var(--line)' }}>
-                      {isLumpSum(b) ? 'lump sum' : units > 0 ? qtyf(Number(b.data.quantity) || 0) : '—'}
-                    </td>
-                    <td className="num px-2 py-1.5 text-right" style={{ border: '1px solid var(--line)', color: units > 0 && bal < 0 ? 'var(--danger)' : undefined }}>
-                      {units > 0 ? qtyf(bal) : '—'}
-                    </td>
-                    {/* The hard cap: a linked indent shows the outstanding (what
-                        this RFQ may still draw on), otherwise the BOQ balance.
-                        The red cell / save guard both key off this number. */}
-                    <td className="num px-2 py-1.5 text-right" style={{ border: '1px solid var(--line)', color: 'var(--muted)' }}>
-                      {qtyf(mx)}
-                    </td>
-                    <td className="px-2 py-1.5" style={{ border: '1px solid var(--line)' }}>
-                      <input
-                        inputMode="decimal"
-                        value={v}
-                        onChange={(e) => setLines({ ...lines, [b.ref]: e.target.value })}
-                        className="num w-[90px] rounded px-1.5 py-1 text-right text-[12.5px]"
-                        style={{
-                          border: `1px solid ${over ? 'var(--danger)' : 'var(--line)'}`,
-                          background: 'var(--panel)',
-                          color: over ? 'var(--danger)' : undefined,
-                        }}
-                      />
-                    </td>
-                  </tr>
-                );
-              })
-            )}
-          </tbody>
-        </table>
-      </div>
+                  <option value="">— not scoped —</option>
+                  {Object.entries(projectOptions).map(([id, name]) => (
+                    <option key={id} value={id}>{name || id.slice(0, 6)}</option>
+                  ))}
+                </select>
+              </label>
+            ) : null}
+          </div>
 
-      <p className="mt-2 min-h-[16px] text-[12.5px]" style={{ color: err ? 'var(--danger)' : 'var(--muted)' }}>
-        {err || 'Save needs an RFQ number and at least one item with a quantity above zero. The Max qty column is the most you can raise per item — against a linked indent it is that indent\u2019s outstanding quantity, so do not exceed it; otherwise the BOQ balance (going over only warns, the RFQ can still go out).'}
-      </p>
+          {/* The two source adders: a BOQ item adds one row at its live
+              balance; an indent adds one row per item it carries, each capped
+              to the indent's outstanding. Both land in the same table
+              below — one RFQ, many sources. */}
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+            <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
+              Add from approved BOQ
+              <select
+                className={inp}
+                style={inpStyle}
+                value=""
+                onChange={(e) => {
+                  const b = boq.find((x) => x.ref === e.target.value);
+                  if (!b) return;
+                  const bal = Math.max(0, lineUnits(b) - (indented.get(b.ref) ?? 0));
+                  setItems([...items, {
+                    source: 'boq',
+                    sourceRef: '',
+                    itemCode: b.ref,
+                    description: String(b.data.description ?? ''),
+                    specs: String(b.data.specs ?? ''),
+                    uom: String(b.data.unit ?? ''),
+                    qty: String(bal > 0 ? bal : 1),
+                    availableBalance: String(bal),
+                    deliveryDate: '',
+                    remarks: '',
+                  }]);
+                }}
+              >
+                <option value="">— pick an item —</option>
+                {(() => {
+                  // The same approved-first, full-list-fallback pool as the
+                  // legacy BOQ picker: a register holding only
+                  // Pending-approval BOQs still lets the operator start.
+                  const statusOf = (b: RecordRow) => String(b.data.status ?? '').trim();
+                  const approved = boq.filter((b) => ['Approved', 'PR raised', 'PO raised'].includes(statusOf(b)));
+                  return (approved.length > 0 ? approved : boq).slice().sort((a, b) => a.ref.localeCompare(b.ref)).map((b) => (
+                    <option key={b.id} value={b.ref}>
+                      {b.ref} · {String(b.data.description ?? '')}
+                    </option>
+                  ));
+                })()}
+              </select>
+            </label>
+            <label className="text-[12px]" style={{ color: 'var(--muted)' }}>
+              Add from approved indent
+              <select
+                className={inp}
+                style={inpStyle}
+                value=""
+                onChange={(e) => {
+                  const i = (indents ?? []).find((x) => x.ref === e.target.value);
+                  if (!i) return;
+                  const newRows = linesOf(i).map((l) => ({
+                    source: 'indent',
+                    sourceRef: i.ref,
+                    itemCode: l.boqRef,
+                    description: String(l.item ?? l.boqRef ?? ''),
+                    specs: '',
+                    uom: String(l.uom ?? ''),
+                    qty: String(l.qty),
+                    availableBalance: String(l.qty),
+                    deliveryDate: '',
+                    remarks: '',
+                  }));
+                  setItems([...items, ...newRows]);
+                }}
+              >
+                <option value="">— pick an indent —</option>
+                {(indents ?? [])
+                  .filter((i) => String(i.data.status ?? '').trim() === 'Approved')
+                  .sort((a, b) => a.ref.localeCompare(b.ref))
+                  .map((i) => (
+                    <option key={i.id} value={i.ref}>
+                      {String(i.data.prNo ?? '').trim() || i.ref} · {String(i.data.description ?? '').trim() || 'Indent'} · {String(i.data.status)}
+                    </option>
+                  ))}
+              </select>
+            </label>
+          </div>
+
+          {items.length === 0 ? (
+            <p className="my-2 text-[12px]" style={{ color: 'var(--muted)' }}>
+              No items yet. Add from a BOQ item or an approved indent.
+            </p>
+          ) : (
+            <div className="mt-2 overflow-x-auto rounded" style={{ border: '1px solid var(--line)' }}>
+              <table className="w-full border-collapse text-[12px]">
+                <thead style={{ background: 'var(--panel-2)' }}>
+                  <tr>
+                    {['Item no', 'Description', 'Unit', 'BOQ qty', 'Balance', 'Max qty', 'RFQ qty', ''].map((h, i) => (
+                      <th key={i} className="px-1.5 py-1 text-[10.5px] font-semibold uppercase" style={{ border: '1px solid var(--line)', color: 'var(--muted)', letterSpacing: '.04em', textAlign: i >= 3 ? 'right' : 'left' }}>{h}</th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {items.map((it, i) => {
+                    const bo = it.itemCode ? boq.find((x) => x.ref === it.itemCode) : undefined;
+                    const units = bo ? lineUnits(bo) : 0;
+                    // The row's own indent, live: original quantity and the
+                    // outstanding (original minus what the OTHER active RFQs
+                    // on this indent already ask) — the same math the save
+                    // guard and the backend repeat on every write.
+                    const iq = it.source === 'indent'
+                      ? computeIndentQty({ indents: indents ?? [], rfqs: rfqs ?? [], prRef: it.sourceRef, selfId: existing !== 'new' ? existing.id : undefined })
+                      : undefined;
+                    // Balance: the un-indented BOQ balance for a BOQ row, the
+                    // row's indent's original quantity for an indent row, and
+                    // nothing at all for a manual row.
+                    const bal = it.source === 'boq'
+                      ? (bo ? Math.max(0, units - (indented.get(bo.ref) ?? 0)) : 0)
+                      : it.source === 'indent'
+                        ? (iq?.original.get(it.itemCode) ?? 0)
+                        : 0;
+                    // Max qty, the hard cap: the indent's outstanding for an
+                    // indent row (uncapped — '—' — when the item is not on
+                    // that indent), the plain BOQ balance for a BOQ row,
+                    // nothing for a manual row.
+                    const cap = it.source === 'indent'
+                      ? (iq?.outstanding.get(it.itemCode) ?? null)
+                      : it.source === 'boq'
+                        ? bal
+                        : null;
+                    // BOQ qty, the original: the register's quantity (lump
+                    // sums read as words), the indent's original, or '—'.
+                    const boqQty = it.source === 'boq'
+                      ? (bo ? (isLumpSum(bo) ? 'lump sum' : units > 0 ? qtyf(Number(bo.data.quantity) || 0) : '—') : '—')
+                      : it.source === 'indent'
+                        ? (iq && iq.original.get(it.itemCode) !== undefined ? qtyf(iq.original.get(it.itemCode)!) : '—')
+                        : '—';
+                    const qn = Number(it.qty) || 0;
+                    // Over-cap flag: an indent row past its outstanding is
+                    // hard; a BOQ row past its balance only warns (the old
+                    // table's red rule, kept).
+                    const over = cap !== null && qn > cap + 1e-9 && (it.source === 'indent' || bal > 0);
+                    return (
+                    <tr key={i} style={{ background: i % 2 === 0 ? 'transparent' : 'color-mix(in srgb, var(--panel-2) 40%, transparent)' }}>
+                      <td className="px-1.5 py-1 text-[11.5px] font-semibold" style={{ border: '1px solid var(--line)', color: 'var(--text)' }}>{it.itemCode || '—'}</td>
+                      <td className="px-1.5 py-1" style={{ border: '1px solid var(--line)' }}>
+                        <input
+                          className="w-full min-w-[140px] bg-transparent outline-none"
+                          value={it.description}
+                          placeholder="Description"
+                          onChange={(e) => setItems(items.map((x, j) => (j === i ? { ...x, description: e.target.value } : x)))}
+                        />
+                      </td>
+                      <td className="px-1.5 py-1" style={{ border: '1px solid var(--line)' }}>
+                        <input
+                          className="w-[44px] bg-transparent outline-none"
+                          value={it.uom}
+                          placeholder="UOM"
+                          onChange={(e) => setItems(items.map((x, j) => (j === i ? { ...x, uom: e.target.value } : x)))}
+                        />
+                      </td>
+                      <td className="num px-1.5 py-1 text-right" style={{ border: '1px solid var(--line)', color: 'var(--text)' }}>{boqQty}</td>
+                      <td className="num px-1.5 py-1 text-right" style={{ border: '1px solid var(--line)', color: bal > 0 && it.source !== 'manual' ? 'var(--text)' : 'var(--muted)' }}>{it.source === 'manual' || bal === 0 ? '—' : qtyf(bal)}</td>
+                      <td className="num px-1.5 py-1 text-right" style={{ border: '1px solid var(--line)', color: cap !== null ? 'var(--text)' : 'var(--muted)' }}>{cap === null ? '—' : qtyf(cap)}</td>
+                      <td className="px-1.5 py-1" style={{ border: '1px solid var(--line)' }}>
+                        <input
+                          inputMode="decimal"
+                          className="num w-[64px] rounded px-1 py-0.5 text-right"
+                          style={{ border: `1px solid ${over ? 'var(--danger)' : 'var(--line)'}`, background: 'var(--panel)', color: over ? 'var(--danger)' : undefined }}
+                          value={it.qty}
+                          placeholder="0"
+                          onChange={(e) => setItems(items.map((x, j) => (j === i ? { ...x, qty: e.target.value } : x)))}
+                        />
+                      </td>
+                      <td className="px-1 py-1 text-center" style={{ border: '1px solid var(--line)' }}>
+                        <button
+                          type="button"
+                          className="text-[12px]"
+                          style={{ background: 'none', border: 'none', color: 'var(--danger)', cursor: 'pointer' }}
+                          onClick={() => setItems(items.filter((_, j) => j !== i))}
+                          aria-label="Remove item"
+                        >
+                          ×
+                        </button>
+                      </td>
+                    </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      ) : null}
+
+      {err ? (
+        <p className="mt-2 text-[12.5px]" role="alert" style={{ color: 'var(--danger)' }}>{err}</p>
+      ) : null}
     </>
   );
 }

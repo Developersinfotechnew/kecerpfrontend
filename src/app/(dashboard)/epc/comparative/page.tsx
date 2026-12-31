@@ -30,7 +30,7 @@ import { openPrintReport } from '@/lib/print-report';
 import { projects, records } from '@/lib/services';
 import { parseXlsxGrid } from '@/lib/xlsx-parse';
 import { useSession } from '@/app/session';
-import type { RecordRow, RecordType } from '@/lib/types';
+import type { FileValue, RecordRow, RecordType } from '@/lib/types';
 
 /**
  * Comparative statement — the client's "BOQ Indent Desk" two-stage comparison
@@ -287,6 +287,10 @@ export default function EpcComparativePage() {
   const [fRfqTerms, setFRfqTerms] = useState(RFQ_DEFAULT_TERMS);
   const [supList, setSupList] = useState<RfqSupplierRow[]>([]);
   const [termRows, setTermRows] = useState<Record<string, RfqTermRow>>({});
+  /* RFQ attachments (the register's `files` field) and the upload section's
+     last error, cleared on the next successful batch. */
+  const [rfqFiles, setRfqFiles] = useState<FileValue[]>([]);
+  const [rfqFilesErr, setRfqFilesErr] = useState('');
 
   /* rate entry: the grid, the paste box and the sheet import */
   const [rateDraft, setRateDraft] = useState<Record<string, Record<string, string>>>({});
@@ -795,6 +799,8 @@ export default function EpcComparativePage() {
       setFLines({});
       setSupList([]);
       setTermRows({});
+      setRfqFiles([]);
+      setRfqFilesErr('');
       return;
     }
     setFItem(String(row.data.item ?? ''));
@@ -820,6 +826,10 @@ export default function EpcComparativePage() {
     const initTerms: Record<string, RfqTermRow> = {};
     for (const [s, t] of tt) initTerms[s] = { pay: t.pay ?? '', days: t.days ?? '', valid: t.valid ?? '', gst: t.gst ?? '', freight: t.freight ?? '' };
     setTermRows(initTerms);
+    // Attachments back into the upload section; legacy rows have no key.
+    const fl = Array.isArray(row.data.files) ? row.data.files : [];
+    setRfqFiles(fl.filter((x): x is FileValue => !!x && typeof x === 'object' && 'url' in x && 'name' in x));
+    setRfqFilesErr('');
   }
 
   async function saveRfq(): Promise<void> {
@@ -874,6 +884,7 @@ export default function EpcComparativePage() {
       deliverySite: fDeliverySite,
       subject: fSubject,
       rfqTerms: fRfqTerms,
+      files: rfqFiles,
     };
     try {
       if (rfqForm === 'new') {
@@ -1507,6 +1518,8 @@ export default function EpcComparativePage() {
               rfqTerms={fRfqTerms} setRfqTerms={setFRfqTerms}
               supList={supList} setSupList={setSupList}
               termRows={termRows} setTermRows={setTermRows}
+              rfqFiles={rfqFiles} setRfqFiles={setRfqFiles}
+              rfqFilesErr={rfqFilesErr} setRfqFilesErr={setRfqFilesErr}
               vendorMasters={vendors}
               rateDraft={rateDraft}
               setRateCell={(s, b, v) =>
@@ -2207,6 +2220,10 @@ interface RfqTabProps {
   setSupList: (v: RfqSupplierRow[]) => void;
   termRows: Record<string, RfqTermRow>;
   setTermRows: (v: Record<string, RfqTermRow>) => void;
+  rfqFiles: FileValue[];
+  setRfqFiles: (v: FileValue[]) => void;
+  rfqFilesErr: string;
+  setRfqFilesErr: (v: string) => void;
   /** Vendor master rows — the "Vendors invited" picker's options. */
   vendorMasters: RecordRow[];
   rateDraft: Record<string, Record<string, string>>;
@@ -2279,12 +2296,11 @@ function RfqTab(p: RfqTabProps) {
               item={p.item} setItem={p.setItem}
               prRef={p.prRef} setPrRef={p.setPrRef}
               remarks={p.remarks} setRemarks={p.setRemarks}
-              lines={p.lines} setLines={p.setLines}
-              filter={p.filter} setFilter={p.setFilter}
-              nSel={p.nSel} total={p.total}
               err={p.formErr}
               suppliers={p.supList} setSuppliers={p.setSupList}
               terms={p.termRows} setTerms={p.setTermRows}
+              files={p.rfqFiles} setFiles={p.setRfqFiles}
+              filesUploadError={p.rfqFilesErr} setFilesUploadError={p.setRfqFilesErr}
               rfqDate={p.rfqDate} setRfqDate={p.setRfqDate}
               deliverySite={p.deliverySite} setDeliverySite={p.setDeliverySite}
               subject={p.subject} setSubject={p.setSubject}

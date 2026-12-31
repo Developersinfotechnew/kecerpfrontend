@@ -23,7 +23,8 @@ import type { ChipTone } from '@/components/ui';
 import { toast } from '@/components/toast';
 import { deriveBoqLine, isLumpSum, lineAmount, lineRate, lineUnits, round2 } from '@/lib/boq-price';
 import { openPrintReport } from '@/lib/print-report';
-import { projects, records } from '@/lib/services';
+import { approvals, projects, records } from '@/lib/services';
+import type { RecordApprovalSummary } from '@/lib/services';
 import { useSession } from '@/app/session';
 import type { RecordRow, RecordType } from '@/lib/types';
 
@@ -53,17 +54,29 @@ const BOQ_STATUS_TONE: Record<string, ChipTone> = {
   Superseded: 'mute',
 };
 
-const STATUS_TONE: Record<string, ChipTone> = { Draft: 'mute', Submitted: 'warn', Approved: 'ok', Ordered: 'ok', Rejected: 'bad' };
-const STATUS_WORDS = ['Draft', 'Submitted', 'Approved', 'Ordered', 'Rejected'];
+// The indent / PR chain words ride the row: "Under approval" is the in-flight
+// stamp the engine writes when the row is sent to commercial -> CEO / Director,
+// "Returned" is where an approver's return lands it for rework.
+const STATUS_TONE: Record<string, ChipTone> = {
+  Draft: 'mute',
+  Submitted: 'warn',
+  'Under approval': 'warn',
+  Returned: 'info',
+  Approved: 'ok',
+  Ordered: 'ok',
+  Rejected: 'bad',
+};
 
 /** The desk's tab keys. ?tab= on the URL is one of these: a sidebar row can
  *  open the desk directly on a tab (the Execution "Indents / PR" row lands
  *  on ?lens=execution&tab=pr), so the first paint and LensSync both read it. */
-const DESK_TABS = new Set(['ov', 'boq', 'pr', 'pt']);
-function tabFromUrl(): 'ov' | 'boq' | 'pr' | 'pt' {
+const DESK_TABS = new Set(['ov', 'boq', 'pr', 'prap', 'pt']);
+type DeskTabKey = 'ov' | 'boq' | 'pr' | 'prap' | 'pt';
+
+function tabFromUrl(): DeskTabKey {
   if (typeof window === 'undefined') return 'ov';
   const t = new URLSearchParams(window.location.search).get('tab');
-  return t && DESK_TABS.has(t) ? (t as 'ov' | 'boq' | 'pr' | 'pt') : 'ov';
+  return t && DESK_TABS.has(t) ? (t as DeskTabKey) : 'ov';
 }
 
 export default function EpcBoqIndentPage() {
@@ -72,7 +85,7 @@ export default function EpcBoqIndentPage() {
   const mayDelete = can('boq:delete');
   const mayProcDelete = can('procurement:delete');
 
-  const [tab, setTab] = useState<'ov' | 'boq' | 'pr' | 'pt'>(() => tabFromUrl());
+  const [tab, setTab] = useState<DeskTabKey>(() => tabFromUrl());
   /** Execution / Commercial lens: the Execution lens never surfaces money
    *  (rates, amounts, values); Commercial shows the full desk. The URL is
    *  the source of truth — the sidebar carries two rows onto one screen
@@ -86,6 +99,10 @@ export default function EpcBoqIndentPage() {
       : 'commercial',
   );
   const money = mode === 'commercial';
+  // Procurement only: the Indents / PR register is a commercial desk's tab.
+  // The Execution lens drops it and a restored ?tab=pr falls back to the
+  // Overview instead of the hidden tab.
+  const deskTab: DeskTabKey = !money && (tab === 'pr' || tab === 'prap') ? 'ov' : tab;
   const router = useRouter();
 
   /** The two sidebar rows share this one route. The switcher writes the
@@ -110,6 +127,25 @@ export default function EpcBoqIndentPage() {
   // can hand them across when it jumps to the tab.
   const [ptDoc, setPtDoc] = useState<'boq' | 'pr'>('boq');
   const [ptPr, setPtPr] = useState('');
+
+  // Live chain position of each indent row: who its approval is with now and
+  // who is next. The indent / PR chain (commercial review -> CEO / Director
+  // sanction) owns the row's status word, so the desk reads it here, not off
+  // a stale list fetch.
+  const [indentStates, setIndentStates] = useState<Record<string, RecordApprovalSummary>>({});
+
+  /** The Approved Indents / PR tab's rows: the settled words, plus any row
+   *  whose chain already approved even before the sync word lands on the
+   *  row itself. */
+  const approvedIndents = useMemo(
+    () =>
+      indents.filter((p) => {
+        const s = String(p.data.status ?? '');
+        if (s === 'Approved' || s === 'Ordered') return true;
+        return indentStates[p.ref]?.status === 'approved';
+      }),
+    [indents, indentStates],
+  );
 
   // Delete confirmation dialog state
   const [deleteConfirm, setDeleteConfirm] = useState<{ type: 'boq' | 'indent'; ref: string; id: string } | null>(null);
@@ -181,6 +217,33 @@ export default function EpcBoqIndentPage() {
   useEffect(() => {
     void load();
   }, [load]);
+
+  // After the indent list settles, ask the approval engine where each row's
+  // chain sits — the status column shows this live, so an approver's
+  // decision flips the row on the next read without a full list reload.
+  // A failed lookup clears the map: a blank read is "no chain shown", never
+  // a stale position from a previous load.
+  useEffect(() => {
+    if (indents.length === 0) {
+      setIndentStates({});
+      return;
+    }
+    let cancelled = false;
+    approvals
+      .recordStates(IND_KEY, indents.map((p) => p.ref))
+      .then((states) => {
+        if (!cancelled) setIndentStates(states ?? {});
+      })
+      .catch(() => {
+        if (!cancelled) setIndentStates({});
+      });
+    return () => {
+      cancelled = true;
+    };
+    // The refs joined is the real trigger, same rule as the register's row
+    // approval hook.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [IND_KEY, indents.map((p) => p.ref).join(',')]);
 
   /* 4.1: the company GSTIN loads once on mount, so the Print and export
      tab's Company and project entry is prefilled. */
@@ -259,10 +322,12 @@ export default function EpcBoqIndentPage() {
     () => indents.reduce((s, p) => (counts(p) ? s + indentValue(p) : s), 0),
     [indents, indentValue],
   );
+  // "Awaiting" = not yet a settled fact: draft rows, unsubmitted rows, and
+  // rows live in their chain (in flight, or returned for rework).
   const awaiting = useMemo(
     () => indents.filter((p) => {
       const s = String(p.data.status ?? '');
-      return s === 'Draft' || s === 'Submitted';
+      return s === 'Draft' || s === 'Submitted' || s === 'Under approval' || s === 'Returned';
     }).length,
     [indents],
   );
@@ -332,16 +397,6 @@ export default function EpcBoqIndentPage() {
       toast('All BOQ and indent data cleared.', 'ok', 8000);
     } catch (err) {
       toast(err instanceof Error ? err.message : 'Could not clear the data', 'warn');
-    }
-  }
-
-  /** A status change is a partial merge: send the one field, keep the lines. */
-  async function setStatus(row: RecordRow, status: string): Promise<void> {
-    try {
-      await records.update(IND_KEY, row.id, { data: { status } });
-      await load();
-    } catch (err) {
-      toast(err instanceof Error ? err.message : 'Status update failed', 'warn');
     }
   }
 
@@ -575,31 +630,37 @@ export default function EpcBoqIndentPage() {
 
       {/* Row 2 — the desk's views, under the lens. */}
       <div className="mb-4 flex flex-wrap items-center gap-2 overflow-x-auto" style={{ borderBottom: '1px solid var(--line)' }}>
-        {(
-          [
+        {(() => {
+          const all = [
             ['ov', 'Overview'],
             ['boq', 'BOQ'],
             ['pr', 'Indents / PR'],
+            ['prap', 'Approved Indents / PR'],
             ['pt', 'Print and export'],
-          ] as const
-        ).map(([k, label]) => (
-          <button
+          ] as const;
+          // Execution lens: no Indents / PR tabs (procurement-only register).
+          const list = money
+            ? all
+            : (all.filter(([k]) => k !== 'pr' && k !== 'prap') as unknown as typeof all);
+          return list.map(([k, label]) => (
+            <button
             key={k}
             role="tab"
-            aria-selected={tab === k}
+            aria-selected={deskTab === k}
             onClick={() => setTab(k)}
             className="whitespace-nowrap px-3.5 py-2 text-[13px] font-medium"
             style={{
               border: 'none',
               background: 'transparent',
-              color: tab === k ? 'var(--accent)' : 'var(--muted)',
-              borderBottom: tab === k ? '2px solid var(--accent)' : '2px solid transparent',
+              color: deskTab === k ? 'var(--accent)' : 'var(--muted)',
+              borderBottom: deskTab === k ? '2px solid var(--accent)' : '2px solid transparent',
               cursor: 'pointer',
             }}
           >
             {label}
           </button>
-        ))}
+          ));
+        })()}
       </div>
 
       {/*
@@ -616,7 +677,7 @@ export default function EpcBoqIndentPage() {
 
       {!loading ? (
         <>
-          {tab === 'ov' ? (
+          {deskTab === 'ov' ? (
             <Overview
               boq={boq}
               indents={indents}
@@ -631,7 +692,7 @@ export default function EpcBoqIndentPage() {
             />
           ) : null}
 
-          {tab === 'boq' ? (
+          {deskTab === 'boq' ? (
             <BoqTab
               boq={boq}
               indented={indented}
@@ -648,20 +709,32 @@ export default function EpcBoqIndentPage() {
             />
           ) : null}
 
-          {tab === 'pr' ? (
+          {deskTab === 'pr' ? (
             <PrTab
               indents={indents}
               indentValue={indentValue}
               mayCreate={mayCreate}
+              states={indentStates}
               onNew={() => setDlg('new')}
               onEdit={(r) => setDlg(r)}
               onPrint={(r) => openPrintFromPr(r)}
-              onStatus={(r, s) => void setStatus(r, s)}
               onDelete={(r) => void removeIndent(r)}
             />
           ) : null}
 
-          {tab === 'pt' ? (
+          {deskTab === 'prap' ? (
+            <PrTab
+              indents={approvedIndents}
+              readonly
+              indentValue={indentValue}
+              mayCreate={mayCreate}
+              states={indentStates}
+              onNew={() => setDlg('new')}
+              onPrint={(r) => openPrintFromPr(r)}
+            />
+          ) : null}
+
+          {deskTab === 'pt' ? (
             <PrintTab
               doc={ptDoc}
               prId={ptPr}
@@ -676,6 +749,7 @@ export default function EpcBoqIndentPage() {
               onNew={() => setDlg('new')}
               mayNew={mayCreate}
               onGoPr={() => setTab('pr')}
+              money={money}
               companyGstin={companyGstin}
               onCompanyGstin={setCompanyGstin}
               onSaveCompanyGstin={(v) => void saveCompanyGstin(v)}
@@ -851,7 +925,7 @@ function Overview({
         cols={money ? 5 : 3}
         items={[
           { label: 'BOQ items', value: String(boq.length) },
-          { label: 'Indents awaiting', value: String(awaiting), note: 'Draft or Submitted' },
+          { label: 'Indents awaiting', value: String(awaiting), note: 'Not yet approved' },
           ...(money
             ? [
                 { label: 'BOQ value', value: `₹${inr(boqValue)}` },
@@ -1133,7 +1207,6 @@ function BoqTab({
             { key: 'qty', label: 'BOQ qty', align: 'right' },
             { key: 'st', label: 'Status', align: 'right' },
             { key: 'ind', label: 'Indented', align: 'right' },
-            { key: 'bal', label: 'Balance', align: 'right' },
             { key: 'a', label: '' },
           ]}
           rows={
@@ -1149,7 +1222,6 @@ function BoqTab({
                 const lump = units > 0 && q <= 0;
                 const rate = rowRate(b);
                 const ind = indented.get(b.ref) ?? 0;
-                const bal = units - ind;
                 const actCell = (
                   <span key="a" className="flex items-center justify-end gap-2 whitespace-nowrap">
                     <Button variant="primary" className="min-w-[60px] justify-center" onClick={() => onEdit(b)}>Edit</Button>
@@ -1166,7 +1238,6 @@ function BoqTab({
                   <span key="qty" className="num" title={lump ? 'Lump-sum line: no BOQ qty, so it carries one unit priced at the whole amount.' : units <= 0 ? 'No amount and no BOQ qty: nothing to price or cap against.' : undefined}>{q > 0 ? qtyf(q) : lump ? 'lump sum' : '—'}</span>,
                   <Chip key="st" tone={BOQ_STATUS_TONE[status] ?? 'mute'}>{status}</Chip>,
                   <span key="ind" className="num">{units > 0 ? qtyf(ind) : '—'}</span>,
-                  <span key="bal" className="num" style={units > 0 && bal < 0 ? { color: 'var(--danger)' } : undefined}>{units > 0 ? qtyf(bal) : '—'}</span>,
                   actCell,
                 ];
               })
@@ -1195,28 +1266,34 @@ function PrTab({
   indents,
   indentValue,
   mayCreate,
+  states,
   onNew,
   onEdit,
   onPrint,
-  onStatus,
   onDelete,
+  readonly,
 }: {
   indents: RecordRow[];
   indentValue: (p: RecordRow) => number;
   mayCreate: boolean;
+  /** Live chain position per indent ref: the step the row's approval is with
+   *  now and who owns the next step, so the status column reads live. */
+  states: Record<string, RecordApprovalSummary>;
   onNew: () => void;
-  onEdit: (r: RecordRow) => void;
+  onEdit?: (r: RecordRow) => void;
   onPrint: (r: RecordRow) => void;
-  onStatus: (r: RecordRow, s: string) => void;
-  onDelete: (r: RecordRow) => void;
+  onDelete?: (r: RecordRow) => void;
+  /** The Approved Indents / PR view: read-only rows — only Print, no
+   *  Edit / Delete, and the panel header names it as the approved list. */
+  readonly?: boolean;
 }) {
   // Execution lens: the Est. value column is money, so it stays out of the
   // execution view.
   const money = useMoney();
   return (
     <Panel
-      title="Indents / PR"
-      sub={`${indents.length} raised`}
+      title={readonly ? 'Approved Indents / PR' : 'Indents / PR'}
+      sub={readonly ? `${indents.length} approved` : `${indents.length} raised`}
       bodyless
       actions={mayCreate ? <Button variant="primary" onClick={onNew}>New indent</Button> : null}
     >
@@ -1235,9 +1312,36 @@ function PrTab({
           ]}
           rows={
             indents.length === 0
-              ? [['No indents yet. Use New indent to raise one from the BOQ.']]
+              ? [[
+                  readonly
+                    ? 'No approved indents yet — a row lands here once the CEO / Director approves it on the Indents / PR tab.'
+                    : 'No indents yet. Use New indent to raise one from the BOQ.',
+                ]]
               : indents.map((p) => {
                 const s = String(p.data.status ?? 'Draft');
+                // The live chain position: while a row's approval is in flight
+                // the row shows exactly who it is with now and who is next —
+                // the engine's own words, so it updates the moment a decision
+                // lands (no reload needed, the list re-reads the states).
+                const st = states[p.ref];
+                // The pill word: a row whose chain is in flight reads
+                // "Under approval" no matter what the row word says (it may
+                // still carry the stale "Draft"); a returned-for-rework chain
+                // reads "Returned"; a settled chain's outcome wins — unless
+                // the row has already moved on to "Ordered" after approval,
+                // which is the desk's own word and stays.
+                const displayWord =
+                  st && st.status === 'pending'
+                    ? st.awaitingUser
+                      ? 'Returned'
+                      : 'Under approval'
+                    : s === 'Ordered'
+                      ? 'Ordered'
+                      : st && st.status === 'approved'
+                        ? 'Approved'
+                        : st && st.status === 'rejected'
+                          ? 'Rejected'
+                          : s;
                 return [
                   <span key="pr" className="num text-[12px]" style={{ color: 'var(--muted)' }}>{p.ref}</span>,
                   String(p.data.prNo ?? ''),
@@ -1248,22 +1352,15 @@ function PrTab({
                   </Chip>,
                   <span key="lines" className="num">{linesOf(p).length}</span>,
                   ...(money ? [<span key="val" className="num">₹{inr(indentValue(p))}</span>] : []),
-                  <select
-                    key="status"
-                    value={s}
-                    onChange={(e) => onStatus(p, e.target.value)}
-                    aria-label={`Status for ${p.ref}`}
-                    className="rounded px-2 py-1 text-[12px]"
-                    style={{ border: '1px solid var(--line)', background: 'var(--panel)', color: 'var(--text)' }}
-                  >
-                    {STATUS_WORDS.map((w) => (
-                      <option key={w} value={w}>{w}</option>
-                    ))}
-                  </select>,
+                  <Chip key="status" tone={STATUS_TONE[displayWord] ?? 'mute'}>{displayWord}</Chip>,
                   <span key="a" className="flex items-center justify-end gap-2 whitespace-nowrap">
-                    <Button variant="primary" className="min-w-[60px] justify-center" onClick={() => onEdit(p)}>Edit</Button>
+                    {onEdit ? (
+                      <Button variant="primary" className="min-w-[60px] justify-center" onClick={() => onEdit(p)}>Edit</Button>
+                    ) : null}
                     <Button variant="small" onClick={() => onPrint(p)}>Print</Button>
-                    <Button variant="small" onClick={() => onDelete(p)}>Delete</Button>
+                    {onDelete ? (
+                      <Button variant="small" onClick={() => onDelete(p)}>Delete</Button>
+                    ) : null}
                   </span>,
                 ];
               })
@@ -1293,6 +1390,7 @@ function PrintTab({
   onNew,
   mayNew,
   onGoPr,
+  money,
   companyGstin,
   onCompanyGstin,
   onSaveCompanyGstin,
@@ -1312,6 +1410,8 @@ function PrintTab({
   onNew: () => void;
   mayNew: boolean;
   onGoPr: () => void;
+  /** Execution lens: hides the Indent / PR print document type. */
+  money: boolean;
   /* 4.1: "Our company GSTIN is entered once under Company and project in the
      Print and export tab and appears on every PO." */
   companyGstin: string;
@@ -1327,7 +1427,7 @@ function PrintTab({
       style={{ border: '1px solid var(--line)', background: 'var(--panel)' }}
     >
       <option value="boq">BOQ schedule</option>
-      <option value="pr">Indent / PR</option>
+      {money ? <option value="pr">Indent / PR</option> : null}
     </select>
   );
   const prSel = (
@@ -1343,6 +1443,11 @@ function PrintTab({
       ))}
     </select>
   );
+  // Procurement-only print: the Indent / PR document type belongs to the
+  // commercial desk, so the Execution lens falls back to the BOQ schedule.
+  useEffect(() => {
+    if (!money && doc === 'pr') onDoc('boq');
+  }, [money, doc, onDoc]);
 
   return (
     <>
@@ -1469,7 +1574,7 @@ function LensSync({
   setTab,
 }: {
   setMode: (m: 'execution' | 'commercial') => void;
-  setTab: (t: 'ov' | 'boq' | 'pr' | 'pt') => void;
+  setTab: (t: DeskTabKey) => void;
 }) {
   const searchParams = useSearchParams();
   useEffect(() => {
@@ -1477,7 +1582,7 @@ function LensSync({
     // A sidebar row may target a tab directly (?tab=pr). Follow it; a plain
     // ?lens= row (no ?tab=) leaves the operator where they already are.
     const t = searchParams.get('tab');
-    if (t && DESK_TABS.has(t)) setTab(t as 'ov' | 'boq' | 'pr' | 'pt');
+    if (t && DESK_TABS.has(t)) setTab(t as DeskTabKey);
   }, [searchParams, setMode, setTab]);
   return null;
 }

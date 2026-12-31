@@ -274,7 +274,10 @@ export function IndentDialog({
   const [priority, setPriority] = useState(existing ? String(existing.data.priority ?? 'Normal') : 'Normal');
   const [remarks, setRemarks] = useState(existing ? String(existing.data.remarks ?? '') : '');
   // The status is carried on the saved row; the dialog edits its own fields.
-  const [status] = useState(existing ? String(existing.data.status ?? 'Draft') : 'Draft');
+  // A new indent is born Submitted: creation is the submission, the trigger
+  // opens the CEO / Director chain on save, and the row reads Under
+  // approval at once. Legacy rows keep whatever word they carry.
+  const [status] = useState(existing ? String(existing.data.status ?? 'Draft') : 'Submitted');
 
   // Per-BOQ-ref indent quantity, prefilled from the existing row's lines.
   const [q, setQ] = useState<Record<string, string>>(() => {
