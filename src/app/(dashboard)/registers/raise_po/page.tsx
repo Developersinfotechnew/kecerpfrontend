@@ -7,6 +7,7 @@ import { toast } from '@/components/toast';
 import { records } from '@/lib/services';
 import type { RecordRow } from '@/lib/types';
 import { useSession } from '@/app/session';
+import { openPrintReport } from '@/lib/print-report';
 
 const STATUS_TONE: Record<string, 'ok' | 'info' | 'warn' | 'bad' | 'mute'> = {
   'Not started': 'mute',
@@ -70,6 +71,9 @@ export default function RaisePoPage() {
   const [mDisc, setMDisc] = useState('Process');
   const [vendors, setVendors] = useState<string[]>([]);
   const [creatingManual, setCreatingManual] = useState(false);
+  /* Set when the form is editing an existing pre-approval PO instead of
+     creating a fresh one; the save goes back onto that record. */
+  const [editing, setEditing] = useState<RecordRow | null>(null);
 
   // The delivery tail that follows an accepted PO: the expediting rows this
   // screen's acknowledgements open. Loaded alongside the POs so the ack tab
@@ -204,39 +208,101 @@ export default function RaisePoPage() {
     if (!mVendor.trim() || !mItem.trim()) return;
     setCreatingManual(true);
     try {
-      const po = await records.create('purchase_orders', {
-        data: {
-          vendor: mVendor.trim(),
-          item: mItem.trim(),
-          serviceLine: mLine,
-          discipline: mDisc,
-          value: Number(mValue) || 0,
-          status: 'Not started',
-        },
-      });
+      // Editing an existing pre-approval PO saves back onto that record;
+      // otherwise it is a fresh manual PO.
+      if (editing) {
+        await records.update('purchase_orders', editing.id, {
+          data: {
+            vendor: mVendor.trim(),
+            item: mItem.trim(),
+            serviceLine: mLine,
+            discipline: mDisc,
+            value: Number(mValue) || 0,
+          },
+        });
+        toast(`PO ${editing.ref} updated.`, 'ok');
+      } else {
+        const po = await records.create('purchase_orders', {
+          data: {
+            vendor: mVendor.trim(),
+            item: mItem.trim(),
+            serviceLine: mLine,
+            discipline: mDisc,
+            value: Number(mValue) || 0,
+            status: 'Not started',
+          },
+        });
+        toast(`PO ${po.ref} created.`, 'ok');
+      }
       setManual(false);
+      setEditing(null);
       setMVendor('');
       setMItem('');
       setMValue('');
       await load();
-      toast(`PO ${po.ref} created.`, 'ok');
     } catch (err) {
-      toast(err instanceof Error ? err.message : 'Could not create PO', 'warn');
+      toast(err instanceof Error ? err.message : editing ? 'Could not update PO' : 'Could not create PO', 'warn');
     } finally {
       setCreatingManual(false);
     }
-  }, [mVendor, mItem, mValue, mLine, mDisc, load]);
+  }, [mVendor, mItem, mValue, mLine, mDisc, load, editing]);
 
-  const onDelete = useCallback(async (r: RecordRow) => {
-    if (!window.confirm(`Delete PO ${r.ref}? This cannot be undone.`)) return;
-    try {
-      await records.remove('purchase_orders', r.id);
-      await load();
-      toast('PO deleted.', 'ok');
-    } catch {
-      toast('Could not delete.', 'warn');
-    }
-  }, [load]);
+  /* A PO is editable only while it is still pre-approval (a draft waiting to
+     be raised / still in the approval chain). Once it reads as approved — or
+     has moved into delivery — it is locked: no edit, no delete, only a PDF. */
+  const PRE_APPROVAL = new Set(['', 'Draft', 'Pending approval', 'Not started', 'Rejected', 'Returned', 'Query raised']);
+  const isLocked = (r: RecordRow) => !PRE_APPROVAL.has(String(r.data.status ?? 'Draft'));
+
+  /* The approved PO as a printable A4 order — the browser's "Save as PDF" is
+     the download (same machinery as every other print here, no new library). */
+  const onDownloadPdf = useCallback((r: RecordRow) => {
+    const d = r.data;
+    const str = (v: unknown) => String(v ?? '').trim();
+    const val = Number(d.value ?? 0);
+    openPrintReport({
+      title: 'Purchase Order',
+      fileTitle: r.ref,
+      sub: `${str(d.item) || r.ref} — ${str(d.vendor) || 'no vendor'}`,
+      meta: [
+        `PO no: ${r.ref}`,
+        `Vendor: ${str(d.vendor) || '—'}`,
+        `Status: ${str(d.status) || '—'}`,
+        `Service line: ${str(d.serviceLine) || '—'}`,
+        `Discipline: ${str(d.discipline) || '—'}`,
+        `Value: ₹${val.toLocaleString('en-IN', { maximumFractionDigits: 2 })} L`,
+      ],
+      tables: [
+        {
+          title: 'Order',
+          head: ['Item', 'Quantity', 'Value (₹L)', 'PR ref', 'Award ref'],
+          aligns: ['left', 'right', 'right', 'left', 'left'],
+          rows: [
+            [
+              str(d.item) || '—',
+              str(d.qty) || '—',
+              str(d.value) || '0',
+              str(d.prRef) || '—',
+              str(d.awardRef) || '—',
+            ],
+          ],
+        },
+      ],
+      notes: str(d.terms) || undefined,
+      signatures: ['Prepared by', 'Approved by', 'Vendor signature & seal'],
+    });
+  }, []);
+
+  /* Pre-approval edit: open the manual form re-seeded from the row, saving
+     back onto the same record instead of creating a new one. */
+  const onEdit = useCallback((r: RecordRow) => {
+    setEditing(r);
+    setMVendor(String(r.data.vendor ?? ''));
+    setMItem(String(r.data.item ?? ''));
+    setMValue(String(r.data.value ?? ''));
+    setMLine(String(r.data.serviceLine ?? 'EPC'));
+    setMDisc(String(r.data.discipline ?? 'Process'));
+    setManual(true);
+  }, []);
 
   const onStatus = useCallback(async (r: RecordRow, status: string) => {
     try {
@@ -272,11 +338,17 @@ export default function RaisePoPage() {
               <option key={w} value={w}>{w}</option>
             ))}
           </select>
-          <Button variant="small" onClick={() => onDelete(p)}>Delete</Button>
+          {/* Pre-approval rows can be edited; an approved / in-delivery PO is
+              locked to its PDF — it can no longer be edited or deleted. */}
+          {isLocked(p) ? (
+            <Button variant="primary" onClick={() => onDownloadPdf(p)}>PDF</Button>
+          ) : (
+            <Button variant="primary" onClick={() => onEdit(p)}>Edit</Button>
+          )}
         </span>,
       ];
     });
-  }, [pos, onStatus, onDelete]);
+  }, [pos, onStatus, isLocked, onDownloadPdf, onEdit]);
 
   return (
     <>
@@ -381,8 +453,13 @@ export default function RaisePoPage() {
                   disabled={creatingManual || !mVendor.trim() || !mItem.trim()}
                   onClick={() => void onCreateManual()}
                 >
-                  {creatingManual ? 'Creating…' : 'Create PO'}
+                  {creatingManual ? 'Saving…' : editing ? `Save ${editing.ref}` : 'Create PO'}
                 </Button>
+                {editing ? (
+                  <Button variant="small" onClick={() => { setEditing(null); setManual(false); }}>
+                    Cancel
+                  </Button>
+                ) : null}
               </div>
             </div>
           ) : null}

@@ -305,13 +305,36 @@ export function techState(v: RfqView): string {
 export interface TechResult {
   /** Every criterion carries a Yes/No/Ok answer. */
   all: boolean;
-  /** Criteria answered "No" — the supplier is disqualified. */
+  /** Criteria answered "No" — they lower the supplier's technical score. */
   fails: string[];
-  /** Criteria answered "Ok" — accepted, noted. */
+  /** Criteria answered "Ok" — scored half (1 vs Yes's 2, No's 0); they rank
+   *  the supplier between a clean Yes and a No. */
   oks: string[];
-  auto: 'Incomplete' | 'Not qualified' | 'Qualified';
+  auto: 'Incomplete' | 'Qualified' | 'On hold' | 'Disqualified';
 }
 
+/** Technical score of one supplier's answered grid: Yes=2, Ok=1, No=0.
+ *  `null` when any criterion is still unanswered (that supplier is
+ *  Incomplete and does not take part in the ranking). */
+export function techScore(v: RfqView, supplier: string): number | null {
+  const crits = criteriaOf(v.cst);
+  const marks = marksOf(v.cst).get(supplier);
+  if (!marks || crits.length === 0) return null;
+  let score = 0;
+  for (const c of crits) {
+    const val = marks.get(c.id);
+    if (val === undefined) return null;
+    score += val === 'Yes' ? 2 : val === 'Ok' ? 1 : 0;
+  }
+  return score;
+}
+
+/** The recommendation is RELATIVE, not per-supplier: invited suppliers are
+ *  ranked against each other. The lowest technical score — the most "No"
+ *  answers — is Disqualified; every supplier strictly above the bottom is
+ *  Qualified. Ties at the bottom share Disqualified; a single completed
+ *  supplier (nothing to lose to) is Qualified once all its criteria are
+ *  answered. A grid with any "—" is still Incomplete. */
 export function techResult(v: RfqView, supplier: string): TechResult {
   const crits = criteriaOf(v.cst);
   const marks = marksOf(v.cst).get(supplier);
@@ -326,9 +349,12 @@ export function techResult(v: RfqView, supplier: string): TechResult {
     else if (val === 'Ok') oks.push(c.name);
   }
   const all = crits.length > 0 && answered === crits.length;
-  // Any "No" disqualifies; "Yes"/"Ok" both count as accepted.
-  const auto: TechResult['auto'] = !all ? 'Incomplete' : fails.length > 0 ? 'Not qualified' : 'Qualified';
-  return { all, fails, oks, auto };
+  if (!all) return { all, fails, oks, auto: 'Incomplete' };
+  const scores = v.sups.map((s) => techScore(v, s)).filter((x): x is number => x !== null);
+  if (scores.length <= 1) return { all, fails, oks, auto: 'Qualified' };
+  const worst = Math.min(...scores);
+  const mine = techScore(v, supplier) ?? scores[0];
+  return { all, fails, oks, auto: mine === worst ? 'Disqualified' : 'Qualified' };
 }
 
 export interface ClearCheck {
@@ -353,7 +379,7 @@ export function clearChecks(v: RfqView): ClearCheck[] {
     if (!d) undecided.push(s);
     else {
       if (d === 'Qualified') qualified += 1;
-      const rec = res.auto === 'Qualified' ? 'Qualified' : res.auto === 'Not qualified' ? 'Disqualified' : '';
+      const rec = res.auto === 'Qualified' ? 'Qualified' : res.auto === 'On hold' ? 'Hold' : res.auto === 'Disqualified' ? 'Disqualified' : '';
       if (rec && d !== rec && !(remarks.get(s) || '').trim()) deviated.push(s);
     }
   }

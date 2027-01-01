@@ -61,6 +61,13 @@ const CATEGORY_OPTIONS: { value: HoTaskCategory; label: string }[] = [
   { value: 'other', label: 'Other' },
 ];
 
+const PROGRESS_OPTIONS: { value: string; label: string }[] = [
+  { value: '', label: 'All progress' },
+  { value: 'none', label: 'No progress' },
+  { value: 'partial', label: '1–99%' },
+  { value: 'full', label: 'Completed (100%)' },
+];
+
 const STATUS_TONE: Record<HoTaskStatus, 'ok' | 'info' | 'warn' | 'mute'> = {
   open: 'mute',
   in_progress: 'info',
@@ -114,13 +121,17 @@ export default function HeadOfficeTasksPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  // Filters. Status / category / assignee / text run server side.
+  // Filters. Status / category / assignee / text run server side; progress is
+  // a client-side bucket over the already-loaded shared list.
   const [statusFilter, setStatusFilter] = useState<HoTaskStatus | ''>('');
   const [categoryFilter, setCategoryFilter] = useState<HoTaskCategory | ''>('');
   const [assigneeFilter, setAssigneeFilter] = useState('');
   const [search, setSearch] = useState('');
   const [searchInput, setSearchInput] = useState('');
   const [mineOnly, setMineOnly] = useState(false);
+  const [progressFilter, setProgressFilter] = useState('');
+  const [deptFilter, setDeptFilter] = useState('');
+  const [empFilter, setEmpFilter] = useState('');
 
   // Assign form state.
   const [title, setTitle] = useState('');
@@ -252,8 +263,8 @@ export default function HeadOfficeTasksPage() {
     (t: HoTask) =>
       canUpdate &&
       !!user?.email &&
-      (t.assignee.email.toLowerCase() === user.email.toLowerCase() ||
-        t.assignedBy.email.toLowerCase() === user.email.toLowerCase()),
+      ((t.assignee.email ?? '').toLowerCase() === user.email.toLowerCase() ||
+        (t.assignedBy.email ?? '').toLowerCase() === user.email.toLowerCase()),
     [canUpdate, user],
   );
 
@@ -406,6 +417,30 @@ export default function HeadOfficeTasksPage() {
     );
   }, [tracker, users]);
 
+  // Per-section filters, each a dropdown over its own records. Empty value
+  // = unfiltered, so the section always reads back to the full set.
+  const filteredDeptRows = useMemo(
+    () => (deptFilter ? deptRows.filter((r) => r.department === deptFilter) : deptRows),
+    [deptRows, deptFilter],
+  );
+
+  const filteredEmpRows = useMemo(
+    () => (empFilter ? empRows.filter((r) => r.name.toLowerCase() === empFilter.toLowerCase()) : empRows),
+    [empRows, empFilter],
+  );
+
+  // The progress filter is a client-side bucket over the loaded shared list —
+  // the backend has no progress query param. Completed tasks always read as
+  // 100%, so they belong in the "completed" bucket, not "1–99%".
+  const visibleTasks = useMemo(() => {
+    if (!progressFilter) return tasks;
+    if (progressFilter === 'none')
+      return tasks.filter((t) => t.status !== 'completed' && !(t.progress ?? 0));
+    if (progressFilter === 'partial')
+      return tasks.filter((t) => t.status !== 'completed' && (t.progress ?? 0) > 0 && (t.progress ?? 0) < 100);
+    return tasks.filter((t) => t.status === 'completed');
+  }, [tasks, progressFilter]);
+
   return (
     <>
       <PageHead
@@ -413,9 +448,17 @@ export default function HeadOfficeTasksPage() {
         description="Head office work items. Super admin and director assign a task to an employee; the employee updates status, progress and note; management sees the result on the board."
         actions={
           canAssign ? (
-            <Button variant="primary" onClick={() => setMineOnly(!mineOnly)}>
-              {mineOnly ? 'All tasks' : 'My tasks'}
-            </Button>
+            <>
+              <Button
+                variant="primary"
+                onClick={() => document.getElementById('assign-task-panel')?.scrollIntoView({ behavior: 'smooth', block: 'start' })}
+              >
+                Add Task
+              </Button>
+              <Button onClick={() => setMineOnly(!mineOnly)}>
+                {mineOnly ? 'All tasks' : 'My tasks'}
+              </Button>
+            </>
           ) : null
         }
       />
@@ -482,9 +525,29 @@ export default function HeadOfficeTasksPage() {
           title="Completion by department"
           sub={`${(tracker?.overallPct ?? 0)}% overall · ${tracker?.total ?? 0} task(s) tracked`}
           bodyless
+          actions={
+            <select
+              value={deptFilter}
+              onChange={(e) => setDeptFilter(e.target.value)}
+              className="w-[190px] rounded px-2 py-1 text-[12px]"
+              style={inputStyle}
+            >
+              <option value="">All departments</option>
+              {Array.from(new Set(deptRows.map((r) => r.department))).map((d) => (
+                <option key={d} value={d}>
+                  {d}
+                </option>
+              ))}
+            </select>
+          }
         >
           <div className="grid gap-3 p-4 md:grid-cols-2 xl:grid-cols-3">
-            {deptRows.map((r) => (
+            {filteredDeptRows.length === 0 ? (
+              <div className="col-span-full p-2 text-[13px]" style={{ color: 'var(--muted)' }}>
+                No tasks in “{deptFilter}”.
+              </div>
+            ) : null}
+            {filteredDeptRows.map((r) => (
               <div
                 key={r.department}
                 className="rounded-lg p-3"
@@ -511,6 +574,23 @@ export default function HeadOfficeTasksPage() {
           title="Completion by employee"
           sub={`${empRows.length} employee(s)${tracker ? '' : ' · loading…'}`}
           bodyless
+          actions={
+            <select
+              value={empFilter}
+              onChange={(e) => setEmpFilter(e.target.value)}
+              className="w-[210px] rounded px-2 py-1 text-[12px]"
+              style={inputStyle}
+            >
+              <option value="">All employees</option>
+              {Array.from(new Set(empRows.map((r) => r.name.toLowerCase()))).sort((a, b) =>
+                a.localeCompare(b),
+              ).map((n) => (
+                <option key={n} value={n}>
+                  {empRows.find((r) => r.name.toLowerCase() === n)?.name ?? n}
+                </option>
+              ))}
+            </select>
+          }
         >
           <DataTable
             columns={[
@@ -522,7 +602,7 @@ export default function HeadOfficeTasksPage() {
               { key: 'pct', label: 'Completion' },
               { key: 'avg', label: 'Avg progress' },
             ]}
-            rows={empRows.map((r) => [
+            rows={filteredEmpRows.map((r) => [
               <span key="n" className="font-medium">{r.name}</span>,
               <span key="d" className="text-[12px]" style={{ color: 'var(--muted)' }}>
                 {r.department}
@@ -539,12 +619,13 @@ export default function HeadOfficeTasksPage() {
                 <span className="text-[11.5px]" style={{ color: 'var(--muted)' }}>{r.avgProgress}%</span>
               </div>,
             ])}
-            empty="No tasks assigned yet."
+            empty={empFilter ? `No employees named “${empFilter}”.` : 'No tasks assigned yet.'}
           />
         </Panel>
       ) : null}
 
       {canAssign ? (
+        <div id="assign-task-panel" className="scroll-mt-4">
         <Panel title="Assign a task" sub="Super admin or director only">
           <div className="grid gap-3 md:grid-cols-2 lg:grid-cols-3">
             <label className="block text-[11.5px]" style={{ color: 'var(--muted)' }}>
@@ -673,14 +754,27 @@ export default function HeadOfficeTasksPage() {
             </div>
           </div>
         </Panel>
+        </div>
       ) : null}
 
       <Panel
         title={canAssign ? 'Tasks' : 'My tasks'}
-        sub={`${tasks.length} shown${loading ? ' · loading…' : ''}`}
+        sub={`${visibleTasks.length} shown${loading ? ' · loading…' : ''}`}
         bodyless
         actions={
           <div className="flex flex-wrap items-center gap-2">
+            <select
+              value={progressFilter}
+              onChange={(e) => setProgressFilter(e.target.value)}
+              className="rounded px-2 py-1.5 text-[12.5px]"
+              style={inputStyle}
+            >
+              {PROGRESS_OPTIONS.map((o) => (
+                <option key={o.value} value={o.value}>
+                  {o.label}
+                </option>
+              ))}
+            </select>
             <input
               value={searchInput}
               onChange={(e) => setSearchInput(e.target.value)}
@@ -749,7 +843,7 @@ export default function HeadOfficeTasksPage() {
             { key: 'updated', label: 'Updated' },
             { key: 'actions', label: '', align: 'right' },
           ]}
-          rows={tasks.map((t) => [
+          rows={visibleTasks.map((t) => [
             <div key="title" className="pr-4 min-w-[220px]">
               <div className="flex items-center gap-2 font-medium">
                 {t.title}
@@ -840,7 +934,7 @@ export default function HeadOfficeTasksPage() {
           ])}
         />
 
-        {tasks.map((t) =>
+        {visibleTasks.map((t) =>
           updating === t.id ? (
             <div
               key={t.id}

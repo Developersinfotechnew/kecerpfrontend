@@ -23,7 +23,7 @@ import { toast } from '@/components/toast';
 import {
   AWD_KEY, CST_KEY, awardedTotal, awardsOf, clearChecks, commStats, criteriaOf,
   defaultCriteria, decisionsOf, isCleared, isSkipped, lowestOf, marksOf, qrate,
-  remarksOf, supplierContact, suppliersOf, termsOf, techResult, techState, viewOf,
+  remarksOf, supplierContact, suppliersOf, termsOf, techResult, techScore, techState, viewOf,
   type ClearCheck, type CstCriterion, type MarkValue, type RfqView, type SupplierStats,
 } from '@/lib/comparative';
 import { lineRate } from '@/lib/boq-price';
@@ -291,6 +291,11 @@ export default function EpcComparativePage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  /** The RFQ's first statement before its row exists in the register: cell
+   *  edits render off this draft and the debounced push creates the record. */
+  const [pendingCst, setPendingCst] = useState<Record<string, unknown> | null>(null);
+  const [pendingBusy, setPendingBusy] = useState(false);
+  const pushTimer = useRef<number | null>(null);
 
   /* the selected RFQ and its statement */
   const [selId, setSelId] = useState('');
@@ -445,7 +450,32 @@ export default function EpcComparativePage() {
     () => (rfq ? csts.find((c) => String(c.data.rfqRef ?? '') === rfq.ref) : undefined),
     [csts, rfq],
   );
-  const view = useMemo(() => (rfq ? viewOf(rfq, quotes, cstRow) : null), [rfq, quotes, cstRow]);
+  /** RFQ-scoped view of the pending draft, so switching RFQs mid-flight
+   *  can't leak one statement's draft into another's first row. */
+  const pendingDraft = pendingCst && rfq && String(pendingCst.rfqRef ?? '') === rfq.ref ? pendingCst : null;
+  const view = useMemo(() => {
+    if (!rfq) return null;
+    // Until the first save creates the server row, the pending draft (RFQ-
+    // scoped, so switching RFQs can't carry one statement into another)
+    // drives the view: marks, decisions and the recommended chips all render
+    // off it. An empty-id row stands in so nothing downstream treats it as
+    // "no statement yet".
+    const cst: RecordRow | undefined =
+      cstRow ??
+      (pendingDraft
+        ? {
+            id: '',
+            ref: rfq.ref,
+            projectId: null,
+            data: pendingDraft,
+            createdBy: { id: '', email: '', name: '' },
+            updatedBy: { id: '', email: '', name: '' },
+            createdAt: '',
+            updatedAt: '',
+          }
+        : undefined);
+    return viewOf(rfq, quotes, cst);
+  }, [rfq, quotes, cstRow, pendingDraft]);
   const viewAwards = useMemo(
     () => (rfq ? awardsOf(awards, rfq.ref) : new Map<string, string>()),
     [awards, rfq],
@@ -516,26 +546,109 @@ export default function EpcComparativePage() {
   /*  Statement persistence                                              */
   /* ------------------------------------------------------------------ */
 
-  async function saveCst(mut: (d: Record<string, unknown>) => void): Promise<boolean> {
-    if (!rfq || !view || busy) return false;
+  /** Seed a fresh statement's data: the RFQ's own subject when it has one;
+   *  remarks on old rows. */
+  function seedCst(): Record<string, unknown> {
+    if (!rfq) return {};
+    return {
+      rfqRef: rfq.ref,
+      rfqNo: String(rfq.data.item ?? rfq.ref),
+      subject: String(rfq.data.subject ?? rfq.data.remarks ?? ''),
+      cutoff: 60,
+      criteria: defaultCriteria().map((c) => ({ ...c })),
+      status: 'In progress',
+    };
+  }
+
+  /** Cell edits (Yes/No/Ok marks, decisions, remarks): patch the local row
+   *  synchronously so the recommended-result chip recomputes on the pick
+   *  itself, then persist the latest draft with a debounced background save.
+   *  No reload, no unmount, and rapid picks stack instead of clobbering. */
+  function commitCst(mut: (d: Record<string, unknown>) => void): void {
+    // An existing row: always apply the local patch — the debounced update is
+    // idempotent and last-wins, so a pick mid-write must never be dropped (that
+    // drop is what kept the recommended-result chip from recomputing).
+    // A still-pending row (no server record yet): wait out the in-flight write
+    // so a fresh draft can't race the create and lose marks.
+    if (!rfq || !view || busy) return;
+    if (!cstRow && pendingBusy) return;
+    const base: Record<string, unknown> = cstRow
+      ? { ...cstRow.data }
+      : pendingDraft
+        ? { ...pendingDraft }
+        : seedCst();
+    const draft = structuredClone(base);
+    mut(draft);
+    if (cstRow) {
+      const id = cstRow.id;
+      setCsts((rows) => rows.map((r) => (r.id === id ? { ...r, data: draft } : r)));
+    } else {
+      setPendingCst(draft);
+    }
+    void pushCst(draft);
+  }
+
+  /** Debounced background write. An edit's save never re-fetches the
+   *  register — the local state is the source of truth until a macro
+   *  transition or page reload pulls fresh data. A failed push is retried
+   *  on the next edit; the UI never waits on it. */
+  function pushCst(draft: Record<string, unknown>): void {
+    if (pushTimer.current !== null) window.clearTimeout(pushTimer.current);
+    pushTimer.current = window.setTimeout(async () => {
+      pushTimer.current = null;
+      setPendingBusy(true);
+      try {
+        if (cstRow) {
+          await records.update(CST_KEY, cstRow.id, { data: draft });
+        } else {
+          await records.create(CST_KEY, { data: draft });
+          setPendingCst(null);
+          await load();
+        }
+      } catch (err) {
+        toast(err instanceof Error ? err.message : 'Could not save the statement', 'warn', 8000);
+      } finally {
+        setPendingBusy(false);
+      }
+    }, 300);
+  }
+
+  /** Macro transitions — clear, skip, unskip, reopen, apply-recommended.
+   *  These also rewrite the RFQ register, so { reload: true } refetches
+   *  everything. Cell edits use commitCst above and never touch the RFQ
+   *  register. */
+  async function saveCst(mut: (d: Record<string, unknown>) => void, opts?: { reload?: boolean }): Promise<boolean> {
+    if (!rfq || !view || busy || pendingBusy) return false;
+    // A cell edit's push is queued — cancel it so it can't overwrite this
+    // macro's write a moment later.
+    if (pushTimer.current !== null) {
+      window.clearTimeout(pushTimer.current);
+      pushTimer.current = null;
+    }
     setBusy(true);
     const base: Record<string, unknown> = cstRow
       ? { ...cstRow.data }
-      : {
-          rfqRef: rfq.ref,
-          rfqNo: String(rfq.data.item ?? rfq.ref),
-          // The RFQ's own subject when it has one; remarks on old rows.
-          subject: String(rfq.data.subject ?? rfq.data.remarks ?? ''),
-          cutoff: 60,
-          criteria: defaultCriteria().map((c) => ({ ...c })),
-          status: 'In progress',
-        };
+      : pendingDraft
+        ? { ...pendingDraft }
+        : seedCst();
     const draft = structuredClone(base);
     mut(draft);
     try {
-      if (cstRow) await records.update(CST_KEY, cstRow.id, { data: draft });
-      else await records.create(CST_KEY, { data: draft });
-      await load();
+      if (cstRow) {
+        const id = cstRow.id;
+        await records.update(CST_KEY, id, { data: draft });
+        setCsts((rows) => rows.map((r) => (r.id === id ? { ...r, data: draft } : r)));
+      } else {
+        // First-ever save: create the row, keep rendering off the draft,
+        // then refetch so every register sees the new statement.
+        await records.create(CST_KEY, { data: draft });
+        setPendingCst(draft);
+        await load();
+      }
+      // Macro transitions (clear / skip) also rewrite the RFQ register, so
+      // they refetch everything after the patch lands. The pending branch
+      // above already reloaded; no second fetch.
+      if (opts?.reload && cstRow) await load();
       return true;
     } catch (err) {
       toast(err instanceof Error ? err.message : 'Could not save the statement', 'warn', 8000);
@@ -549,7 +662,7 @@ export default function EpcComparativePage() {
    *  sub-views read `cleared` directly. */
 
   function onCstField(key: string, value: string | boolean): void {
-    void saveCst((d) => {
+    commitCst((d) => {
       d[key] = value; // clearedBy, clearanceRemark, …
     });
   }
@@ -558,16 +671,30 @@ export default function EpcComparativePage() {
     if (!view || cleared) return;
     await saveCst((d) => {
       const list = asRows(d.decision);
+      // The recommendation is relative: rank the completed suppliers by
+      // technical score (Yes=2, Ok=1, No=0) against each other — the lowest
+      // is Disqualified, everyone above it is Qualified.
+      const ranks = view.sups
+        .map((s) => ({ s, score: techScore(view, s) }))
+        .filter((x): x is { s: string; score: number } => x.score !== null)
+        .sort((a, b) => a.score - b.score);
+      const worst = ranks.length > 0 ? ranks[0].score : 0;
       for (const s of view.sups) {
         const res = techResult(view, s);
-        const rec = res.auto === 'Qualified' ? 'Qualified' : res.auto === 'Not qualified' ? 'Disqualified' : '';
+        const rec =
+          res.auto === 'Qualified' ? 'Qualified'
+          : res.auto === 'On hold' ? 'Hold'
+          : res.auto === 'Disqualified' ? 'Disqualified'
+          : '';
         if (!rec) continue;
+        const me = ranks.find((x) => x.s === s);
         const i = list.findIndex((r) => String(r.supplier ?? '') === s);
         const cur = i >= 0 ? list[i] : undefined;
-        const remark =
-          res.fails.length > 0 && rec === 'Disqualified'
-            ? String(cur?.remark ?? '') || `Answered "No": ${res.fails.join(', ')}`
-            : String(cur?.remark ?? '');
+        const keep = String(cur?.remark ?? '');
+        const bits: string[] = [];
+        if (me) bits.push(`Score ${me.score} — ${me.score === worst ? 'lowest of the completed suppliers' : 'above the lowest'}`);
+        if (rec === 'Disqualified' && res.fails.length > 0) bits.push(`Answered "No": ${res.fails.join(', ')}`);
+        const remark = bits.length > 0 ? keep || bits.join('; ') : keep;
         const entry = { supplier: s, decision: rec, remark };
         if (i >= 0) list[i] = entry;
         else list.push(entry);
@@ -587,7 +714,7 @@ export default function EpcComparativePage() {
       d.cleared = true;
       d.clearedOn = todayIso();
       d.status = 'Cleared';
-    });
+    }, { reload: true });
     if (okSave && rfq) {
       await records.update(RFQ_KEY, rfq.id, { data: { status: 'Commercial evaluation' } }).catch(() => undefined);
       setCstView('comm');
@@ -602,7 +729,7 @@ export default function EpcComparativePage() {
     const okSave = await saveCst((d) => {
       d.skipTech = true;
       d.status = 'Commercial only';
-    });
+    }, { reload: true });
     if (okSave && rfq) {
       await records.update(RFQ_KEY, rfq.id, { data: { status: 'Commercial evaluation' } }).catch(() => undefined);
       setCstView('comm');
@@ -1291,7 +1418,7 @@ export default function EpcComparativePage() {
               }
               return row;
             }),
-            ['', 'Disqualifying "No"s', '', ...view.sups.map((s) => {
+            ['', '"No" answers (lower the technical score)', '', ...view.sups.map((s) => {
               const x = techResult(view, s);
               return x.fails.length > 0 ? x.fails.join('; ') : '—';
             })],
@@ -1394,7 +1521,7 @@ export default function EpcComparativePage() {
         }),
       ]);
     });
-    rows.push(['', 'Disqualifying No(s)', ...view.sups.map((s) => {
+    rows.push(['', '"No" answers (lower the technical score)', ...view.sups.map((s) => {
       const x = techResult(view, s);
       return x.fails.length > 0 ? x.fails.join('; ') : '';
     })]);
@@ -1500,13 +1627,13 @@ export default function EpcComparativePage() {
     viewAwards,
     boqByRef,
     onMark: (s: string, c: string, v: MarkValue | null) => {
-      void saveCst((d) => {
+      commitCst((d) => {
         d.marks = mergeMark(d.marks, s, c, v);
       });
     },
     onCstField,
     onDecision: (s: string, v: string, rm: string) => {
-      void saveCst((d) => {
+      commitCst((d) => {
         d.decision = mergeDecide(d.decision, s, v, rm);
       });
     },
@@ -1827,6 +1954,34 @@ function TechView({ p, checks, checksOpen }: { p: CstTabProps; checks: ClearChec
   const rmks = remarksOf(view.cst);
   const locked = p.cleared;
 
+  /** Per-vendor readout under the grid: the outcome in one place per vendor,
+   *  so a column of Yes/No/Ok answers resolves into "who is in, who is held,
+   *  who is out and why". */
+  const recOf = (auto: string): string =>
+    auto === 'Qualified' ? 'Qualified'
+    : auto === 'On hold' ? 'Hold'
+    : auto === 'Disqualified' ? 'Disqualified'
+    : '';
+  const analysis = view.sups.map((s) => {
+    const res = techResult(view, s);
+    const rec = recOf(res.auto);
+    const dec = decs.get(s) ?? 'Pending';
+    const note = (rmks.get(s) ?? '').trim();
+    const deviates = res.all && dec !== 'Pending' && dec !== rec && !note;
+    const answered = crits.filter((c) => marks.get(s)?.get(c.id) !== undefined).length;
+    return { s, res, rec, dec, note, deviates, answered };
+  });
+  const counts = {
+    qualified: analysis.filter((a) => a.res.auto === 'Qualified').length,
+    hold: analysis.filter((a) => a.res.auto === 'On hold').length,
+    disqualified: analysis.filter((a) => a.res.auto === 'Disqualified').length,
+    open: analysis.filter((a) => a.res.auto === 'Incomplete').length,
+  };
+  const AUTO_TONES: Record<string, ChipTone> = { Qualified: 'ok', 'On hold': 'warn', Disqualified: 'bad', Incomplete: 'warn' };
+  /** Tone of a recorded Decision chip — coloured by what the decision is,
+   *  not whether it matches the recommendation. */
+  const DEC_TONES: Record<string, ChipTone> = { Qualified: 'ok', Hold: 'warn', Disqualified: 'bad' };
+
   const markInput = (s: string, c: CstCriterion) => {
     const v = marks.get(s)?.get(c.id);
     return (
@@ -1888,16 +2043,22 @@ function TechView({ p, checks, checksOpen }: { p: CstTabProps; checks: ClearChec
               ))}
             </tbody>
             <tfoot style={{ background: 'var(--panel-2)' }}>
-              <FootRow label={'Disqualifying "No" answers'} view={view} cells={(s) => {
+              <FootRow label={'Lowering "No" / "Ok" answers (score Yes=2, Ok=1, No=0)'} view={view} cells={(s) => {
                 const x = techResult(view, s);
-                return x.fails.length > 0 ? x.fails.join(', ') : (x.all ? 'None' : '—');
+                const parts = [
+                  x.fails.length > 0 ? `No: ${x.fails.join(', ')}` : '',
+                  x.oks.length > 0 ? `Ok: ${x.oks.join(', ')}` : '',
+                ].filter(Boolean);
+                if (parts.length > 0) return parts.join(' · ');
+                return x.all ? 'None' : '—';
               }} />
               <FootRow label="Recommended result" view={view} cells={(s) => techResult(view, s).auto} chip={(s) => {
                 // A plain object literal widens its values to `string`, which the
                 // `chip` callback can't return; pin them to ChipTone up front.
                 const tones: Record<string, ChipTone> = {
                   Qualified: 'ok',
-                  'Not qualified': 'bad',
+                  Disqualified: 'bad',
+                  'On hold': 'warn',
                   Incomplete: 'warn',
                 };
                 return tones[techResult(view, s).auto] ?? 'mute';
@@ -1912,6 +2073,7 @@ function TechView({ p, checks, checksOpen }: { p: CstTabProps; checks: ClearChec
                 >
                   <option value="">Pending</option>
                   <option>Qualified</option>
+                  <option>Hold</option>
                   <option>Disqualified</option>
                 </select>
               )} />
@@ -1927,6 +2089,53 @@ function TechView({ p, checks, checksOpen }: { p: CstTabProps; checks: ClearChec
               )} />
             </tfoot>
           </table>
+        </div>
+      </Panel>
+
+      {/* per-vendor readout: the outcome of each column, under the grid */}
+      <Panel title="Supplier outcome" bodyless>
+        <div className="grid grid-cols-1 gap-3 p-3 sm:grid-cols-2 xl:grid-cols-3">
+          {analysis.map((a) => (
+            <div key={a.s} className="rounded p-2.5 text-[12.5px]" style={{ ...CELL_BORDER, background: 'var(--panel)' }}>
+              <div className="flex flex-wrap items-center gap-2">
+                <b style={{ color: 'var(--text)' }}>{a.s}</b>
+                <Chip tone={AUTO_TONES[a.res.auto] ?? 'mute'}>{a.res.auto}</Chip>
+                {/* the operator's recorded decision, shown whenever it was
+                    entered. Coloured by what the decision IS (a Disqualified
+                    call is red even when it matches the recommendation); an
+                    override still shows the deviates note below. */}
+                {a.dec !== 'Pending' ? (
+                  <Chip tone={(DEC_TONES[a.dec] ?? 'info') as ChipTone}>Decision: {a.dec}</Chip>
+                ) : null}
+              </div>
+              <p className="mt-2 mb-0 text-[12px]" style={{ color: 'var(--muted)' }}>
+                {a.answered}/{crits.length} criteria answered
+                {a.res.fails.length > 0 ? ` · "No" on: ${a.res.fails.join(', ')}` : ''}
+                {a.res.oks.length > 0 ? ` · "Ok" on: ${a.res.oks.join(', ')}` : ''}
+                {a.res.auto === 'On hold' ? ' — held out of commercial comparison' : ''}
+                {a.res.auto === 'Disqualified' ? ' — lowest technical score of the completed suppliers' : ''}
+                {a.res.auto === 'Qualified' ? ' — technical score above the lowest' : ''}
+              </p>
+              {a.deviates ? (
+                <p className="mt-1 mb-0 text-[11.5px]" style={{ color: 'var(--danger)' }}>
+                  Decision differs from the recommendation — a remark is required before clearance.
+                </p>
+              ) : null}
+            </div>
+          ))}
+        </div>
+        <div className="flex flex-wrap gap-2 border-t p-3 text-[12px]" style={{ ...CELL_BORDER, borderColor: 'var(--line)' }}>
+          <span style={{ color: 'var(--muted)' }}>Summary:</span>
+          <Chip tone="ok">{counts.qualified} qualified</Chip>
+          {counts.hold > 0 ? <Chip tone="warn">{counts.hold} on hold</Chip> : null}
+          {counts.disqualified > 0 ? <Chip tone="bad">{counts.disqualified} disqualified</Chip> : null}
+          {counts.open > 0 ? <Chip tone="warn">{counts.open} incomplete</Chip> : null}
+          <span style={{ color: 'var(--muted)' }}>
+            {' — '}{counts.qualified + counts.hold === 0 && counts.open === 0
+              ? 'no supplier is clear for commercial comparison'
+              : `commercial comparison runs on the ${counts.qualified} qualified supplier${counts.qualified === 1 ? '' : 's'}`}
+            {counts.hold > 0 ? '; held suppliers are excluded until their decision is recorded' : ''}.
+          </span>
         </div>
       </Panel>
 
@@ -1967,7 +2176,7 @@ function TechView({ p, checks, checksOpen }: { p: CstTabProps; checks: ClearChec
           <div className="mb-3 flex flex-wrap items-center gap-2">
             <Button variant="small" onClick={p.onApplyRecommended}>Apply recommended decisions</Button>
             <span className="text-[12px]" style={{ color: 'var(--muted)' }}>
-              Fills the Decision row from the recommended result. Edit any decision and give a remark.
+              Fills the Decision row from the recommendation: suppliers are ranked against each other — the lowest technical score (Yes=2, Ok=1, No=0) is Disqualified, everyone above it is Qualified. Edit any decision and give a remark.
             </span>
           </div>
           <div className="grid gap-1">
@@ -2025,7 +2234,9 @@ function TechView({ p, checks, checksOpen }: { p: CstTabProps; checks: ClearChec
   }) {
     return (
       <tr>
-        <td colSpan={2} className="num px-2 py-1 text-right font-semibold" style={CELL_BORDER}>{label}</td>
+        {/* colSpan 1: the header has a single Criterion column — a colSpan of 2
+            pushed every footer value into the NEXT vendor's column. */}
+        <td className="px-2 py-1 text-right font-semibold" style={CELL_BORDER}>{label}</td>
         {v.sups.map((s) => (
           <td key={s} className="px-1 py-1 text-right" style={CELL_BORDER}>
             {action ? action(s) : chip ? <Chip tone={chip(s)}>{cells?.(s) ?? ''}</Chip> : cells?.(s) ?? ''}
